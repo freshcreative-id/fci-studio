@@ -153,71 +153,123 @@ function computeRegionLabStats(
   }
 }
 
-function computeMicroAlignment(
+interface SubjectAlignment {
+  scale: number
+  shiftXRatio: number
+  shiftYRatio: number
+  anchorXRatio: number
+  anchorYRatio: number
+}
+
+function computeSubjectAlignment(
   fgData: Uint8ClampedArray,
   bgData: Uint8ClampedArray,
   sw: number,
   sh: number
-): { shiftXRatio: number; shiftYRatio: number } {
-  const maxShift = 6
+): SubjectAlignment {
+  const identity: SubjectAlignment = {
+    scale: 1,
+    shiftXRatio: 0,
+    shiftYRatio: 0,
+    anchorXRatio: 0.5,
+    anchorYRatio: 0.5,
+  }
+  const maxShift = 10
   if (sw < 32 || sh < 32 || fgData.length === 0 || bgData.length === 0) {
-    return { shiftXRatio: 0, shiftYRatio: 0 }
+    return identity
   }
 
-  // Collect opaque foreground sample coordinates (every 2nd pixel) for fast <3ms correlation.
+  // Collect opaque foreground sample coordinates (every 2nd pixel) and compute centroid.
   const pts: number[] = []
-  for (let y = maxShift + 1; y < sh - maxShift - 1; y += 2) {
-    for (let x = maxShift + 1; x < sw - maxShift - 1; x += 2) {
+  let sumX = 0
+  let sumY = 0
+  for (let y = 2; y < sh - 2; y += 2) {
+    for (let x = 2; x < sw - 2; x += 2) {
       const i = (y * sw + x) * 4
       if (fgData[i + 3] >= 200) {
-        pts.push(x, y, fgData[i] * 0.3 + fgData[i + 1] * 0.59 + fgData[i + 2] * 0.11)
+        const lum = fgData[i] * 0.3 + fgData[i + 1] * 0.59 + fgData[i + 2] * 0.11
+        pts.push(x, y, lum)
+        sumX += x
+        sumY += y
       }
     }
   }
-  if (pts.length < 150) {
-    return { shiftXRatio: 0, shiftYRatio: 0 }
+  const count = pts.length / 3
+  if (count < 150) {
+    return identity
   }
 
-  let zeroError = 0
-  for (let p = 0; p < pts.length; p += 3) {
-    const idx = (pts[p + 1] * sw + pts[p]) * 4
-    const bgLum = bgData[idx] * 0.3 + bgData[idx + 1] * 0.59 + bgData[idx + 2] * 0.11
-    zeroError += Math.abs(pts[p + 2] - bgLum)
+  const cx = sumX / count
+  const cy = sumY / count
+
+  const evalTransform = (scale: number, dx: number, dy: number, cutoff: number): number => {
+    const invScale = 1 / scale
+    let err = 0
+    for (let p = 0; p < pts.length; p += 3) {
+      const bx = Math.round(cx + (pts[p] - cx - dx) * invScale)
+      const by = Math.round(cy + (pts[p + 1] - cy - dy) * invScale)
+      const clampedX = bx < 0 ? 0 : bx >= sw ? sw - 1 : bx
+      const clampedY = by < 0 ? 0 : by >= sh ? sh - 1 : by
+      const idx = (clampedY * sw + clampedX) * 4
+      const bgLum = bgData[idx] * 0.3 + bgData[idx + 1] * 0.59 + bgData[idx + 2] * 0.11
+      err += Math.abs(pts[p + 2] - bgLum)
+      if (err >= cutoff) return err
+    }
+    return err
   }
 
+  const zeroError = evalTransform(1, 0, 0, Number.POSITIVE_INFINITY)
+  let bestScale = 1
   let bestDx = 0
   let bestDy = 0
   let bestError = zeroError
 
-  for (let dy = -maxShift; dy <= maxShift; dy += 1) {
-    for (let dx = -maxShift; dx <= maxShift; dx += 1) {
-      if (dx === 0 && dy === 0) continue
-      let err = 0
-      for (let p = 0; p < pts.length; p += 3) {
-        const bx = pts[p] + dx
-        const by = pts[p + 1] + dy
-        const idx = (by * sw + bx) * 4
-        const bgLum = bgData[idx] * 0.3 + bgData[idx + 1] * 0.59 + bgData[idx + 2] * 0.11
-        err += Math.abs(pts[p + 2] - bgLum)
-        if (err >= bestError) break
-      }
-      if (err < bestError) {
-        bestError = err
-        bestDx = dx
-        bestDy = dy
+  // Coarse pass: uniform scale (0.93..1.07) + shift (-maxShift..maxShift, step 2)
+  const scales = [0.93, 0.95, 0.97, 0.985, 1, 1.015, 1.03, 1.05, 1.07]
+  for (const s of scales) {
+    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+      for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+        const err = evalTransform(s, dx, dy, bestError)
+        if (err < bestError) {
+          bestError = err
+          bestScale = s
+          bestDx = dx
+          bestDy = dy
+        }
       }
     }
   }
 
-  // Only shift if alignment error improves meaningfully (>6%) over (0, 0).
-  if (bestError >= zeroError * 0.94) {
-    return { shiftXRatio: 0, shiftYRatio: 0 }
+  // Fine pass: 1px shift + 0.005 scale refinement around coarse winner
+  const fineScales = [bestScale - 0.005, bestScale, bestScale + 0.005]
+  const baseDx = bestDx
+  const baseDy = bestDy
+  for (const s of fineScales) {
+    if (s < 0.9 || s > 1.1) continue
+    for (let dy = baseDy - 1; dy <= baseDy + 1; dy += 1) {
+      for (let dx = baseDx - 1; dx <= baseDx + 1; dx += 1) {
+        const err = evalTransform(s, dx, dy, bestError)
+        if (err < bestError) {
+          bestError = err
+          bestScale = s
+          bestDx = dx
+          bestDy = dy
+        }
+      }
+    }
   }
 
-  // bgBitmap needs to be shifted by (-bestDx, -bestDy) to align under fgBitmap.
+  // Only apply if alignment error improves meaningfully (>6%) over identity.
+  if (bestError >= zeroError * 0.94) {
+    return identity
+  }
+
   return {
-    shiftXRatio: -bestDx / sw,
-    shiftYRatio: -bestDy / sh,
+    scale: bestScale,
+    shiftXRatio: bestDx / sw,
+    shiftYRatio: bestDy / sh,
+    anchorXRatio: cx / sw,
+    anchorYRatio: cy / sh,
   }
 }
 
@@ -278,7 +330,7 @@ export async function harmonizeSubjectWithBackground(
   try {
     const { fgData, bgData, sw, sh } = samplePairImageData(fgBitmap, bgBitmap)
     const { fgStats, targetStats } = computeRegionLabStats(fgData, bgData)
-    const { shiftXRatio, shiftYRatio } = computeMicroAlignment(fgData, bgData, sw, sh)
+    const alignment = computeSubjectAlignment(fgData, bgData, sw, sh)
 
     const w = fgBitmap.width
     const h = fgBitmap.height
@@ -364,17 +416,30 @@ export async function harmonizeSubjectWithBackground(
     if (!compCtx) throw new Error("Canvas 2D context unavailable.")
     compCtx.imageSmoothingEnabled = true
     compCtx.imageSmoothingQuality = "high"
-    const shiftX = Math.round(shiftXRatio * w)
-    const shiftY = Math.round(shiftYRatio * h)
-    const padX = Math.abs(shiftX)
-    const padY = Math.abs(shiftY)
-    compCtx.drawImage(bgBitmap, -padX + shiftX, -padY + shiftY, w + padX * 2, h + padY * 2)
+    // Base draw ensures seamless edges if scale < 1 or translation exposes borders.
+    compCtx.drawImage(bgBitmap, 0, 0, w, h)
+    if (alignment.scale !== 1 || alignment.shiftXRatio !== 0 || alignment.shiftYRatio !== 0) {
+      const anchorX = alignment.anchorXRatio * w
+      const anchorY = alignment.anchorYRatio * h
+      const shiftX = alignment.shiftXRatio * w
+      const shiftY = alignment.shiftYRatio * h
+      compCtx.save()
+      compCtx.translate(anchorX + shiftX, anchorY + shiftY)
+      compCtx.scale(alignment.scale, alignment.scale)
+      compCtx.translate(-anchorX, -anchorY)
+      compCtx.drawImage(bgBitmap, 0, 0, w, h)
+      compCtx.restore()
+    }
     bgBitmap.close()
     bgClosed = true
 
-    const bgBlob = backgroundSrc.startsWith("data:image/png")
-      ? await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
-      : null
+    const bgBlob =
+      backgroundSrc.startsWith("data:image/png") ||
+      alignment.scale !== 1 ||
+      alignment.shiftXRatio !== 0 ||
+      alignment.shiftYRatio !== 0
+        ? await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
+        : null
 
     compCtx.drawImage(fgCanvas, 0, 0, w, h)
     fgCanvas.width = 0
