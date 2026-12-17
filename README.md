@@ -1,8 +1,12 @@
-# FCI Studio
+<p align="center">
+  <img src="./public/fci-logo.png" alt="FCI Studio" width="72" />
+</p>
 
-> AI Image Workspace for batch photo retouching, subject preservation, local AI upscaling, PSD layered export, and Windows desktop distribution.
+<h1 align="center">FCI Studio</h1>
 
-![FCI Studio logo](./public/fci-logo.png)
+<p align="center">
+  AI Image Workspace for batch photo retouching, subject preservation, local AI upscaling, PSD layered export, and Windows desktop distribution.
+</p>
 
 ## Overview
 
