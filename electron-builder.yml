@@ -15,8 +15,10 @@ extraResources:
     filter:
       - "**/*"
       - "!node_modules/**"
-  - from: tools/birefnet/birefnet-portrait-fp16.onnx
-    to: models/birefnet-portrait-fp16.onnx
+  - from: tools/birefnet/ben2-fp16.onnx
+    to: models/ben2-fp16.onnx
+  - from: tools/upscayl-ncnn
+    to: upscayl-ncnn
 win:
   icon: src/app/favicon.ico
   target:
@@ -35,3 +37,4 @@ publish:
   - provider: github
     owner: freshcreative-id
     repo: fci-studio
+    releaseType: release

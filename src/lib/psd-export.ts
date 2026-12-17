@@ -1,13 +1,12 @@
 import { writePsd } from "ag-psd"
+import { loadImageBitmap } from "@/lib/utils"
 
 async function loadImageToCanvas(
   src: string,
   width?: number,
   height?: number
 ): Promise<HTMLCanvasElement> {
-  const res = await fetch(src)
-  const blob = await res.blob()
-  const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" })
+  const bitmap = await loadImageBitmap(src)
   try {
     const w = width ?? bitmap.width
     const h = height ?? bitmap.height

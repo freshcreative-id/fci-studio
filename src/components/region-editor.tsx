@@ -116,6 +116,7 @@ function useTargetRect(selector: string) {
     let frame = 0
 
     const measure = () => {
+      frame = 0
       const root = rootRef.current
       const image = document.querySelector<HTMLImageElement>(selector)
 
@@ -163,12 +164,38 @@ function useTargetRect(selector: string) {
           }
         }
       }
-
-      frame = window.requestAnimationFrame(measure)
     }
 
-    frame = window.requestAnimationFrame(measure)
-    return () => window.cancelAnimationFrame(frame)
+    const scheduleMeasure = () => {
+      if (!frame) {
+        frame = window.requestAnimationFrame(measure)
+      }
+    }
+
+    scheduleMeasure()
+
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleMeasure) : null
+    const image = document.querySelector<HTMLImageElement>(selector)
+    if (observer) {
+      if (rootRef.current) observer.observe(rootRef.current)
+      if (image) {
+        observer.observe(image)
+        if (image.parentElement) observer.observe(image.parentElement)
+      }
+    }
+    image?.addEventListener("load", scheduleMeasure)
+    image?.addEventListener("error", scheduleMeasure)
+    window.addEventListener("resize", scheduleMeasure)
+    window.addEventListener("scroll", scheduleMeasure, true)
+
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      observer?.disconnect()
+      image?.removeEventListener("load", scheduleMeasure)
+      image?.removeEventListener("error", scheduleMeasure)
+      window.removeEventListener("resize", scheduleMeasure)
+      window.removeEventListener("scroll", scheduleMeasure, true)
+    }
   }, [selector])
 
   return { rootRef, rect, imageRectRef, failed }
@@ -205,6 +232,7 @@ export function RegionEditor({
   >([])
   const referenceInputRef = useRef<HTMLInputElement | null>(null)
   const referenceItemsRef = useRef(referenceItems)
+  const smartMasksRef = useRef(smartMasks)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -213,8 +241,15 @@ export function RegionEditor({
   }, [referenceItems])
 
   useEffect(() => {
+    smartMasksRef.current = smartMasks
+  }, [smartMasks])
+
+  useEffect(() => {
     return () => {
       for (const item of referenceItemsRef.current) {
+        URL.revokeObjectURL(item.previewUrl)
+      }
+      for (const item of smartMasksRef.current) {
         URL.revokeObjectURL(item.previewUrl)
       }
     }

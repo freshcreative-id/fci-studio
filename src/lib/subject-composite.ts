@@ -1,29 +1,22 @@
+import { blobToDataUrl } from "@/lib/utils"
+
 const MODEL_INPUT_SIZE = 1024
 const PIXEL_COUNT = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
 const MAX_CUTOUT_CACHE = 4
 
 const cutoutBlobCache = new Map<string, Blob>()
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read image blob."))
-    reader.readAsDataURL(blob)
-  })
-}
-
 function refineAlphaMask(src: Uint8Array, mw: number, mh: number): Uint8Array {
   const pixelCount = mw * mh
   const out = new Uint8Array(pixelCount)
   for (let i = 0; i < pixelCount; i += 1) {
     const a = src[i] ?? 0
-    if (a <= 65) {
+    if (a <= 45) {
       out[i] = 0
-    } else if (a >= 205) {
+    } else if (a >= 220) {
       out[i] = 255
     } else {
-      out[i] = Math.round(((a - 65) / (205 - 65)) * 255)
+      out[i] = Math.round(((a - 45) / (220 - 45)) * 255)
     }
   }
   return out
@@ -86,24 +79,11 @@ export function preloadBiRefNet(_onProgress?: (progress: number) => void): Promi
 }
 
 /**
- * Removes the background using server-side BiRefNet (onnxruntime-node)
- * and returns a transparent PNG Blob at original camera resolution.
+ * Runs the server-side cutout model on a bitmap (squashed to 1024x1024) and returns the sealed alpha mask.
  */
-export async function removeBackgroundCutout(originalFile: File): Promise<Blob> {
-  const cacheKey = `${originalFile.name}-${originalFile.size}-${originalFile.lastModified}`
-  const cached = cutoutBlobCache.get(cacheKey)
-  if (cached) {
-    return cached
-  }
-
-  const bitmap = await createImageBitmap(originalFile, { imageOrientation: "from-image" })
+async function inferSealedMask(bitmap: ImageBitmap): Promise<Uint8Array> {
   let inputCanvas: OffscreenCanvas | null = null
-  let smallMaskCanvas: OffscreenCanvas | null = null
-  let cutoutCanvas: OffscreenCanvas | null = null
   try {
-    const origWidth = bitmap.width
-    const origHeight = bitmap.height
-
     inputCanvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
     const inputCtx = inputCanvas.getContext("2d")
     if (!inputCtx) throw new Error("Canvas 2D context unavailable.")
@@ -133,10 +113,48 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
 
     const rawMask = new Uint8Array(await res.arrayBuffer())
     if (rawMask.byteLength !== PIXEL_COUNT) {
-      throw new Error("Unexpected mask size from BiRefNet server.")
+      throw new Error("Unexpected mask size from cutout server.")
     }
+    return refineAlphaMask(rawMask, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+  } finally {
+    if (inputCanvas) {
+      inputCanvas.width = 0
+      inputCanvas.height = 0
+    }
+  }
+}
 
-    const sealedMask = refineAlphaMask(rawMask, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+/**
+ * Returns the subject silhouette (1024x1024 alpha) for any image blob.
+ */
+export async function computeSubjectSilhouette(source: Blob): Promise<Uint8Array> {
+  const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" })
+  try {
+    return await inferSealedMask(bitmap)
+  } finally {
+    bitmap.close()
+  }
+}
+
+/**
+ * Removes the background using server-side BiRefNet (onnxruntime-node)
+ * and returns a transparent PNG Blob at original camera resolution.
+ */
+export async function removeBackgroundCutout(originalFile: File): Promise<Blob> {
+  const cacheKey = `${originalFile.name}-${originalFile.size}-${originalFile.lastModified}`
+  const cached = cutoutBlobCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
+  const bitmap = await createImageBitmap(originalFile, { imageOrientation: "from-image" })
+  let smallMaskCanvas: OffscreenCanvas | null = null
+  let cutoutCanvas: OffscreenCanvas | null = null
+  try {
+    const origWidth = bitmap.width
+    const origHeight = bitmap.height
+
+    const sealedMask = await inferSealedMask(bitmap)
     const maskRgba = new Uint8ClampedArray(PIXEL_COUNT * 4)
     for (let i = 0; i < PIXEL_COUNT; i += 1) {
       const o = i * 4
@@ -180,10 +198,6 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     return cutoutBlob
   } finally {
     bitmap.close()
-    if (inputCanvas) {
-      inputCanvas.width = 0
-      inputCanvas.height = 0
-    }
     if (smallMaskCanvas) {
       smallMaskCanvas.width = 0
       smallMaskCanvas.height = 0
@@ -201,4 +215,100 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
 export async function cutoutOriginalSubjectDataUrl(originalFile: File): Promise<string> {
   const blob = await removeBackgroundCutout(originalFile)
   return blobToDataUrl(blob)
+}
+
+/**
+ * Prepares a matched (image, mask) pair for OpenAI /v1/images/edits so the API locks the
+ * original subject + camera framing 1:1 while regenerating only the transparent background.
+ * Reuses removeBackgroundCutout() so the 26MP cutout stays cached for post-generation composite.
+ */
+export async function prepareSubjectMaskEditPair(
+  originalFile: File
+): Promise<{ imageFile: File; maskFile: File }> {
+  const cutoutBlob = await removeBackgroundCutout(originalFile)
+  const [origBitmap, cutoutBitmap] = await Promise.all([
+    createImageBitmap(originalFile, { imageOrientation: "from-image" }),
+    createImageBitmap(cutoutBlob, { imageOrientation: "from-image" }),
+  ])
+
+  let imgCanvas: OffscreenCanvas | null = null
+  let maskCanvas: OffscreenCanvas | null = null
+  try {
+    const maxSide = 1536
+    const scale = Math.min(1, maxSide / Math.max(origBitmap.width, origBitmap.height))
+    const ew = Math.max(64, Math.round(origBitmap.width * scale))
+    const eh = Math.max(64, Math.round(origBitmap.height * scale))
+
+    imgCanvas = new OffscreenCanvas(ew, eh)
+    const imgCtx = imgCanvas.getContext("2d")
+    if (!imgCtx) throw new Error("Canvas 2D context unavailable.")
+    imgCtx.imageSmoothingEnabled = true
+    imgCtx.imageSmoothingQuality = "high"
+    imgCtx.drawImage(origBitmap, 0, 0, ew, eh)
+
+    maskCanvas = new OffscreenCanvas(ew, eh)
+    const maskCtx = maskCanvas.getContext("2d")
+    if (!maskCtx) throw new Error("Mask canvas context unavailable.")
+    maskCtx.imageSmoothingEnabled = true
+    maskCtx.imageSmoothingQuality = "high"
+    maskCtx.drawImage(cutoutBitmap, 0, 0, ew, eh)
+
+    const maskImg = maskCtx.getImageData(0, 0, ew, eh)
+    const srcAlpha = new Uint8Array(ew * eh)
+    for (let i = 0; i < ew * eh; i += 1) {
+      srcAlpha[i] = maskImg.data[i * 4 + 3] >= 128 ? 1 : 0
+    }
+
+    // Erode protected subject inward by 3px so AI paints slightly under the edge (anti-halo).
+    const erodeR = 3
+    const out = new Uint8ClampedArray(ew * eh * 4)
+    for (let y = 0; y < eh; y += 1) {
+      const row = y * ew
+      for (let x = 0; x < ew; x += 1) {
+        if (srcAlpha[row + x] === 0) continue
+        let keep = 1
+        const y0 = Math.max(0, y - erodeR)
+        const y1 = Math.min(eh - 1, y + erodeR)
+        const x0 = Math.max(0, x - erodeR)
+        const x1 = Math.min(ew - 1, x + erodeR)
+        for (let ny = y0; ny <= y1 && keep; ny += 1) {
+          const nrow = ny * ew
+          for (let nx = x0; nx <= x1; nx += 1) {
+            if (srcAlpha[nrow + nx] === 0) {
+              keep = 0
+              break
+            }
+          }
+        }
+        if (keep) {
+          // Opaque = protected subject; transparent = editable background.
+          out[(row + x) * 4 + 3] = 255
+        }
+      }
+    }
+
+    maskCtx.putImageData(new ImageData(out, ew, eh), 0, 0)
+
+    const [imgBlob, maskBlob] = await Promise.all([
+      imgCanvas.convertToBlob({ type: "image/jpeg", quality: 0.94 }),
+      maskCanvas.convertToBlob({ type: "image/png" }),
+    ])
+
+    const baseName = originalFile.name.replace(/\.[^.]+$/, "") || "subject"
+    return {
+      imageFile: new File([imgBlob], `${baseName}.jpg`, { type: "image/jpeg" }),
+      maskFile: new File([maskBlob], `${baseName}-mask.png`, { type: "image/png" }),
+    }
+  } finally {
+    origBitmap.close()
+    cutoutBitmap.close()
+    if (imgCanvas) {
+      imgCanvas.width = 0
+      imgCanvas.height = 0
+    }
+    if (maskCanvas) {
+      maskCanvas.width = 0
+      maskCanvas.height = 0
+    }
+  }
 }

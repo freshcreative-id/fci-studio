@@ -3,6 +3,7 @@
 import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
 import {
   BlendIcon,
   CheckIcon,
@@ -41,21 +42,6 @@ type SubjectEraserDialogProps = {
   subjectSrc: string
   onApply: (result: { subjectLayerSrc: string; compositedSrc: string }) => void
   onClose: () => void
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read blob."))
-    reader.readAsDataURL(blob)
-  })
-}
-
-async function loadBitmap(src: string): Promise<ImageBitmap> {
-  const res = await fetch(src)
-  const blob = await res.blob()
-  return createImageBitmap(blob, { imageOrientation: "from-image" })
 }
 
 function paintStroke(
@@ -101,8 +87,10 @@ function paintStroke(
     return
   }
 
-  // Restore mode: stamp original subject pixels along the stroke path.
+  // Restore mode: stamp original subject pixels only within the brush bounding rect.
   const radius = stroke.size / 2
+  const srcW = origSubject.width
+  const srcH = origSubject.height
   ctx.save()
   ctx.globalCompositeOperation = "source-over"
   for (let i = 0; i < stroke.points.length; i += 1) {
@@ -114,11 +102,16 @@ function paintStroke(
       const t = s / steps
       const cx = prev.x + (a.x - prev.x) * t
       const cy = prev.y + (a.y - prev.y) * t
+      const sx = Math.max(0, Math.floor(cx - radius))
+      const sy = Math.max(0, Math.floor(cy - radius))
+      const sw = Math.min(srcW, Math.ceil(cx + radius)) - sx
+      const sh = Math.min(srcH, Math.ceil(cy + radius)) - sy
+      if (sw <= 0 || sh <= 0) continue
       ctx.save()
       ctx.beginPath()
       ctx.arc(cx, cy, radius, 0, Math.PI * 2)
       ctx.clip()
-      ctx.drawImage(origSubject, 0, 0)
+      ctx.drawImage(origSubject, sx, sy, sw, sh, sx, sy, sw, sh)
       ctx.restore()
     }
   }
@@ -171,6 +164,7 @@ export function SubjectEraserDialog({
   useEffect(() => {
     if (!open) return
     let cancelled = false
+    const canvasEl = canvasRef.current
     strokesRef.current = []
     redoStackRef.current = []
 
@@ -211,7 +205,15 @@ export function SubjectEraserDialog({
       cancelled = true
       bgBitmapRef.current?.close()
       bgBitmapRef.current = null
-      origSubjectRef.current = null
+      if (origSubjectRef.current) {
+        origSubjectRef.current.width = 0
+        origSubjectRef.current.height = 0
+        origSubjectRef.current = null
+      }
+      if (canvasEl) {
+        canvasEl.width = 0
+        canvasEl.height = 0
+      }
     }
   }, [open, backgroundSrc, subjectSrc])
 

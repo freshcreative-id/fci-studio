@@ -39,11 +39,28 @@ self.onmessage = async (event: MessageEvent) => {
     const { model, processor } = await getBundle()
 
     if (imageKey !== cachedKey || !cachedRawImage || !cachedEmbeddings) {
+      if (cachedEmbeddings && typeof cachedEmbeddings === "object") {
+        for (const val of Object.values(cachedEmbeddings)) {
+          if (val && typeof (val as { dispose?: () => void }).dispose === "function") {
+            ;(val as { dispose: () => void }).dispose()
+          }
+        }
+      }
       cachedRawImage = await RawImage.fromBlob(imageBlob)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const imageInputs = await (processor as any)(cachedRawImage)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      cachedEmbeddings = await (model as any).get_image_embeddings(imageInputs)
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        cachedEmbeddings = await (model as any).get_image_embeddings(imageInputs)
+      } finally {
+        if (imageInputs && typeof imageInputs === "object") {
+          for (const val of Object.values(imageInputs)) {
+            if (val && typeof (val as { dispose?: () => void }).dispose === "function") {
+              ;(val as { dispose: () => void }).dispose()
+            }
+          }
+        }
+      }
       cachedKey = imageKey
     }
 

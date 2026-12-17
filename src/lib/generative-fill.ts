@@ -8,6 +8,7 @@
  */
 
 import { applyToneCorrection, fitTone, localTone } from "@/lib/tone-match"
+import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
 
 export type FillAction = "remove" | "repair" | "fill"
 
@@ -162,20 +163,6 @@ function createCanvas(width: number, height: number) {
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = "high"
   return { canvas, ctx }
-}
-
-async function loadBitmap(src: string) {
-  const res = await fetch(src)
-  return createImageBitmap(await res.blob(), { imageOrientation: "from-image" })
-}
-
-function blobToDataUrl(blob: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read blob."))
-    reader.readAsDataURL(blob)
-  })
 }
 
 async function normalizeReferenceFile(file: File, index: number): Promise<File> {

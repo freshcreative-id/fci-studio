@@ -1,6 +1,6 @@
 {
   "name": "fci-studio",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "FCI Studio AI Image Workspace",
   "author": "Fresh Creative",
   "main": "electron/main.cjs",

@@ -1,5 +1,6 @@
 "use client"
 
+import dynamic from "next/dynamic"
 import Image from "next/image"
 import type { DragEvent } from "react"
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
@@ -51,9 +52,16 @@ import {
 } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
-import { RegionEditor } from "@/components/region-editor"
-import { SubjectEraserDialog } from "@/components/subject-eraser-dialog"
 import { SlashPromptTextarea } from "@/components/slash-prompt-textarea"
+
+const RegionEditor = dynamic(
+  () => import("@/components/region-editor").then((m) => m.RegionEditor),
+  { ssr: false }
+)
+const SubjectEraserDialog = dynamic(
+  () => import("@/components/subject-eraser-dialog").then((m) => m.SubjectEraserDialog),
+  { ssr: false }
+)
 import { UpdateButton } from "@/components/update-button"
 import {
   Select,
@@ -92,13 +100,14 @@ import {
 } from "@/lib/result-cache"
 import {
   cutoutOriginalSubjectDataUrl,
+  prepareSubjectMaskEditPair,
 } from "@/lib/subject-composite"
 import { harmonizeSubjectWithBackground } from "@/lib/color-harmonize"
-import { exportResultAsPsd } from "@/lib/psd-export"
 import { getRegionEditCopy, type RegionEditAction } from "@/lib/region-edit"
 import { expandSlashCommands } from "@/lib/slash-commands"
 import { createFillSession } from "@/lib/generative-fill"
-import { cn } from "@/lib/utils"
+import { cn, blobToDataUrl, loadImageBitmap } from "@/lib/utils"
+import packageJson from "../../package.json"
 
 const MAX_UPLOADS = 20
 const MAX_FILE_SIZE = 20 * 1024 * 1024
@@ -1693,7 +1702,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   async function callProxy(
     requestedCount: number,
     targetUploads: UploadPreview[],
-    continuesResult: boolean
+    continuesResult: boolean,
+    subjectMaskPair?: { imageFile: File; maskFile: File } | null
   ): Promise<{ endpoint: string; images: GeneratedImage[]; usage?: ImageUsage }> {
     const formData = new FormData()
     const expandedPrompt = expandSlashCommands(prompt).prompt
@@ -1714,9 +1724,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     formData.append("prompt", requestPrompt)
     formData.append("quality", quality)
     formData.append("size", size)
+    if (preserveOriginalSubject) {
+      formData.append("preserveSubject", "true")
+    }
 
-    for (const upload of targetUploads) {
-      formData.append("images", upload.file, upload.file.name)
+    if (subjectMaskPair) {
+      formData.append("images", subjectMaskPair.imageFile, subjectMaskPair.imageFile.name)
+      formData.append("mask", subjectMaskPair.maskFile, subjectMaskPair.maskFile.name)
+    } else {
+      for (const upload of targetUploads) {
+        formData.append("images", upload.file, upload.file.name)
+      }
     }
     for (const style of styleUploads) {
       formData.append("styleImages", style.file, style.file.name)
@@ -1941,7 +1959,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               target.uploads[0]?.file)
             : target.uploads[0]?.file
 
-          const topUp = await callProxy(1, target.uploads, target.continuesResult)
+          let subjectMaskPair: { imageFile: File; maskFile: File } | null = null
+          if (preserveOriginalSubject && subjectFile && !target.continuesResult) {
+            try {
+              updateStatus(formatStepLabel(targetIndex, "Locking subject mask..."), stepPct(0.12))
+              subjectMaskPair = await prepareSubjectMaskEditPair(subjectFile)
+            } catch {
+              subjectMaskPair = null
+            }
+          }
+
+          updateStatus(formatStepLabel(targetIndex, "Generating AI image..."), stepPct(0.2))
+          const topUp = await callProxy(1, target.uploads, target.continuesResult, subjectMaskPair)
           const singleResponse: StudioResponse = {
             endpoint: topUp.endpoint,
             generation: nextGeneration,
@@ -2083,6 +2112,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             resolvedRefKey = generatedUpload.id
             setUploads((current) => {
               const merged = [...current, generatedUpload]
+              if (merged.length > MAX_UPLOADS) {
+                for (const dropped of merged.slice(MAX_UPLOADS)) {
+                  URL.revokeObjectURL(dropped.url)
+                }
+              }
               return merged.slice(0, MAX_UPLOADS)
             })
             setSelectedUploadIds([generatedUpload.id])
@@ -2330,6 +2364,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
 
     if (chosen.includes("psd")) {
+      const { exportResultAsPsd } = await import("@/lib/psd-export")
       await exportResultAsPsd({
         src: image.src,
         backgroundLayerSrc: image.backgroundLayerSrc,
@@ -2529,39 +2564,35 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         selectedImage?.subjectLayerSrc &&
         (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
     )
-    const loadBitmap = async (src: string) => {
-      const res = await fetch(src)
-      const blob = await res.blob()
-      return createImageBitmap(blob, { imageOrientation: "from-image" })
-    }
-    const bgBitmap = await loadBitmap(
+    const bgBitmap = await loadImageBitmap(
       useLayerSplit ? selectedImage!.backgroundLayerSrc! : sourceTargetSrc
     )
-    const fgBitmap = useLayerSplit ? await loadBitmap(selectedImage!.subjectLayerSrc!) : null
+    const fgBitmap = useLayerSplit ? await loadImageBitmap(selectedImage!.subjectLayerSrc!) : null
+    let canvas: OffscreenCanvas | null = null
+    let bgCanvas: OffscreenCanvas | null = null
+    let fgCanvas: OffscreenCanvas | null = null
     try {
-      const canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+      canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
       const ctx = canvas.getContext("2d")
       if (!ctx) return
-      const drawVignette = (strength: number) => {
+      const drawVignette = (
+        targetCtx: OffscreenCanvasRenderingContext2D,
+        width: number,
+        height: number,
+        strength: number
+      ) => {
         if (strength <= 0) return
-        const cx = bgBitmap.width / 2
-        const cy = bgBitmap.height / 2
+        const cx = width / 2
+        const cy = height / 2
         const radius = Math.hypot(cx, cy)
-        const grad = ctx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
+        const grad = targetCtx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
         grad.addColorStop(0, "rgba(0,0,0,0)")
         grad.addColorStop(1, `rgba(0,0,0,${(strength / 100) * 0.85})`)
-        ctx.fillStyle = grad
-        ctx.fillRect(0, 0, bgBitmap.width, bgBitmap.height)
+        targetCtx.fillStyle = grad
+        targetCtx.fillRect(0, 0, width, height)
       }
       let nextBackgroundLayerSrc = selectedImage?.backgroundLayerSrc
       let nextSubjectLayerSrc = selectedImage?.subjectLayerSrc
-      const toDataUrl = (b: Blob) =>
-        new Promise<string>((resolve, reject) => {
-          const reader = new FileReader()
-          reader.onload = () => resolve(String(reader.result))
-          reader.onerror = () => reject(reader.error ?? new Error("Failed to apply adjustments."))
-          reader.readAsDataURL(b)
-        })
       if (useLayerSplit && fgBitmap) {
         const bgFilter = [buildCssFilter(layerAdjustments.background), buildCssFilter(layerAdjustments.all)]
           .filter(Boolean)
@@ -2569,7 +2600,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         const fgFilter = [buildCssFilter(layerAdjustments.subject), buildCssFilter(layerAdjustments.all)]
           .filter(Boolean)
           .join(" ")
-        const bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
         const bgCtx = bgCanvas.getContext("2d")
         if (bgCtx) {
           bgCtx.filter = bgFilter || "none"
@@ -2581,21 +2612,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             bgBitmap.height,
             layerAdjustments.background.warmth + layerAdjustments.all.warmth
           )
-          if (backgroundVignette > 0) {
-            const cx = bgBitmap.width / 2
-            const cy = bgBitmap.height / 2
-            const radius = Math.hypot(cx, cy)
-            const grad = bgCtx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
-            grad.addColorStop(0, "rgba(0,0,0,0)")
-            grad.addColorStop(1, `rgba(0,0,0,${(backgroundVignette / 100) * 0.85})`)
-            bgCtx.fillStyle = grad
-            bgCtx.fillRect(0, 0, bgBitmap.width, bgBitmap.height)
-          }
-          nextBackgroundLayerSrc = await toDataUrl(
+          drawVignette(bgCtx, bgBitmap.width, bgBitmap.height, backgroundVignette)
+          nextBackgroundLayerSrc = await blobToDataUrl(
             await bgCanvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
           )
         }
-        const fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
         const fgCtx = fgCanvas.getContext("2d")
         if (fgCtx) {
           fgCtx.filter = fgFilter || "none"
@@ -2607,23 +2629,23 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             bgBitmap.height,
             layerAdjustments.subject.warmth + layerAdjustments.all.warmth
           )
-          nextSubjectLayerSrc = await toDataUrl(
+          nextSubjectLayerSrc = await blobToDataUrl(
             await fgCanvas.convertToBlob({ type: "image/png" })
           )
         }
         ctx.drawImage(bgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
         ctx.drawImage(fgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
-        drawVignette(allVignette)
+        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
       } else {
         ctx.filter = buildCssFilter(layerAdjustments.all) || "none"
         ctx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
         ctx.filter = "none"
         applyTemperatureToCanvas(ctx, bgBitmap.width, bgBitmap.height, layerAdjustments.all.warmth)
-        drawVignette(allVignette)
+        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
       }
       ctx.filter = "none"
       const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
-      const dataUrl = await toDataUrl(outBlob)
+      const dataUrl = await blobToDataUrl(outBlob)
       const adjustedResponse: StudioResponse = result && selectedImage
         ? {
             ...result,
@@ -2667,6 +2689,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     } finally {
       bgBitmap.close()
       fgBitmap?.close()
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      if (bgCanvas) {
+        bgCanvas.width = 0
+        bgCanvas.height = 0
+      }
+      if (fgCanvas) {
+        fgCanvas.width = 0
+        fgCanvas.height = 0
+      }
       setIsApplyingAdjustments(false)
     }
   }
@@ -2845,6 +2879,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             />
             <span className="text-base font-bold tracking-tight text-foreground sm:text-lg">
               FCI <span className="font-normal text-muted-foreground">Studio</span>
+            </span>
+            <span className="rounded-full border bg-muted/40 px-2 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+              v{packageJson.version}
             </span>
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
@@ -3440,7 +3477,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         })
                       }
                       if (accepted.length) {
-                        setStyleUploads((current) => [...current, ...accepted].slice(0, 2))
+                        setStyleUploads((current) => {
+                          const merged = [...current, ...accepted]
+                          if (merged.length > 2) {
+                            for (const dropped of merged.slice(2)) {
+                              URL.revokeObjectURL(dropped.url)
+                            }
+                          }
+                          return merged.slice(0, 2)
+                        })
                       }
                       event.target.value = ""
                     }}

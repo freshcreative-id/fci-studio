@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-require-imports */
 const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron")
 const { spawn } = require("node:child_process")
 const { existsSync } = require("node:fs")
@@ -91,6 +90,9 @@ async function startApp() {
       FCI_MODELS_DIR: app.isPackaged
         ? path.join(process.resourcesPath, "models")
         : path.join(__dirname, "..", "tools", "birefnet"),
+      FCI_UPSCAYL_DIR: app.isPackaged
+        ? path.join(process.resourcesPath, "upscayl-ncnn")
+        : path.join(__dirname, "..", "tools", "upscayl-ncnn"),
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,

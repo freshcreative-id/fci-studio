@@ -6,6 +6,9 @@ const nextConfig: NextConfig = {
   output: "standalone",
   assetPrefix: assetPrefix || undefined,
   serverExternalPackages: ["onnxruntime-node"],
+  experimental: {
+    optimizePackageImports: ["lucide-react"],
+  },
   async headers() {
     return [
       {

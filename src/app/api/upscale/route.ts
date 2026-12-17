@@ -7,14 +7,14 @@ import { NextResponse } from "next/server"
 
 const execFileAsync = promisify(execFile)
 
+const UPSCAYL_BASE_DIR =
+  process.env.FCI_UPSCAYL_DIR || path.join(process.cwd(), "tools", "upscayl-ncnn")
 const UPSCAYL_EXE = path.join(
-  process.cwd(),
-  "tools",
-  "upscayl-ncnn",
+  UPSCAYL_BASE_DIR,
   "upscayl-bin-20251207-174704-windows",
   "upscayl-bin.exe"
 )
-const MODELS_DIR = path.join(process.cwd(), "tools", "upscayl-ncnn", "models")
+const MODELS_DIR = path.join(UPSCAYL_BASE_DIR, "models")
 
 // Serialize Vulkan GPU upscaling so batch requests never OOM VRAM by spawning parallel upscayl-bin processes.
 let upscaleQueue: Promise<void> = Promise.resolve()
@@ -42,8 +42,8 @@ export async function POST(request: Request) {
 
     const body = (await request.json()) as { imageDataUrl?: string; scale?: number }
     const imageDataUrl = body?.imageDataUrl
-    if (!imageDataUrl || !imageDataUrl.startsWith("data:image/")) {
-      return NextResponse.json({ error: "Invalid image data URL." }, { status: 400 })
+    if (!imageDataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageDataUrl)) {
+      return NextResponse.json({ error: "Invalid raster image data URL." }, { status: 400 })
     }
 
     const base64Marker = ";base64,"

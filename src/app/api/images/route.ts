@@ -185,6 +185,7 @@ export async function POST(request: Request) {
     const model = getText(incomingFormData, "model", "gpt-image-2.6-sunburst")
     const maskField = incomingFormData.get("mask")
     const mask = maskField instanceof File && maskField.size > 0 ? maskField : null
+    const preserveSubject = getText(incomingFormData, "preserveSubject", "") === "true"
 
     if (mask) {
       if (images.length === 0) {
@@ -235,22 +236,28 @@ export async function POST(request: Request) {
     let effectivePrompt = prompt
     let editImages = images
     if (styleImages.length > 0) {
+      // Always pass both the target image (Image 1) and reference image(s) (Image 2+)
+      // so the image model sees the exact fixture/lamp pixels like ChatGPT/Codex app.
+      editImages = [...images, ...styleImages]
+
+      let styleDescription = ""
       try {
-        const { description: styleDescription } = await describeStyleImages({
-          client,
-          files: styleImages,
-        })
-
-        // Always pass both the target image (Image 1) and reference image(s) (Image 2+)
-        // so the image model sees the exact fixture/lamp pixels like ChatGPT/Codex app.
-        editImages = [...images, ...styleImages]
-
-        if (styleDescription) {
-          effectivePrompt = `${prompt}\n\nIMAGE ROLES: Image 1 is the target photo—preserve ONLY the people, poses, outfits, and exact camera angle/framing from Image 1. Image 2 is strictly a visual reference for fixtures, lighting, and surface style—do NOT copy any people or camera framing from Image 2.\nEXACT FIXTURE & ENVIRONMENT BLUEPRINT: ${styleDescription}`
-        }
+        const described = await describeStyleImages({ client, files: styleImages })
+        styleDescription = described.description ?? ""
       } catch {
-        editImages = [...images, ...styleImages]
+        // Vision analysis is optional; the role rules below always apply.
       }
+
+      const roles =
+        "IMAGE ROLES: Image 1 is the target photo and the ONLY source of composition. Keep its exact canvas framing, crop, camera distance, camera angle, and the people's position, pose, outfit, proportions, and size in the frame. " +
+        "Image 2 is strictly a visual reference for fixtures, lighting, wall/floor materials, and surface style. Ignore Image 2's framing, crop, scale, zoom, and any people in it."
+      effectivePrompt = styleDescription
+        ? `${roles}\n\n${prompt}\n\nEXACT FIXTURE & ENVIRONMENT BLUEPRINT: ${styleDescription}`
+        : `${roles}\n\n${prompt}`
+    }
+
+    if (preserveSubject && editImages.length > 0) {
+      effectivePrompt = `${effectivePrompt}\n\nSTRICT 1:1 SUBJECT & WARDROBE LOCK: Keep the entire person from Image 1 and EVERYTHING they are wearing (face, hair/hijab, shirt, vest, sleeves, buttons, skirt width/drape/folds/hem, shoes, hands, accessories) locked 1:1 at the exact same pixel coordinates, silhouette outline, width, and height as Image 1. Do NOT zoom in or out, do NOT shift framing, do NOT widen or flare the skirt or sleeves, do NOT lengthen legs or shoes, and do NOT modify any clothing shape or silhouette. Only change the surrounding background, fixtures, and matching ambient lighting.`
     }
 
     let payload: unknown

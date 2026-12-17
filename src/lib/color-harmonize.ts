@@ -3,6 +3,9 @@
  * subject cutout with its background image in-browser without any ML model.
  */
 
+import { blobToDataUrl, loadImageBitmap } from "@/lib/utils"
+import { computeSubjectSilhouette } from "@/lib/subject-composite"
+
 // Precomputed 8-bit sRGB -> linear LUT & 12-bit linear -> sRGB LUT to avoid Math.pow per pixel on 26MP images.
 const SRGB_TO_LINEAR_LUT = new Float64Array(256)
 for (let i = 0; i < 256; i += 1) {
@@ -153,7 +156,7 @@ function computeRegionLabStats(
   }
 }
 
-interface SubjectAlignment {
+interface ForegroundFit {
   scale: number
   shiftXRatio: number
   shiftYRatio: number
@@ -161,115 +164,138 @@ interface SubjectAlignment {
   anchorYRatio: number
 }
 
-function computeSubjectAlignment(
+/**
+ * Fits the transparent original subject cutout (`fgData`) onto the AI-generated subject
+ * silhouette (`aiMask`) using strictly UNIFORM scale + shift (preserving real human body
+ * proportions) while keeping the AI background 100% untouched 1:1.
+ */
+function computeForegroundFit(
   fgData: Uint8ClampedArray,
-  bgData: Uint8ClampedArray,
+  aiMask: Uint8Array,
   sw: number,
   sh: number
-): SubjectAlignment {
-  const identity: SubjectAlignment = {
-    scale: 1,
-    shiftXRatio: 0,
-    shiftYRatio: 0,
-    anchorXRatio: 0.5,
-    anchorYRatio: 0.5,
-  }
-  const maxShift = 10
-  if (sw < 32 || sh < 32 || fgData.length === 0 || bgData.length === 0) {
-    return identity
+): ForegroundFit | null {
+  const MASK_SIZE = 1024
+  if (sw < 32 || sh < 32 || fgData.length === 0 || aiMask.length !== MASK_SIZE * MASK_SIZE) {
+    return null
   }
 
-  // Collect opaque foreground sample coordinates (every 2nd pixel) and compute centroid.
-  const pts: number[] = []
-  let sumX = 0
-  let sumY = 0
-  for (let y = 2; y < sh - 2; y += 2) {
-    for (let x = 2; x < sw - 2; x += 2) {
-      const i = (y * sw + x) * 4
-      if (fgData[i + 3] >= 200) {
-        const lum = fgData[i] * 0.3 + fgData[i + 1] * 0.59 + fgData[i + 2] * 0.11
-        pts.push(x, y, lum)
-        sumX += x
-        sumY += y
+  const orig = new Uint8Array(sw * sh)
+  let origArea = 0
+  let oMinX = sw
+  let oMaxX = -1
+  let oMinY = sh
+  let oMaxY = -1
+  const aiPts: number[] = []
+  let aMinX = sw
+  let aMaxX = -1
+  let aMinY = sh
+  let aMaxY = -1
+
+  for (let y = 0; y < sh; y += 1) {
+    const my = Math.min(MASK_SIZE - 1, Math.floor(((y + 0.5) / sh) * MASK_SIZE))
+    const row = y * sw
+    for (let x = 0; x < sw; x += 1) {
+      const i = row + x
+      if (fgData[i * 4 + 3] >= 128) {
+        orig[i] = 1
+        origArea += 1
+        if (x < oMinX) oMinX = x
+        if (x > oMaxX) oMaxX = x
+        if (y < oMinY) oMinY = y
+        if (y > oMaxY) oMaxY = y
+      }
+      const mx = Math.min(MASK_SIZE - 1, Math.floor(((x + 0.5) / sw) * MASK_SIZE))
+      if (aiMask[my * MASK_SIZE + mx] >= 128) {
+        aiPts.push(x, y)
+        if (x < aMinX) aMinX = x
+        if (x > aMaxX) aMaxX = x
+        if (y < aMinY) aMinY = y
+        if (y > aMaxY) aMaxY = y
       }
     }
   }
-  const count = pts.length / 3
-  if (count < 150) {
-    return identity
-  }
 
-  const cx = sumX / count
-  const cy = sumY / count
+  const aiArea = aiPts.length / 2
+  if (origArea < 150 || aiArea < 150) return null
 
-  const evalTransform = (scale: number, dx: number, dy: number, cutoff: number): number => {
-    const invScale = 1 / scale
-    let err = 0
-    for (let p = 0; p < pts.length; p += 3) {
-      const bx = Math.round(cx + (pts[p] - cx - dx) * invScale)
-      const by = Math.round(cy + (pts[p + 1] - cy - dy) * invScale)
-      const clampedX = bx < 0 ? 0 : bx >= sw ? sw - 1 : bx
-      const clampedY = by < 0 ? 0 : by >= sh ? sh - 1 : by
-      const idx = (clampedY * sw + clampedX) * 4
-      const bgLum = bgData[idx] * 0.3 + bgData[idx + 1] * 0.59 + bgData[idx + 2] * 0.11
-      err += Math.abs(pts[p + 2] - bgLum)
-      if (err >= cutoff) return err
+  const ox = (oMinX + oMaxX) / 2
+  const oy = (oMinY + oMaxY) / 2
+  const stride = aiArea > 8000 ? 2 : 1
+  const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v)
+
+  type Params = { s: number; dx: number; dy: number }
+
+  const loss = ({ s, dx, dy }: Params): number => {
+    const invS = 1 / s
+    let covered = 0
+    let total = 0
+    for (let p = 0; p < aiPts.length; p += 2 * stride) {
+      const origX = Math.round(ox + (aiPts[p] - ox - dx) * invS)
+      const origY = Math.round(oy + (aiPts[p + 1] - oy - dy) * invS)
+      total += 1
+      if (origX >= 0 && origX < sw && origY >= 0 && origY < sh && orig[origY * sw + origX] === 1) {
+        covered += 1
+      }
     }
-    return err
+    const uncoveredAi = (total - covered) * stride
+    const scaledOrigArea = origArea * s * s
+    const excessOrig = Math.max(0, scaledOrigArea - covered * stride)
+    return uncoveredAi + 0.28 * excessOrig
   }
 
-  const zeroError = evalTransform(1, 0, 0, Number.POSITIVE_INFINITY)
-  let bestScale = 1
-  let bestDx = 0
-  let bestDy = 0
-  let bestError = zeroError
-
-  // Coarse pass: uniform scale (0.93..1.07) + shift (-maxShift..maxShift, step 2)
-  const scales = [0.93, 0.95, 0.97, 0.985, 1, 1.015, 1.03, 1.05, 1.07]
-  for (const s of scales) {
-    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
-      for (let dx = -maxShift; dx <= maxShift; dx += 2) {
-        const err = evalTransform(s, dx, dy, bestError)
-        if (err < bestError) {
-          bestError = err
-          bestScale = s
-          bestDx = dx
-          bestDy = dy
+  const descend = (start: Params): { params: Params; value: number } => {
+    let best = { ...start }
+    let bestLoss = loss(best)
+    let steps = { s: 0.02, dx: 2, dy: 2 }
+    for (let round = 0; round < 6; round += 1) {
+      let improved = true
+      let guard = 0
+      while (improved && guard < 24) {
+        improved = false
+        guard += 1
+        for (const key of ["s", "dx", "dy"] as const) {
+          for (const dir of [-1, 1]) {
+            const candidate: Params = { ...best, [key]: best[key] + dir * steps[key] }
+            candidate.s = clamp(candidate.s, 0.94, 1.08)
+            const value = loss(candidate)
+            if (value < bestLoss - 1e-6) {
+              best = candidate
+              bestLoss = value
+              improved = true
+            }
+          }
         }
       }
+      steps = { s: steps.s / 2, dx: steps.dx / 2, dy: steps.dy / 2 }
     }
+    return { params: best, value: bestLoss }
   }
 
-  // Fine pass: 1px shift + 0.005 scale refinement around coarse winner
-  const fineScales = [bestScale - 0.005, bestScale, bestScale + 0.005]
-  const baseDx = bestDx
-  const baseDy = bestDy
-  for (const s of fineScales) {
-    if (s < 0.9 || s > 1.1) continue
-    for (let dy = baseDy - 1; dy <= baseDy + 1; dy += 1) {
-      for (let dx = baseDx - 1; dx <= baseDx + 1; dx += 1) {
-        const err = evalTransform(s, dx, dy, bestError)
-        if (err < bestError) {
-          bestError = err
-          bestScale = s
-          bestDx = dx
-          bestDy = dy
-        }
-      }
-    }
+  const identity: Params = { s: 1, dx: 0, dy: 0 }
+  const identityLoss = loss(identity)
+  const scaleFromH = (aMaxY - aMinY + 1) / (oMaxY - oMinY + 1)
+  const scaleFromW = (aMaxX - aMinX + 1) / (oMaxX - oMinX + 1)
+  const bboxStart: Params = {
+    s: clamp(Math.sqrt(scaleFromH * scaleFromW), 0.94, 1.08),
+    dx: (aMinX + aMaxX) / 2 - ox,
+    dy: (aMinY + aMaxY) / 2 - oy,
   }
 
-  // Only apply if alignment error improves meaningfully (>6%) over identity.
-  if (bestError >= zeroError * 0.94) {
-    return identity
+  const fromIdentity = descend(identity)
+  const fromBbox = descend(bboxStart)
+  const winner = fromBbox.value < fromIdentity.value ? fromBbox : fromIdentity
+
+  if (winner.value >= identityLoss * 0.96) {
+    return null
   }
 
   return {
-    scale: bestScale,
-    shiftXRatio: bestDx / sw,
-    shiftYRatio: bestDy / sh,
-    anchorXRatio: cx / sw,
-    anchorYRatio: cy / sh,
+    scale: winner.params.s,
+    shiftXRatio: winner.params.dx / sw,
+    shiftYRatio: winner.params.dy / sh,
+    anchorXRatio: ox / sw,
+    anchorYRatio: oy / sh,
   }
 }
 
@@ -294,21 +320,6 @@ function samplePairImageData(
   return { fgData, bgData, sw: w, sh: h }
 }
 
-async function loadImageBitmap(src: string): Promise<ImageBitmap> {
-  const res = await fetch(src)
-  const blob = await res.blob()
-  return createImageBitmap(blob, { imageOrientation: "from-image" })
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read blob."))
-    reader.readAsDataURL(blob)
-  })
-}
-
 /**
  * Harmonizes a transparent subject cutout to match the color & luminance
  * distribution of the background image, returning updated subject & composited data URLs.
@@ -324,13 +335,21 @@ export async function harmonizeSubjectWithBackground(
   ])
 
   let fgCanvas: OffscreenCanvas | null = null
+  let alignedFgCanvas: OffscreenCanvas | null = null
   let compCanvas: OffscreenCanvas | null = null
   let fgClosed = false
   let bgClosed = false
   try {
     const { fgData, bgData, sw, sh } = samplePairImageData(fgBitmap, bgBitmap)
     const { fgStats, targetStats } = computeRegionLabStats(fgData, bgData)
-    const alignment = computeSubjectAlignment(fgData, bgData, sw, sh)
+    let fgFit: ForegroundFit | null = null
+    try {
+      const bgBlobForMask = await (await fetch(backgroundSrc)).blob()
+      const aiMask = await computeSubjectSilhouette(bgBlobForMask)
+      fgFit = computeForegroundFit(fgData, aiMask, sw, sh)
+    } catch {
+      // If silhouette model is unavailable, draw original subject at 1:1.
+    }
 
     const w = fgBitmap.width
     const h = fgBitmap.height
@@ -409,42 +428,53 @@ export async function harmonizeSubjectWithBackground(
     }
 
     fgCtx.putImageData(imgData, 0, 0)
-    const subjectBlob = await fgCanvas.convertToBlob({ type: "image/webp", quality: 0.94 })
+
+    let activeFgCanvas = fgCanvas
+    if (fgFit) {
+      alignedFgCanvas = new OffscreenCanvas(w, h)
+      const alignedCtx = alignedFgCanvas.getContext("2d")
+      if (alignedCtx) {
+        alignedCtx.imageSmoothingEnabled = true
+        alignedCtx.imageSmoothingQuality = "high"
+        const anchorX = fgFit.anchorXRatio * w
+        const anchorY = fgFit.anchorYRatio * h
+        const shiftX = fgFit.shiftXRatio * w
+        const shiftY = fgFit.shiftYRatio * h
+        alignedCtx.save()
+        alignedCtx.translate(anchorX + shiftX, anchorY + shiftY)
+        alignedCtx.scale(fgFit.scale, fgFit.scale)
+        alignedCtx.translate(-anchorX, -anchorY)
+        alignedCtx.drawImage(fgCanvas, 0, 0, w, h)
+        alignedCtx.restore()
+        activeFgCanvas = alignedFgCanvas
+      }
+    }
+
+    const subjectBlob = await activeFgCanvas.convertToBlob({ type: "image/webp", quality: 0.94 })
 
     compCanvas = new OffscreenCanvas(w, h)
     const compCtx = compCanvas.getContext("2d")
     if (!compCtx) throw new Error("Canvas 2D context unavailable.")
     compCtx.imageSmoothingEnabled = true
     compCtx.imageSmoothingQuality = "high"
-    // Base draw ensures seamless edges if scale < 1 or translation exposes borders.
+    // Keep AI background 100% untouched 1:1 (zero border/ceiling distortion, zero patches).
     compCtx.drawImage(bgBitmap, 0, 0, w, h)
-    if (alignment.scale !== 1 || alignment.shiftXRatio !== 0 || alignment.shiftYRatio !== 0) {
-      const anchorX = alignment.anchorXRatio * w
-      const anchorY = alignment.anchorYRatio * h
-      const shiftX = alignment.shiftXRatio * w
-      const shiftY = alignment.shiftYRatio * h
-      compCtx.save()
-      compCtx.translate(anchorX + shiftX, anchorY + shiftY)
-      compCtx.scale(alignment.scale, alignment.scale)
-      compCtx.translate(-anchorX, -anchorY)
-      compCtx.drawImage(bgBitmap, 0, 0, w, h)
-      compCtx.restore()
-    }
     bgBitmap.close()
     bgClosed = true
 
-    const bgBlob =
-      backgroundSrc.startsWith("data:image/png") ||
-      alignment.scale !== 1 ||
-      alignment.shiftXRatio !== 0 ||
-      alignment.shiftYRatio !== 0
-        ? await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
-        : null
+    const bgBlob = backgroundSrc.startsWith("data:image/png")
+      ? await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
+      : null
 
-    compCtx.drawImage(fgCanvas, 0, 0, w, h)
+    compCtx.drawImage(activeFgCanvas, 0, 0, w, h)
     fgCanvas.width = 0
     fgCanvas.height = 0
     fgCanvas = null
+    if (alignedFgCanvas) {
+      alignedFgCanvas.width = 0
+      alignedFgCanvas.height = 0
+      alignedFgCanvas = null
+    }
 
     const compBlob = await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.92 })
     compCanvas.width = 0
@@ -464,6 +494,10 @@ export async function harmonizeSubjectWithBackground(
     if (fgCanvas) {
       fgCanvas.width = 0
       fgCanvas.height = 0
+    }
+    if (alignedFgCanvas) {
+      alignedFgCanvas.width = 0
+      alignedFgCanvas.height = 0
     }
     if (compCanvas) {
       compCanvas.width = 0

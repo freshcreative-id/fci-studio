@@ -8,6 +8,7 @@ export const runtime = "nodejs"
 export const maxDuration = 120
 
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
+const PRIMARY_MODEL_PATH = path.join(MODELS_DIR, "ben2-fp16.onnx")
 const PORTRAIT_FP16_PATH = path.join(MODELS_DIR, "birefnet-portrait-fp16.onnx")
 const LEGACY_FP32_PATH = path.join(process.cwd(), "tools", "birefnet", "model.onnx")
 const LEGACY_FP16_PATH = path.join(process.cwd(), "tools", "birefnet", "model_fp16.onnx")
@@ -80,11 +81,12 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function ensurePortraitModel(): Promise<string> {
+async function ensureCutoutModel(): Promise<string> {
+  if (await fileExists(PRIMARY_MODEL_PATH)) return PRIMARY_MODEL_PATH
   if (await fileExists(PORTRAIT_FP16_PATH)) return PORTRAIT_FP16_PATH
   if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
   if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
-  throw new Error(`Missing BiRefNet model in ${MODELS_DIR}.`)
+  throw new Error(`Missing cutout ONNX model in ${MODELS_DIR}.`)
 }
 
 async function createCpuSession(
@@ -107,7 +109,7 @@ async function createCpuSession(
 async function createPreferredSession(
   forceCpu = false
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
-  const modelPath = await ensurePortraitModel()
+  const modelPath = await ensureCutoutModel()
   if (!forceCpu) {
     try {
       const session = await ort.InferenceSession.create(modelPath, {
