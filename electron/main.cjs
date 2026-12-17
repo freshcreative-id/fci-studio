@@ -88,6 +88,7 @@ async function startApp() {
       NODE_ENV: "production",
       HOSTNAME: "127.0.0.1",
       PORT: String(port),
+      FCI_MODELS_DIR: path.join(app.getPath("userData"), "models"),
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,

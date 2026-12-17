@@ -1,14 +1,21 @@
-import { access } from "node:fs/promises"
+import { access, mkdir, rename, rm } from "node:fs/promises"
+import { createWriteStream } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import * as ort from "onnxruntime-node"
 import { NextResponse } from "next/server"
 
 export const runtime = "nodejs"
 export const maxDuration = 120
 
-const MODEL_FP32_PATH = path.join(process.cwd(), "tools", "birefnet", "model.onnx")
-const MODEL_FP16_PATH = path.join(process.cwd(), "tools", "birefnet", "model_fp16.onnx")
+const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
+const PORTRAIT_FP16_PATH = path.join(MODELS_DIR, "birefnet-portrait-fp16.onnx")
+const PORTRAIT_FP16_URL =
+  "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model_fp16.onnx"
+const LEGACY_FP32_PATH = path.join(process.cwd(), "tools", "birefnet", "model.onnx")
+const LEGACY_FP16_PATH = path.join(process.cwd(), "tools", "birefnet", "model_fp16.onnx")
 const SIZE = 1024
 const PIXEL_COUNT = SIZE * SIZE
 const IDLE_UNLOAD_MS = 120_000
@@ -78,11 +85,38 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function createCpuSession(): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
-  await access(MODEL_FP32_PATH)
+async function ensurePortraitModel(): Promise<string> {
+  if (await fileExists(PORTRAIT_FP16_PATH)) return PORTRAIT_FP16_PATH
+
+  await mkdir(MODELS_DIR, { recursive: true })
+  const tmpPath = `${PORTRAIT_FP16_PATH}.tmp`
+  await rm(tmpPath, { force: true })
+
+  try {
+    const response = await fetch(PORTRAIT_FP16_URL, { redirect: "follow" })
+    if (!response.ok || !response.body) {
+      throw new Error(`Failed to download BiRefNet-portrait model (${response.status}).`)
+    }
+    await pipeline(
+      Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream),
+      createWriteStream(tmpPath)
+    )
+    await rename(tmpPath, PORTRAIT_FP16_PATH)
+    return PORTRAIT_FP16_PATH
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined)
+    if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
+    if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
+    throw err
+  }
+}
+
+async function createCpuSession(
+  modelPath: string
+): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
   const cpuCount = Math.max(2, os.cpus().length)
   const intraThreads = Math.min(8, Math.max(2, Math.floor(cpuCount / 2)))
-  const session = await ort.InferenceSession.create(MODEL_FP32_PATH, {
+  const session = await ort.InferenceSession.create(modelPath, {
     executionProviders: ["cpu"],
     graphOptimizationLevel: "basic",
     executionMode: "sequential",
@@ -97,9 +131,10 @@ async function createCpuSession(): Promise<{ session: ort.InferenceSession; prov
 async function createPreferredSession(
   forceCpu = false
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
-  if (!forceCpu && (await fileExists(MODEL_FP16_PATH))) {
+  const modelPath = await ensurePortraitModel()
+  if (!forceCpu) {
     try {
-      const session = await ort.InferenceSession.create(MODEL_FP16_PATH, {
+      const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["dml"],
         graphOptimizationLevel: "basic",
         executionMode: "sequential",
@@ -107,10 +142,13 @@ async function createPreferredSession(
       })
       return { session, provider: "dml" }
     } catch {
-      // DirectML unavailable or OOM on this host; fall back to CPU with same BiRefNet model.
+      // DirectML unavailable or OOM on this host; fall back to CPU with same model.
     }
   }
-  return createCpuSession()
+  const cpuFallbackPath = (await fileExists(LEGACY_FP32_PATH)) && modelPath === LEGACY_FP16_PATH
+    ? LEGACY_FP32_PATH
+    : modelPath
+  return createCpuSession(cpuFallbackPath)
 }
 
 async function getSession(forceCpu = false): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
