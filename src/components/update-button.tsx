@@ -113,8 +113,8 @@ export function UpdateButton() {
       onClick={handleClick}
       className={
         isDownloaded
-          ? "h-10 gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white shadow-sm hover:bg-emerald-500"
-          : "h-10 gap-1.5 rounded-md bg-muted/40 px-3 text-xs font-semibold shadow-sm"
+          ? "h-10 w-[156px] justify-center gap-1.5 whitespace-nowrap rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white shadow-sm hover:bg-emerald-500"
+          : "h-10 w-[156px] justify-center gap-1.5 whitespace-nowrap rounded-md bg-muted/40 px-3 text-xs font-semibold shadow-sm"
       }
       title={isDownloaded ? "Click to restart and apply update" : "Check for FCI Studio updates"}
     >
