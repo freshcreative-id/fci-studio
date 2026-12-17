@@ -88,7 +88,9 @@ async function startApp() {
       NODE_ENV: "production",
       HOSTNAME: "127.0.0.1",
       PORT: String(port),
-      FCI_MODELS_DIR: path.join(app.getPath("userData"), "models"),
+      FCI_MODELS_DIR: app.isPackaged
+        ? path.join(process.resourcesPath, "models")
+        : path.join(__dirname, "..", "tools", "birefnet"),
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,

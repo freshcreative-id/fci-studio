@@ -1,9 +1,6 @@
-import { access, mkdir, rename, rm } from "node:fs/promises"
-import { createWriteStream } from "node:fs"
+import { access } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
 import * as ort from "onnxruntime-node"
 import { NextResponse } from "next/server"
 
@@ -12,8 +9,6 @@ export const maxDuration = 120
 
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
 const PORTRAIT_FP16_PATH = path.join(MODELS_DIR, "birefnet-portrait-fp16.onnx")
-const PORTRAIT_FP16_URL =
-  "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model_fp16.onnx"
 const LEGACY_FP32_PATH = path.join(process.cwd(), "tools", "birefnet", "model.onnx")
 const LEGACY_FP16_PATH = path.join(process.cwd(), "tools", "birefnet", "model_fp16.onnx")
 const SIZE = 1024
@@ -87,28 +82,9 @@ async function fileExists(targetPath: string): Promise<boolean> {
 
 async function ensurePortraitModel(): Promise<string> {
   if (await fileExists(PORTRAIT_FP16_PATH)) return PORTRAIT_FP16_PATH
-
-  await mkdir(MODELS_DIR, { recursive: true })
-  const tmpPath = `${PORTRAIT_FP16_PATH}.tmp`
-  await rm(tmpPath, { force: true })
-
-  try {
-    const response = await fetch(PORTRAIT_FP16_URL, { redirect: "follow" })
-    if (!response.ok || !response.body) {
-      throw new Error(`Failed to download BiRefNet-portrait model (${response.status}).`)
-    }
-    await pipeline(
-      Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream),
-      createWriteStream(tmpPath)
-    )
-    await rename(tmpPath, PORTRAIT_FP16_PATH)
-    return PORTRAIT_FP16_PATH
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined)
-    if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
-    if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
-    throw err
-  }
+  if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
+  if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
+  throw new Error(`Missing BiRefNet model in ${MODELS_DIR}.`)
 }
 
 async function createCpuSession(

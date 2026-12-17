@@ -29,6 +29,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Download BiRefNet-portrait model
+        run: |
+          New-Item -ItemType Directory -Force -Path tools/birefnet | Out-Null
+          curl.exe -fL --retry 3 -o tools/birefnet/birefnet-portrait-fp16.onnx https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model_fp16.onnx
+
       - name: Build and publish release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
