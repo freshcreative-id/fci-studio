@@ -1,210 +1,77 @@
-# ImgX Studio
+# FCI Studio
 
-> A polished, self-hosted GPT Image workspace for teams that need product shots, campaign visuals, AI creative exploration, and multilingual image workflows.
+> AI Image Workspace for batch photo retouching, subject preservation, local AI upscaling, PSD layered export, and Windows desktop distribution.
 
-![ImgX Studio logo](./public/logo.png)
+![FCI Studio logo](./public/fci-logo.png)
 
-**Read this in:** [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md) | [Português](./README.pt.md)
+## Overview
 
-## Turn GPT Image into a real creative workspace
+**FCI Studio** is a Next.js + Electron creative workspace built for high-volume photo production with OpenAI-compatible image APIs (`gpt-image-2`, `gpt-image-2.6-sunburst`, `gpt-image-1`).
 
-ImgX Studio is a premium WebUI for **GPT Image / OpenAI-compatible image APIs**. It helps designers, marketers, product teams, and AI creators move from idea to production-ready visual in one focused flow: write a brief, upload references, tune output specs, generate multiple candidates, pick the strongest image, then keep iterating from that result.
+## Key Features
 
-If you want a beautiful, customizable, self-hosted **gpt-image-2 WebUI**, ImgX Studio is designed to be the fastest path from API access to a usable product.
+- **Batch & Iterative Generation**: Upload up to 20 photos, iterate with full Undo/Redo version history per photo, or tick **Start fresh** to regenerate from the original upload.
+- **Cost-Saving Style Extraction**: Attach up to 2 style references or use **Extract to Prompt (Save Cost)** to extract reusable style prompts with cached results and cost reporting.
+- **Preserve Original Subject**: Cut out and composite the original subject onto AI-generated backgrounds with **Auto Micro-Alignment**, **Color Harmonize**, and an interactive **Subject Eraser** (Brush, Blend, Pan, Zoom up to 1000%, Undo/Redo).
+- **Local AI Enhance**: Upscale and sharpen results locally using bundled `upscayl-ncnn` (`remacri-4x`).
+- **Lasso Region Editing**: Remove objects, repair areas, or generative-fill masked regions at natural image resolution.
+- **Multi-Format & Layered PSD Export**: Export single or batch results to `JPEG`, `PNG`, `WEBP`, or layered `PSD` (`Original`, `Background`, `Subject`) directly to a chosen folder.
+- **Windows Desktop App & Auto-Update**: Packaged with Electron + NSIS (`perMachine: false`) and `electron-updater` connected to GitHub Releases (`Check for Update` → `Update` directly in the header).
 
-## Product screenshots
+## Tech Stack
 
-<p align="center">
-  <img src="./public/img.png" alt="ImgX Studio workspace" width="100%">
-</p>
-
-<p align="center">
-  <img src="./public/img_1.png" alt="ImgX Studio generation controls and preview" width="100%">
-</p>
-
-<p align="center">
-  <img src="./public/img_2.png" alt="ImgX Studio iteration workflow" width="100%">
-</p>
-
-## Why teams choose ImgX Studio
-
-| What you need | How ImgX Studio helps |
-| --- | --- |
-| A polished image-generation UI | Modern Next.js interface with a designer-friendly control panel and clean result grid. |
-| Reliable creative output | Requests 1-4 images as separate calls to reduce missing results from batch limits. |
-| Text-to-image and image-to-image | Generate from a prompt alone, or upload up to 20 photos (10MB each) plus up to 2 style attachments. |
-| Iteration, not one-off prompts | Every generate continues from the latest result and keeps earlier versions in undo/redo. |
-| Flexible API routing | Use browser-direct requests or a server proxy through `/api/images` to keep keys on the server. |
-| OpenAI-compatible endpoints | Base URLs are normalized automatically for `/v1/images/generations` and `/v1/images/edits`. |
-| Global-ready interface | Ships with UI copy for 9 languages and dedicated README files for each supported language. |
-
-## Built for high-value image workflows
-
-| Workflow | Example use case |
-| --- | --- |
-| Product hero shots | Turn product photos into premium e-commerce visuals, ads, and social covers. |
-| Campaign exploration | Generate several creative directions, compare them quickly, and branch from the strongest option. |
-| Commercial retouching | Continue from a result, then refine artifacts, material realism, lighting, and composition. |
-| Controlled variations | Keep the subject and layout stable while exploring backgrounds, angles, mood, and styling. |
-| Private team deployment | Run it on your own server or Vercel for internal design, marketing, or content teams. |
-
-## Highlight features
-
-- **Designed for gpt-image-2**: includes `gpt-image-2`, `gpt-image-2-2026-04-21`, and `gpt-image-1` model options.
-- **Reference-aware generation**: upload PNG, JPG, or WEBP photos (up to 20, 10MB each) and add up to 2 style attachments.
-- **Creative iteration board**: generate, then keep refining the same image; undo/redo walks through every version.
-- **Creative moves**: recipes that append a prepared prompt for polish, upscale, or detail repair, then continue from the current version.
-- **Lasso region edits**: draw one or more loops on any result to remove objects, repair damaged areas, or generative-fill the selection with mask-based `gpt-image-2` editing.
-- **Output control**: choose smart, square, landscape, portrait, 2K, 4K, or custom dimensions from 64-8192 px per side.
-- **Production formats**: export PNG, JPEG, or WEBP with auto, opaque, or transparent background modes.
-- **Privacy-aware key handling**: store connection settings only in local browser storage, or keep server keys in `OPENAI_API_KEY`.
-- **Localized product experience**: language switcher, locale-aware metadata, UI labels, prompt presets, and error messages.
-
-## One timeline per image
-
-Every image behaves like a single evolving timeline, so there is no "source" or "round" to manage:
-
-- **Photos** are the files you upload. They are never modified.
-- **Results** are the versions the model generates. Each new generate adds a version instead of overwriting the previous one.
-- **Undo / Redo** in the canvas toolbar steps between versions; the counter shows `current/total`.
-
-Click a photo in **Photos** to start from it. After the first result, pressing **Generate** continues from the version on the canvas (image-to-image), so results keep building on each other. Tick **Start fresh** to generate from the prompt only, without the canvas image. Creative moves (polish, upscale, detail repair) only append a prepared prompt and let the next generate continue from the current version. To restart from the original photo, simply click that photo again in **Photos**.
-
-## Region editing (lasso)
-
-Open any result, choose **Edit region**, lasso the area, then pick an action:
-
-- **Remove object** — erase the lassoed object and rebuild the background.
-- **Repair area** — restore damaged, messy, or inconsistent details inside the selection.
-- **Generative fill** — describe what should appear inside the selection.
-
-The mask is generated in the browser at the source image's natural resolution (transparent = editable, opaque = preserved). Expand and feather controls keep edges clean, edits always return PNG, and the server validates mask type, byte size, and dimensions before forwarding to `/v1/images/edits`.
-
-While editing, the lasso draws directly on the displayed result. Scroll to zoom and switch to the Move tool to pan; the selection stays locked to the image at any zoom level.
-
-## Supported languages
-
-| Locale | README | UI support |
-| --- | --- | --- |
-| English | [README.md](./README.md) | Yes |
-| 简体中文 | [README.zh-CN.md](./README.zh-CN.md) | Yes |
-| 繁體中文 | [README.zh-TW.md](./README.zh-TW.md) | Yes |
-| 日本語 | [README.ja.md](./README.ja.md) | Yes |
-| 한국어 | [README.ko.md](./README.ko.md) | Yes |
-| Español | [README.es.md](./README.es.md) | Yes |
-| Français | [README.fr.md](./README.fr.md) | Yes |
-| Deutsch | [README.de.md](./README.de.md) | Yes |
-| Português | [README.pt.md](./README.pt.md) | Yes |
-
-## Tech stack
-
-- [Next.js 16](https://nextjs.org/) + React 19
-- TypeScript
-- Tailwind CSS 4
-- shadcn/ui + Base UI
-- OpenAI Node SDK
-- Sonner Toast
+- **Web / UI**: Next.js 16, React 19, TypeScript, Tailwind CSS 4, shadcn/ui + Base UI, Sonner
+- **Image & AI**: OpenAI Node SDK, `@huggingface/transformers` (SlimSAM), `onnxruntime-node`, `ag-psd`, `upscayl-ncnn`
+- **Desktop**: Electron 45, `electron-builder`, `electron-updater`
 
 ## Quick Start
 
 ### 1. Clone
 
 ```bash
-git clone <your-repo-url>
-cd gpt-image-2-webui
+git clone https://github.com/freshcreative-id/fci-studio.git
+cd fci-studio
 ```
 
 ### 2. Install dependencies
 
 ```bash
-npm install
+pnpm install
 ```
 
-### 3. Configure environment variables
+### 3. Configure environment
 
-For **browser direct** mode, you can skip server environment variables and enter the API key directly in the UI.
+Create `.env.local` in the project root:
 
-For **server proxy** mode, copy the example file:
-
-```bash
-cp .env.example .env.local
+```env
+OPENAI_API_KEY=your_api_key_here
+OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
-Then fill in:
+### 4. Run development server
 
 ```bash
-OPENAI_API_KEY=sk-...
-```
-
-### 4. Start the dev server
-
-```bash
-npm run dev
+pnpm dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
 
-## How to use
-
-1. Enter a prompt or start from a built-in prompt preset.
-2. Optionally upload PNG / JPG / WEBP photos, up to 20 images at 10MB each, and attach up to 2 style images.
-3. Choose size, quality, output format, and background.
-4. Select a connection mode:
-   - **Browser direct**: the browser calls your endpoint directly; the endpoint must support CORS.
-   - **Server proxy**: the app forwards requests through `/api/images` and can use `OPENAI_API_KEY`.
-5. Generate images, then keep pressing **Generate** to continue from the version on the canvas; use undo/redo to walk back through versions. Tick **Start fresh** to generate from the prompt alone.
-
-## Environment variables
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `OPENAI_API_KEY` | No | Used by server proxy mode. A key entered in the UI takes priority; otherwise the server env value is used. |
-| `NEXT_ASSET_PREFIX` | No | Sets the static asset prefix for sub-path or CDN deployments. |
-
-## Deploy
-
-### Vercel
-
-1. Fork this repository.
-2. Import it into Vercel.
-3. Add `OPENAI_API_KEY` in Vercel Project Settings if you want server proxy mode.
-4. Deploy and open your project domain.
-
-### Node.js / Docker-like environments
-
-The project uses Next.js `standalone` output:
+## Building Windows Desktop Installer
 
 ```bash
-npm run build
-npm run start
+pnpm run electron:pack
 ```
 
-## API key and privacy
+Output installer is generated in `dist-electron/`.
 
-- In browser-direct mode, the API key is sent from the browser to the endpoint you configure.
-- If you enable **Remember on this device**, the API key and base URL are stored only in the current browser's `localStorage`.
-- In server-proxy mode, `OPENAI_API_KEY` can stay on the server so team members do not need to enter a shared key repeatedly.
+### Releasing Auto-Updates (GitHub Releases)
 
-## Roadmap
+1. Bump `version` in `package.json` and commit to `main`.
+2. Push a version tag:
 
-- [ ] Generation history
-- [ ] Prompt template management
-- [ ] Project / canvas grouping
-- [ ] More model provider presets
-- [ ] Dockerfile and one-click deployment templates
+```bash
+git tag v1.0.4
+git push origin v1.0.4
+```
 
-## Contributing
-
-Issues and pull requests are welcome, especially for:
-
-- OpenAI-compatible endpoint adapters
-- Better prompt presets
-- Localization improvements
-- Workflow and UI refinements
-- Deployment examples and docs
-
-If ImgX Studio saves you time building a gpt-image-2 WebUI, consider starring the project and sharing it with creators who need a better AI image workflow.
-
-## License
-
-This repository does not include a License file yet. Add MIT, Apache-2.0, or your preferred open-source license before formal release.
+GitHub Actions (`.github/workflows/release.yml`) builds and publishes the NSIS installer, `.blockmap`, and `latest.yml` to GitHub Releases.
