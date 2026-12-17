@@ -1,0 +1,15 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+const { contextBridge, ipcRenderer } = require("electron")
+
+contextBridge.exposeInMainWorld("fciUpdater", {
+  getState: () => ipcRenderer.invoke("fci-updater:get-state"),
+  check: () => ipcRenderer.invoke("fci-updater:check"),
+  install: () => ipcRenderer.invoke("fci-updater:install"),
+  onStateChange: (callback) => {
+    const listener = (_event, state) => callback(state)
+    ipcRenderer.on("fci-updater:state", listener)
+    return () => {
+      ipcRenderer.removeListener("fci-updater:state", listener)
+    }
+  },
+})

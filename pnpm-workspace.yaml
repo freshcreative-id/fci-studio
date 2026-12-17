@@ -1,0 +1,7 @@
+allowBuilds:
+  electron-winstaller: false
+  msw: true
+  onnxruntime-node: true
+  protobufjs: true
+  sharp: true
+  unrs-resolver: true

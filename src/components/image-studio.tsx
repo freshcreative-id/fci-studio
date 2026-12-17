@@ -1,0 +1,5253 @@
+"use client"
+
+import Image from "next/image"
+import type { DragEvent } from "react"
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import {
+  ArrowDownToLineIcon,
+  BookmarkPlusIcon,
+  CheckCircle2Icon,
+  CheckIcon,
+  CopyPlusIcon,
+  EraserIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FolderOpenIcon,
+  ImagePlusIcon,
+  LanguagesIcon,
+  LassoSelectIcon,
+  Layers3Icon,
+  LoaderCircleIcon,
+  Maximize2Icon,
+  PaintbrushIcon,
+  PlayIcon,
+  RedoIcon,
+  RotateCcwIcon,
+  ScissorsIcon,
+  SettingsIcon,
+  SparklesIcon,
+  UndoIcon,
+  WandSparklesIcon,
+  XIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "lucide-react"
+import { toast } from "sonner"
+
+import { Badge } from "@/components/ui/badge"
+import { Button, buttonVariants } from "@/components/ui/button"
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field"
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+} from "@/components/ui/empty"
+import { Input } from "@/components/ui/input"
+import { Progress } from "@/components/ui/progress"
+import { RegionEditor } from "@/components/region-editor"
+import { SubjectEraserDialog } from "@/components/subject-eraser-dialog"
+import { SlashPromptTextarea } from "@/components/slash-prompt-textarea"
+import { UpdateButton } from "@/components/update-button"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Separator } from "@/components/ui/separator"
+import { Slider } from "@/components/ui/slider"
+import { Switch } from "@/components/ui/switch"
+import { type GeneratedImage } from "@/lib/image-request"
+import {
+  DEFAULT_LOCALE,
+  LOCALE_COOKIE_KEY,
+  LOCALE_OPTIONS,
+  LOCALE_STORAGE_KEY,
+  getDocumentLang,
+  isCjkLocale,
+  pluralSuffix,
+  resolveLocale,
+  resolveLocaleFrom,
+  studioMessages,
+  studioPromptPresets,
+  t,
+  type Locale,
+  type StudioMessages,
+} from "@/lib/i18n"
+import {
+  clearCachedStudioResult,
+  readCachedReferences,
+  readCachedStudioResult,
+  writeCachedReferences,
+  writeCachedStudioResult,
+} from "@/lib/result-cache"
+import {
+  cutoutOriginalSubjectDataUrl,
+} from "@/lib/subject-composite"
+import { harmonizeSubjectWithBackground } from "@/lib/color-harmonize"
+import { exportResultAsPsd } from "@/lib/psd-export"
+import { getRegionEditCopy, type RegionEditAction } from "@/lib/region-edit"
+import { expandSlashCommands } from "@/lib/slash-commands"
+import { createFillSession } from "@/lib/generative-fill"
+import { cn } from "@/lib/utils"
+
+const MAX_UPLOADS = 20
+const MAX_FILE_SIZE = 20 * 1024 * 1024
+const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"])
+const DEFAULT_ENDPOINT = "https://api.openai.com/v1"
+const CONNECTION_PREFERENCES_KEY = "imgx.connectionPreferences"
+const CUSTOM_PRESETS_KEY = "fci.customPresets"
+const OUTPUT_PREFERENCES_KEY = "fci.outputPreferences"
+const LEGACY_API_KEY_KEY = "imgx.apiKey"
+const LEGACY_REMEMBER_KEY_KEY = "imgx.rememberKey"
+const LEGACY_ENDPOINT_KEY = "imgx.endpoint"
+const CUSTOM_SIZE_OPTION_VALUE = "custom"
+const DEFAULT_SIZE = "auto"
+const DEFAULT_CUSTOM_SIZE = "1280x720"
+const MIN_CUSTOM_DIMENSION = 64
+const MAX_CUSTOM_DIMENSION = 8192
+const PRESET_SIZE_VALUES = [
+  "auto",
+  "1024x1024",
+  "1536x1024",
+  "1024x1536",
+  "2048x2048",
+  "2048x1152",
+  "3840x2160",
+  "2160x3840",
+] as const
+
+type RemixRecipeId = "retouch" | "upscale" | "inpaint"
+type CanvasViewMode = "original" | "compare" | "result"
+
+type WorkflowCopy = {
+  continueGeneration: string
+  continueHint: string
+  copyPrompt: string
+  copyPromptFailed: string
+  copyPromptSuccess: string
+  generationSkeletonTitle: string
+  recipeSuccess: string
+  recipesHint: string
+  recipesTitle: string
+  selected: string
+  stageFailed: string
+  startFresh: string
+  startFreshHint: string
+  selectHint: string
+  selectAll: string
+  clearSelection: string
+  selectPhotoAria: string
+  toggleBatchAria: string
+  selectPhotoRequired: string
+  recipes: Record<RemixRecipeId, {
+    description: string
+    instruction: string
+    title: string
+  }>
+}
+
+const workflowCopies: Record<Locale, WorkflowCopy> = {
+  en: {
+    continueGeneration: "Continue from result image",
+    continueHint: "Continue from result.",
+    startFresh: "Start fresh",
+    startFreshHint: "Regenerate from the original uploaded photo instead of the result.",
+    selectHint: "Click a photo = select 1 · Tick = batch",
+    selectAll: "All",
+    clearSelection: "Reset",
+    selectPhotoAria: "Select {name}",
+    toggleBatchAria: "Toggle batch for {name}",
+    selectPhotoRequired: "Select at least one photo first.",
+    copyPrompt: "Copy prompt",
+    copyPromptFailed: "Could not copy the prompt.",
+    copyPromptSuccess: "Prompt copied.",
+    generationSkeletonTitle: "Composing candidates",
+    recipeSuccess: "Recipe added to the prompt. Generate continues from the image on the canvas.",
+    recipesTitle: "Creative move prompt",
+    recipesHint: "Adds a prepared prompt; Generate continues from the image on the canvas.",
+    selected: "Selected",
+    stageFailed: "Could not prepare this image for the next version.",
+    recipes: {
+      retouch: {
+        title: "Polish",
+        description: "Clean artifacts, sharpen material, and make it campaign-ready.",
+        instruction:
+          "Retouch the source image for commercial delivery. Remove artifacts, improve edges and material realism, balance reflections, and keep the original composition recognizable.",
+      },
+      upscale: {
+        title: "Upscale",
+        description: "Turn the selected result into a cleaner hero visual.",
+        instruction:
+          "Recreate the source image as a high-end hero image with sharper detail, cleaner surfaces, deeper contrast, and premium studio lighting. Do not change the core product identity.",
+      },
+      inpaint: {
+        title: "Repair details",
+        description: "Repair weak or inconsistent details while everything else stays stable.",
+        instruction:
+          "Use the source image as context for a targeted redraw. Keep the untouched areas stable, then improve only the weak or inconsistent details with natural blending.",
+      },
+    },
+  },
+  zh: {
+    continueGeneration: "从这张图继续生成",
+    continueHint: "生成会基于画布上的当前版本继续。用撤销可回到上一步。",
+    startFresh: "从头开始",
+    startFreshHint: "只按提示词生成，不使用画布上的图片。",
+    selectHint: "点击照片 = 选中 1 张 · 勾选 = 批量",
+    selectAll: "全部",
+    clearSelection: "重置",
+    selectPhotoAria: "选择 {name}",
+    toggleBatchAria: "切换 {name} 批量",
+    selectPhotoRequired: "请先选择至少一张照片。",
+    copyPrompt: "复制提示词",
+    copyPromptFailed: "无法复制提示词。",
+    copyPromptSuccess: "提示词已复制。",
+    generationSkeletonTitle: "正在组织候选图",
+    recipeSuccess: "已将动作加入提示词。生成会从画布上的图片继续。",
+    recipesTitle: "二创动作提示词",
+    recipesHint: "会追加预制提示词；生成会从画布上的图片继续。",
+    selected: "已选中",
+    stageFailed: "无法为下一版本准备这张图片。",
+    recipes: {
+      retouch: {
+        title: "精修",
+        description: "清理瑕疵、强化材质，让画面可交付。",
+        instruction:
+          "对创作源图进行商业级精修。移除伪影，优化边缘和材质真实感，平衡反光与阴影，同时保持原始构图可识别。",
+      },
+      upscale: {
+        title: "高清放大",
+        description: "把选中图升级成更干净的主视觉。",
+        instruction:
+          "将创作源图重塑为高端主视觉：细节更锐利，表面更干净，对比更深，使用高级影棚光效；不要改变核心产品身份。",
+      },
+      inpaint: {
+        title: "细节修复",
+        description: "修复薄弱或不一致的细节，其余区域保持不变。",
+        instruction:
+          "以创作源图作为上下文进行局部重绘。保持不需要修改的区域稳定，只修复薄弱或不一致的细节，并保证自然融合。",
+      },
+    },
+  },
+  "zh-TW": {
+    continueGeneration: "從這張圖繼續生成",
+    continueHint: "生成會以畫布上的目前版本繼續。用復原可回到上一步。",
+    startFresh: "從頭開始",
+    startFreshHint: "只依提示詞生成，不使用畫布上的圖片。",
+    selectHint: "點擊照片 = 選取 1 張 · 勾選 = 批次",
+    selectAll: "全部",
+    clearSelection: "重設",
+    selectPhotoAria: "選取 {name}",
+    toggleBatchAria: "切換 {name} 批次",
+    selectPhotoRequired: "請先選擇至少一張照片。",
+    copyPrompt: "複製提示詞",
+    copyPromptFailed: "無法複製提示詞。",
+    copyPromptSuccess: "提示詞已複製。",
+    generationSkeletonTitle: "正在組織候選圖",
+    recipeSuccess: "已將動作加入提示詞。生成會從畫布上的圖片繼續。",
+    recipesTitle: "二創動作提示詞",
+    recipesHint: "會追加預製提示詞；生成會從畫布上的圖片繼續。",
+    selected: "已選取",
+    stageFailed: "無法為下一版本準備這張圖片。",
+    recipes: {
+      retouch: {
+        title: "精修",
+        description: "清理瑕疵、強化材質，讓畫面可交付。",
+        instruction:
+          "對創作源圖進行商業級精修。移除偽影，優化邊緣和材質真實感，平衡反光與陰影，同時保持原始構圖可識別。",
+      },
+      upscale: {
+        title: "高清放大",
+        description: "把選中圖升級成更乾淨的主視覺。",
+        instruction:
+          "將創作源圖重塑為高端主視覺：細節更銳利，表面更乾淨，對比更深，使用高級影棚光效；不要改變核心產品身份。",
+      },
+      inpaint: {
+        title: "細節修復",
+        description: "修復薄弱或不一致的細節，其餘區域保持不變。",
+        instruction:
+          "以創作源圖作為上下文進行局部重繪。保持不需要修改的區域穩定，只修復薄弱或不一致的細節，並保證自然融合。",
+      },
+    },
+  },
+  ja: {
+    continueGeneration: "この画像から続けて生成",
+    continueHint: "生成はキャンバス上の現在のバージョンから続きます。戻すには「元に戻す」を使います。",
+    startFresh: "最初から生成",
+    startFreshHint: "キャンバスの画像を使わず、プロンプトだけで生成します。",
+    selectHint: "写真をクリックで 1 枚選択・チェックで一括",
+    selectAll: "すべて",
+    clearSelection: "リセット",
+    selectPhotoAria: "{name} を選択",
+    toggleBatchAria: "{name} の一括選択を切り替え",
+    selectPhotoRequired: "先に写真を 1 枚以上選択してください。",
+    copyPrompt: "プロンプトをコピー",
+    copyPromptFailed: "プロンプトをコピーできませんでした。",
+    copyPromptSuccess: "プロンプトをコピーしました。",
+    generationSkeletonTitle: "候補を作成中",
+    recipeSuccess: "操作をプロンプトに追加しました。生成はキャンバスの画像から続きます。",
+    recipesTitle: "クリエイティブ操作プロンプト",
+    recipesHint: "用意済みのプロンプトを追加します。生成はキャンバスの画像から続きます。",
+    selected: "選択済み",
+    stageFailed: "この画像を次のバージョン用に準備できませんでした。",
+    recipes: {
+      retouch: {
+        title: "仕上げ",
+        description: "アーティファクトを整え、素材感を強化して納品向けにします。",
+        instruction:
+          "ソース画像を商用納品向けにレタッチします。アーティファクトを除去し、エッジと素材のリアリティを高め、反射を整えつつ、元の構図が認識できる状態を保ってください。",
+      },
+      upscale: {
+        title: "高解像度化",
+        description: "選択結果をよりクリーンなヒーロービジュアルにします。",
+        instruction:
+          "ソース画像を高品質なヒーロー画像として再構成します。ディテールをよりシャープに、表面をよりクリーンに、コントラストを深くし、上質なスタジオライティングを加えてください。商品の核となる個性は変えないでください。",
+      },
+      inpaint: {
+        title: "ディテール修正",
+        description: "弱い・不整合なディテールだけを直し、他はそのまま保ちます。",
+        instruction:
+          "ソース画像を文脈として局所的な再描画を行います。変更しない領域は安定させ、弱い部分や不自然な細部だけを自然になじむよう改善してください。",
+      },
+    },
+  },
+  ko: {
+    continueGeneration: "이 이미지에서 이어서 생성",
+    continueHint: "생성은 캔버스의 현재 버전에서 이어집니다. 되돌리기로 이전 단계로 갈 수 있습니다.",
+    startFresh: "처음부터 생성",
+    startFreshHint: "캔버스 이미지 없이 프롬프트만으로 생성합니다.",
+    selectHint: "사진 클릭 = 1장 선택 · 체크 = 일괄",
+    selectAll: "전체",
+    clearSelection: "초기화",
+    selectPhotoAria: "{name} 선택",
+    toggleBatchAria: "{name} 일괄 선택 전환",
+    selectPhotoRequired: "먼저 사진을 한 장 이상 선택하세요.",
+    copyPrompt: "프롬프트 복사",
+    copyPromptFailed: "프롬프트를 복사할 수 없습니다.",
+    copyPromptSuccess: "프롬프트를 복사했습니다.",
+    generationSkeletonTitle: "후보 구성 중",
+    recipeSuccess: "동작을 프롬프트에 추가했습니다. 생성은 캔버스 이미지에서 이어집니다.",
+    recipesTitle: "크리에이티브 동작 프롬프트",
+    recipesHint: "준비된 프롬프트를 추가합니다. 생성은 캔버스 이미지에서 이어집니다.",
+    selected: "선택됨",
+    stageFailed: "이 이미지를 다음 버전용으로 준비하지 못했습니다.",
+    recipes: {
+      retouch: {
+        title: "보정",
+        description: "아티팩트를 정리하고 소재감을 선명하게 해 캠페인에 맞춥니다.",
+        instruction:
+          "소스 이미지를 상업 납품 수준으로 보정하세요. 아티팩트를 제거하고 경계와 소재 현실감을 개선하며 반사를 균형 있게 조정하되 원래 구도는 알아볼 수 있게 유지하세요.",
+      },
+      upscale: {
+        title: "업스케일",
+        description: "선택 결과를 더 깔끔한 히어로 비주얼로 만듭니다.",
+        instruction:
+          "소스 이미지를 고급 히어로 이미지로 재구성하세요. 디테일을 더 선명하게, 표면을 더 깨끗하게, 대비를 더 깊게 만들고 프리미엄 스튜디오 조명을 적용하세요. 핵심 제품 정체성은 바꾸지 마세요.",
+      },
+      inpaint: {
+        title: "디테일 보정",
+        description: "약하거나 어긋난 디테일만 고치고 나머지는 그대로 유지합니다.",
+        instruction:
+          "소스 이미지를 맥락으로 특정 영역을 다시 그리세요. 수정하지 않는 영역은 안정적으로 유지하고 약하거나 일관되지 않은 디테일만 자연스럽게 개선하세요.",
+      },
+    },
+  },
+  es: {
+    continueGeneration: "Continuar desde esta imagen",
+    continueHint: "La generación continúa desde la versión del lienzo. Usa Deshacer para volver.",
+    startFresh: "Empezar de cero",
+    startFreshHint: "Genera solo con el prompt, sin la imagen del lienzo.",
+    selectHint: "Clic en una foto = seleccionar 1 · Marcar = lote",
+    selectAll: "Todas",
+    clearSelection: "Limpiar",
+    selectPhotoAria: "Seleccionar {name}",
+    toggleBatchAria: "Alternar lote de {name}",
+    selectPhotoRequired: "Selecciona al menos una foto.",
+    copyPrompt: "Copiar prompt",
+    copyPromptFailed: "No se pudo copiar el prompt.",
+    copyPromptSuccess: "Prompt copiado.",
+    generationSkeletonTitle: "Componiendo candidatos",
+    recipeSuccess: "Movimiento añadido al prompt. La generación continúa desde la imagen del lienzo.",
+    recipesTitle: "Prompt de movimiento creativo",
+    recipesHint: "Añade un prompt preparado; la generación continúa desde la imagen del lienzo.",
+    selected: "Seleccionada",
+    stageFailed: "No se pudo preparar esta imagen para la siguiente versión.",
+    recipes: {
+      retouch: {
+        title: "Pulir",
+        description: "Limpia artefactos, afina materiales y deja la imagen lista para campaña.",
+        instruction:
+          "Retoca la imagen fuente para entrega comercial. Elimina artefactos, mejora bordes y realismo de materiales, equilibra reflejos y mantén reconocible la composición original.",
+      },
+      upscale: {
+        title: "Ampliar",
+        description: "Convierte el resultado elegido en un hero visual más limpio.",
+        instruction:
+          "Recrea la imagen fuente como una imagen hero de alta gama con más detalle, superficies limpias, contraste profundo e iluminación de estudio premium. No cambies la identidad central del producto.",
+      },
+      inpaint: {
+        title: "Reparar detalles",
+        description: "Corrige detalles débiles o incoherentes y mantén el resto estable.",
+        instruction:
+          "Usa la imagen fuente como contexto para un redibujo localizado. Mantén estables las zonas no modificadas y mejora solo los detalles débiles o inconsistentes con una integración natural.",
+      },
+    },
+  },
+  fr: {
+    continueGeneration: "Continuer depuis cette image",
+    continueHint: "La génération repart de la version affichée. Utilisez Annuler pour revenir.",
+    startFresh: "Repartir de zéro",
+    startFreshHint: "Génère uniquement à partir du prompt, sans l’image affichée.",
+    selectHint: "Clic sur une photo = sélectionner 1 · Cocher = lot",
+    selectAll: "Tout",
+    clearSelection: "Effacer",
+    selectPhotoAria: "Sélectionner {name}",
+    toggleBatchAria: "Basculer le lot de {name}",
+    selectPhotoRequired: "Sélectionnez d'abord au moins une photo.",
+    copyPrompt: "Copier le prompt",
+    copyPromptFailed: "Impossible de copier le prompt.",
+    copyPromptSuccess: "Prompt copié.",
+    generationSkeletonTitle: "Composition des candidats",
+    recipeSuccess: "Action ajoutée au prompt. La génération continue depuis l’image affichée.",
+    recipesTitle: "Prompt d'action créative",
+    recipesHint: "Ajoute un prompt préparé ; la génération continue depuis l’image affichée.",
+    selected: "Sélectionné",
+    stageFailed: "Impossible de préparer cette image pour la version suivante.",
+    recipes: {
+      retouch: {
+        title: "Finition",
+        description: "Nettoyez les artefacts, affinez les matières et préparez l'image pour campagne.",
+        instruction:
+          "Retouchez l’image source pour une livraison commerciale. Supprimez les artefacts, améliorez les bords et le réalisme des matières, équilibrez les reflets et gardez la composition originale reconnaissable.",
+      },
+      upscale: {
+        title: "Haute définition",
+        description: "Transformez le résultat choisi en visuel hero plus propre.",
+        instruction:
+          "Recréez l’image source comme un visuel hero haut de gamme avec plus de détail, des surfaces plus propres, un contraste plus profond et un éclairage studio premium. Ne changez pas l'identité centrale du produit.",
+      },
+      inpaint: {
+        title: "Réparer les détails",
+        description: "Corrigez les détails faibles ou incohérents, le reste reste stable.",
+        instruction:
+          "Utilisez l’image source comme contexte pour une retouche localisée. Gardez les zones intactes stables, puis améliorez seulement les détails faibles ou incohérents avec une intégration naturelle.",
+      },
+    },
+  },
+  de: {
+    continueGeneration: "Von diesem Bild fortsetzen",
+    continueHint: "Die Generierung setzt bei der Version auf der Arbeitsfläche fort. Mit Rückgängig gehst du zurück.",
+    startFresh: "Neu starten",
+    startFreshHint: "Nur mit dem Prompt generieren, ohne das Bild auf der Arbeitsfläche.",
+    selectHint: "Foto anklicken = 1 auswählen · Ankreuzen = Stapel",
+    selectAll: "Alle",
+    clearSelection: "Zurücksetzen",
+    selectPhotoAria: "{name} auswählen",
+    toggleBatchAria: "Stapel für {name} umschalten",
+    selectPhotoRequired: "Wähle zuerst mindestens ein Foto aus.",
+    copyPrompt: "Prompt kopieren",
+    copyPromptFailed: "Prompt konnte nicht kopiert werden.",
+    copyPromptSuccess: "Prompt kopiert.",
+    generationSkeletonTitle: "Kandidaten werden erstellt",
+    recipeSuccess: "Aktion zum Prompt hinzugefügt. Die Generierung setzt beim Bild auf der Arbeitsfläche fort.",
+    recipesTitle: "Prompt für kreative Aktionen",
+    recipesHint: "Fügt einen vorbereiteten Prompt hinzu; die Generierung setzt beim Bild auf der Arbeitsfläche fort.",
+    selected: "Ausgewählt",
+    stageFailed: "Dieses Bild konnte nicht für die nächste Version vorbereitet werden.",
+    recipes: {
+      retouch: {
+        title: "Feinschliff",
+        description: "Artefakte bereinigen, Material schärfen und kampagnenreif machen.",
+        instruction:
+          "Retuschiere das Quellbild für die kommerzielle Auslieferung. Entferne Artefakte, verbessere Kanten und Materialrealismus, balanciere Reflexionen und halte die ursprüngliche Komposition erkennbar.",
+      },
+      upscale: {
+        title: "Upscale",
+        description: "Das gewählte Ergebnis in ein saubereres Hero-Visual verwandeln.",
+        instruction:
+          "Erstelle das Quellbild als hochwertiges Hero-Bild neu: schärfere Details, sauberere Oberflächen, tieferer Kontrast und Premium-Studiolicht. Die zentrale Produktidentität darf nicht verändert werden.",
+      },
+      inpaint: {
+        title: "Details reparieren",
+        description: "Schwache oder inkonsistente Details korrigieren, alles andere bleibt stabil.",
+        instruction:
+          "Nutze das Quellbild als Kontext für eine gezielte lokale Neuzeichnung. Unveränderte Bereiche stabil halten und nur schwache oder inkonsistente Details natürlich verbessern.",
+      },
+    },
+  },
+  pt: {
+    continueGeneration: "Continuar desta imagem",
+    continueHint: "A geração continua a partir da versão na tela. Use Desfazer para voltar.",
+    startFresh: "Começar do zero",
+    startFreshHint: "Gera apenas com o prompt, sem a imagem na tela.",
+    selectHint: "Clique na foto = selecionar 1 · Marcar = lote",
+    selectAll: "Todas",
+    clearSelection: "Redefinir",
+    selectPhotoAria: "Selecionar {name}",
+    toggleBatchAria: "Alternar lote de {name}",
+    selectPhotoRequired: "Selecione pelo menos uma foto primeiro.",
+    copyPrompt: "Copiar prompt",
+    copyPromptFailed: "Não foi possível copiar o prompt.",
+    copyPromptSuccess: "Prompt copiado.",
+    generationSkeletonTitle: "Compondo candidatos",
+    recipeSuccess: "Movimento adicionado ao prompt. A geração continua a partir da imagem na tela.",
+    recipesTitle: "Prompt de movimento criativo",
+    recipesHint: "Adiciona um prompt pronto; a geração continua a partir da imagem na tela.",
+    selected: "Selecionada",
+    stageFailed: "Não foi possível preparar esta imagem para a próxima versão.",
+    recipes: {
+      retouch: {
+        title: "Polir",
+        description: "Limpe artefatos, refine materiais e deixe pronto para campanha.",
+        instruction:
+          "Retoque a imagem fonte para entrega comercial. Remova artefatos, melhore bordas e realismo dos materiais, equilibre reflexos e mantenha a composição original reconhecível.",
+      },
+      upscale: {
+        title: "Ampliar",
+        description: "Transforme o resultado selecionado em um hero visual mais limpo.",
+        instruction:
+          "Recrie a imagem fonte como uma imagem hero de alto nível com mais detalhe, superfícies mais limpas, contraste profundo e iluminação de estúdio premium. Não altere a identidade central do produto.",
+      },
+      inpaint: {
+        title: "Reparar detalhes",
+        description: "Corrija detalhes fracos ou inconsistentes e mantenha o resto estável.",
+        instruction:
+          "Use a imagem fonte como contexto para um redesenho localizado. Mantenha estáveis as áreas intactas e melhore apenas detalhes fracos ou inconsistentes com integração natural.",
+      },
+    },
+  },
+}
+
+const remixRecipeItems: {
+  icon: React.ComponentType<React.SVGProps<SVGSVGElement>>
+  id: RemixRecipeId
+}[] = [
+  { icon: PaintbrushIcon, id: "retouch" },
+  { icon: Maximize2Icon, id: "upscale" },
+  { icon: ScissorsIcon, id: "inpaint" },
+]
+
+const modelItems = [
+  { label: "gpt-image-2.6-sunburst", value: "gpt-image-2.6-sunburst" },
+  { label: "gpt-image-2 (default)", value: "gpt-image-2" },
+  { label: "gpt-image-2-2026-04-21", value: "gpt-image-2-2026-04-21" },
+  { label: "gpt-image-1", value: "gpt-image-1" },
+]
+
+type PresetSizeValue = (typeof PRESET_SIZE_VALUES)[number]
+type SizeValue = PresetSizeValue | (string & {})
+type SizeSelectValue = PresetSizeValue | typeof CUSTOM_SIZE_OPTION_VALUE
+
+function getGenerationErrorMessage(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback
+}
+
+type ImageUsage = {
+  input_tokens?: number
+  output_tokens?: number
+  total_tokens?: number
+  input_tokens_details?: {
+    text_tokens?: number
+    image_tokens?: number
+  }
+}
+
+function formatGenerationCost(usage?: ImageUsage): string {
+  if (!usage) {
+    return "—"
+  }
+
+  const textInput = usage.input_tokens_details?.text_tokens ?? 0
+  const imageInput = usage.input_tokens_details?.image_tokens ?? 0
+  const fallbackInput = textInput + imageInput > 0 ? 0 : (usage.input_tokens ?? 0)
+  const outputTokens = usage.output_tokens ?? 0
+
+  if (textInput + imageInput + fallbackInput + outputTokens === 0) {
+    return usage.total_tokens ? `${usage.total_tokens} tok` : "—"
+  }
+
+  const usd =
+    (textInput * 5) / 1_000_000 +
+    ((imageInput + fallbackInput) * 10) / 1_000_000 +
+    (outputTokens * 40) / 1_000_000
+
+  const idr = Math.round(usd * 16_000)
+  return `~$${usd.toFixed(3)} (Rp ${idr.toLocaleString("id-ID")})`
+}
+
+type LayerAdjustments = {
+  brightness: number
+  contrast: number
+  saturation: number
+  warmth: number
+  blur: number
+  vignette: number
+}
+
+const DEFAULT_ADJUSTMENTS: LayerAdjustments = {
+  brightness: 100,
+  contrast: 100,
+  saturation: 100,
+  warmth: 0,
+  blur: 0,
+  vignette: 0,
+}
+
+function getTemperatureGains(warmth: number): [number, number, number] {
+  const t = warmth / 100
+  return [1 + t * 0.28, 1 + t * 0.05, 1 - t * 0.36]
+}
+
+function applyTemperatureToCanvas(
+  ctx: OffscreenCanvasRenderingContext2D,
+  width: number,
+  height: number,
+  warmth: number
+) {
+  if (warmth === 0) return
+  const [rGain, gGain, bGain] = getTemperatureGains(warmth)
+  const rLut = new Uint8ClampedArray(256)
+  const gLut = new Uint8ClampedArray(256)
+  const bLut = new Uint8ClampedArray(256)
+  for (let i = 0; i < 256; i += 1) {
+    rLut[i] = Math.round(i * rGain)
+    gLut[i] = Math.round(i * gGain)
+    bLut[i] = Math.round(i * bGain)
+  }
+  const imgData = ctx.getImageData(0, 0, width, height)
+  const data = imgData.data
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue
+    data[i] = rLut[data[i]]
+    data[i + 1] = gLut[data[i + 1]]
+    data[i + 2] = bLut[data[i + 2]]
+  }
+  ctx.putImageData(imgData, 0, 0)
+}
+
+function buildCssFilter(adj: LayerAdjustments, tempFilterId?: string): string | undefined {
+  if (
+    adj.brightness === 100 &&
+    adj.contrast === 100 &&
+    adj.saturation === 100 &&
+    adj.warmth === 0 &&
+    adj.blur === 0
+  ) {
+    return undefined
+  }
+  const parts = [
+    `brightness(${adj.brightness}%)`,
+    `contrast(${adj.contrast}%)`,
+    `saturate(${adj.saturation}%)`,
+  ]
+  if (adj.warmth !== 0 && tempFilterId) {
+    parts.push(`url(#${tempFilterId})`)
+  }
+  if (adj.blur > 0) {
+    parts.push(`blur(${adj.blur}px)`)
+  }
+  return parts.join(" ")
+}
+
+const DEFAULT_LAYER_ADJUSTMENTS = {
+  all: { ...DEFAULT_ADJUSTMENTS },
+  subject: { ...DEFAULT_ADJUSTMENTS },
+  background: { ...DEFAULT_ADJUSTMENTS },
+}
+
+type StudioResponse = {
+  endpoint: string
+  generation: number
+  images: (GeneratedImage & { backgroundLayerSrc?: string; subjectLayerSrc?: string })[]
+  model: string
+  outputFormat: string
+  prompt: string
+  quality: string
+  requestedCount: number
+  size: string
+  usage?: ImageUsage
+}
+
+type UploadPreview = {
+  file: File
+  id: string
+  url: string
+}
+
+type StoredConnectionPreferences = {
+  version: 1
+  remember: boolean
+  apiKey: string
+  endpoint: string
+}
+
+function formatBytes(bytes: number) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function selectValue(value: string | null, fallback: string) {
+  return value || fallback
+}
+
+function isPresetSizeValue(value: string): value is PresetSizeValue {
+  return (PRESET_SIZE_VALUES as readonly string[]).includes(value)
+}
+
+function getNextSizeMode(value: string | null): SizeSelectValue {
+  const nextValue = selectValue(value, DEFAULT_SIZE)
+
+  if (nextValue === CUSTOM_SIZE_OPTION_VALUE || isPresetSizeValue(nextValue)) {
+    return nextValue
+  }
+
+  return DEFAULT_SIZE
+}
+
+function normalizeCustomSize(value: string) {
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, "").replace(/×/g, "x")
+  const match = /^([1-9]\d{1,4})x([1-9]\d{1,4})$/.exec(normalized)
+
+  if (!match) {
+    return ""
+  }
+
+  const width = Number(match[1])
+  const height = Number(match[2])
+
+  if (
+    width < MIN_CUSTOM_DIMENSION ||
+    width > MAX_CUSTOM_DIMENSION ||
+    height < MIN_CUSTOM_DIMENSION ||
+    height > MAX_CUSTOM_DIMENSION
+  ) {
+    return ""
+  }
+
+  return `${width}x${height}`
+}
+
+function getWorkflowCopy(locale: Locale) {
+  return workflowCopies[locale]
+}
+
+function appendRemixInstruction(prompt: string, instruction: string) {
+  const trimmedPrompt = prompt.trim()
+
+  if (!trimmedPrompt) {
+    return instruction
+  }
+
+  if (trimmedPrompt.includes(instruction)) {
+    return trimmedPrompt
+  }
+
+  return `${trimmedPrompt}\n\n${instruction}`
+}
+
+function splitUploadsByLimit(uploads: UploadPreview[], limit: number) {
+  return {
+    overflow: uploads.slice(limit),
+    visible: uploads.slice(0, limit),
+  }
+}
+
+function buildRequestPrompt(prompt: string, continuesResult: boolean) {
+  const trimmedPrompt = prompt.trim()
+
+  if (!continuesResult) {
+    return trimmedPrompt
+  }
+
+  return [
+    "Use the first input image as the base image.",
+    "Preserve the overall composition, framing, lighting, styling, and layout unless the request below explicitly asks for changes.",
+    `Requested changes:\n${trimmedPrompt}`,
+  ].join("\n\n")
+}
+
+function getUploadType(outputFormat: string, blobType: string) {
+  if (ACCEPTED_TYPES.has(blobType)) {
+    return blobType
+  }
+
+  if (outputFormat === "jpeg") {
+    return "image/jpeg"
+  }
+
+  if (outputFormat === "webp") {
+    return "image/webp"
+  }
+
+  return "image/png"
+}
+
+function getUploadExtension(type: string) {
+  if (type === "image/jpeg" || type === "image/jpg") {
+    return "jpg"
+  }
+
+  if (type === "image/webp") {
+    return "webp"
+  }
+
+  return "png"
+}
+
+async function createGeneratedUploadPreview({
+  image,
+  index,
+  locale,
+  outputFormat,
+}: {
+  image: GeneratedImage
+  index: number
+  locale: Locale
+  outputFormat: string
+}): Promise<UploadPreview> {
+  const response = await fetch(image.src)
+
+  if (!response.ok) {
+    throw new Error(getWorkflowCopy(locale).stageFailed)
+  }
+
+  const blob = await response.blob()
+  const type = getUploadType(outputFormat, blob.type)
+
+  if (blob.size > MAX_FILE_SIZE) {
+    throw new Error(t(locale, "exceedsMaxFileSize", { name: `fci-${index + 1}` }))
+  }
+
+  const file = new File(
+    [blob],
+    `fci-remix-${String(index + 1).padStart(2, "0")}.${getUploadExtension(type)}`,
+    { type }
+  )
+
+  return {
+    file,
+    id: `${file.name}-${Date.now()}-${crypto.randomUUID()}`,
+    url: URL.createObjectURL(file),
+  }
+}
+
+function getSizeOptions(locale: Locale) {
+  return [
+    { value: "auto" as const, label: `${t(locale, "aspectSmart")} (auto)` },
+    { value: "1024x1024" as const, label: `1024 x 1024 · ${t(locale, "aspectSquare")}` },
+    { value: "1536x1024" as const, label: `1536 x 1024 · ${t(locale, "aspectLandscape")} 3:2` },
+    { value: "1024x1536" as const, label: `1024 x 1536 · ${t(locale, "aspectPortrait")} 2:3` },
+    { value: "2048x2048" as const, label: `2048 x 2048 · 2K ${t(locale, "aspectSquare")}` },
+    { value: "2048x1152" as const, label: `2048 x 1152 · 2K ${t(locale, "aspectLandscape")}` },
+    { value: "3840x2160" as const, label: `3840 x 2160 · 4K ${t(locale, "aspectLandscape")}` },
+    { value: "2160x3840" as const, label: `2160 x 3840 · 4K ${t(locale, "aspectPortrait")}` },
+    { value: CUSTOM_SIZE_OPTION_VALUE, label: `${t(locale, "aspectCustom")} · ${DEFAULT_CUSTOM_SIZE}` },
+  ]
+}
+
+function getQualityItems(locale: Locale) {
+  return [
+    { label: t(locale, "qualityAuto"), value: "auto" },
+    { label: t(locale, "qualityLow"), value: "low" },
+    { label: t(locale, "qualityMedium"), value: "medium" },
+    { label: t(locale, "qualityHigh"), value: "high" },
+  ]
+}
+
+function getBackgroundItems(locale: Locale) {
+  return [
+    { label: t(locale, "backgroundAuto"), value: "auto" },
+    { label: t(locale, "backgroundOpaque"), value: "opaque" },
+    { label: t(locale, "backgroundTransparent"), value: "transparent" },
+  ]
+}
+
+function readCookieValue(name: string) {
+  const value = document.cookie
+    .split("; ")
+    .find((item) => item.startsWith(`${name}=`))
+    ?.split("=")[1]
+
+  return value ? decodeURIComponent(value) : null
+}
+
+function getPreferredClientLocale(): Locale {
+  if (typeof window === "undefined") {
+    return DEFAULT_LOCALE
+  }
+
+  return resolveLocaleFrom(
+    localStorage.getItem(LOCALE_STORAGE_KEY),
+    readCookieValue(LOCALE_COOKIE_KEY),
+    navigator.language,
+    document.documentElement.lang
+  )
+}
+
+function subscribeToLocalePreferenceChange(onStoreChange: () => void) {
+  const handleStorage = (event: StorageEvent) => {
+    if (!event.key || event.key === LOCALE_STORAGE_KEY) {
+      onStoreChange()
+    }
+  }
+
+  window.addEventListener("storage", handleStorage)
+
+  return () => window.removeEventListener("storage", handleStorage)
+}
+
+function readStoredConnectionPreferences(): StoredConnectionPreferences {
+  const storedPreferences = localStorage.getItem(CONNECTION_PREFERENCES_KEY)
+
+  if (storedPreferences) {
+    try {
+      const parsed = JSON.parse(storedPreferences) as Partial<StoredConnectionPreferences>
+
+      if (
+        parsed.version === 1 &&
+        typeof parsed.remember === "boolean" &&
+        typeof parsed.apiKey === "string" &&
+        typeof parsed.endpoint === "string"
+      ) {
+        return {
+          version: 1,
+          remember: parsed.remember,
+          apiKey: parsed.apiKey,
+          endpoint: parsed.endpoint.trim() || DEFAULT_ENDPOINT,
+        }
+      }
+    } catch {
+      localStorage.removeItem(CONNECTION_PREFERENCES_KEY)
+    }
+  }
+
+  const remember = localStorage.getItem(LEGACY_REMEMBER_KEY_KEY) === "true"
+
+  return {
+    version: 1,
+    remember,
+    apiKey: remember ? localStorage.getItem(LEGACY_API_KEY_KEY) || "" : "",
+    endpoint: remember ? localStorage.getItem(LEGACY_ENDPOINT_KEY)?.trim() || DEFAULT_ENDPOINT : DEFAULT_ENDPOINT,
+  }
+}
+
+function clearStoredConnectionPreferences() {
+  localStorage.removeItem(CONNECTION_PREFERENCES_KEY)
+  localStorage.removeItem(LEGACY_API_KEY_KEY)
+  localStorage.removeItem(LEGACY_REMEMBER_KEY_KEY)
+  localStorage.removeItem(LEGACY_ENDPOINT_KEY)
+}
+
+function writeStoredConnectionPreferences({
+  apiKey,
+  endpoint,
+}: Pick<StoredConnectionPreferences, "apiKey" | "endpoint">) {
+  const preferences: StoredConnectionPreferences = {
+    version: 1,
+    remember: true,
+    apiKey,
+    endpoint: endpoint.trim() || DEFAULT_ENDPOINT,
+  }
+
+  localStorage.setItem(CONNECTION_PREFERENCES_KEY, JSON.stringify(preferences))
+  localStorage.removeItem(LEGACY_API_KEY_KEY)
+  localStorage.removeItem(LEGACY_REMEMBER_KEY_KEY)
+  localStorage.removeItem(LEGACY_ENDPOINT_KEY)
+}
+
+export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?: Locale }) {
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const styleFileInputRef = useRef<HTMLInputElement>(null)
+  const uploadsRef = useRef<UploadPreview[]>([])
+  const progressResetTimeoutRef = useRef<number | null>(null)
+  const referenceDropDepthRef = useRef(0)
+  const browserLocale = useSyncExternalStore(
+    subscribeToLocalePreferenceChange,
+    getPreferredClientLocale,
+    () => initialLocale
+  )
+  const [localeOverride, setLocaleOverride] = useState<Locale | null>(null)
+  const [apiKey, setApiKey] = useState("")
+  const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
+  const [isConnectionOpen, setIsConnectionOpen] = useState(false)
+  const [openCreativeMenuIndex, setOpenCreativeMenuIndex] = useState<number | null>(null)
+  const [regionEditorTarget, setRegionEditorTarget] = useState<{
+    image: GeneratedImage
+    index: number
+  } | null>(null)
+  const [isSubjectEraserOpen, setIsSubjectEraserOpen] = useState(false)
+  const [isExtractingStyle, setIsExtractingStyle] = useState(false)
+  const [rememberKey, setRememberKey] = useState(false)
+  const [hasLoadedPreferences, setHasLoadedPreferences] = useState(false)
+  const [customPrompt, setCustomPrompt] = useState<string | null>(null)
+  const [selectedPromptPresetIndex, setSelectedPromptPresetIndex] = useState(0)
+  const [customPresets, setCustomPresets] = useState<{ id: string; name: string; prompt: string }[]>([])
+  const [isSavingPreset, setIsSavingPreset] = useState(false)
+  const [confirmDeletePreset, setConfirmDeletePreset] = useState<{
+    id: string
+    name: string
+  } | null>(null)
+  const [newPresetName, setNewPresetName] = useState("")
+  const [endpoint, setEndpoint] = useState(DEFAULT_ENDPOINT)
+  const [model, setModel] = useState("gpt-image-2")
+  const [uploads, setUploads] = useState<UploadPreview[]>([])
+  const [styleUploads, setStyleUploads] = useState<UploadPreview[]>([])
+  const [selectedUploadIds, setSelectedUploadIds] = useState<string[]>([])
+  const [activeUploadId, setActiveUploadId] = useState<string | null>(null)
+  const [hasLoadedReferencesCache, setHasLoadedReferencesCache] = useState(false)
+  const [isReferenceDropActive, setIsReferenceDropActive] = useState(false)
+  const [sizeMode, setSizeMode] = useState<SizeSelectValue>(DEFAULT_SIZE)
+  const [customSize, setCustomSize] = useState(DEFAULT_CUSTOM_SIZE)
+  const [quality, setQuality] = useState("low")
+  const [outputFormat, setOutputFormat] = useState("png")
+  const [background, setBackground] = useState("auto")
+  const [preserveOriginalSubject, setPreserveOriginalSubject] = useState(false)
+  const [isGenerating, setIsGenerating] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [generationStatus, setGenerationStatus] = useState("")
+  const [historyByRefId, setHistoryByRefId] = useState<
+    Record<string, { items: StudioResponse[]; index: number }>
+  >({})
+  const resultsByRefId = useMemo(() => {
+    const next: Record<string, StudioResponse> = {}
+    for (const [key, entry] of Object.entries(historyByRefId)) {
+      const current = entry.items[entry.index]
+      if (current) {
+        next[key] = current
+      }
+    }
+    return next
+  }, [historyByRefId])
+  const stepResultHistory = useCallback((key: string, direction: -1 | 1) => {
+    setHistoryByRefId((current) => {
+      const entry = current[key]
+      if (!entry) {
+        return current
+      }
+      const nextIndex = Math.min(Math.max(entry.index + direction, 0), entry.items.length - 1)
+      if (nextIndex === entry.index) {
+        return current
+      }
+      return { ...current, [key]: { ...entry, index: nextIndex } }
+    })
+  }, [])
+  const [hasLoadedResultCache, setHasLoadedResultCache] = useState(false)
+  const [selectedImageIndex, setSelectedImageIndex] = useState(0)
+  const [canvasViewMode, setCanvasViewMode] = useState<CanvasViewMode>("result")
+  const hasLoadedCanvasViewModeRef = useRef(false)
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("fci.canvasViewMode")
+      if (saved === "original" || saved === "compare" || saved === "result") {
+        queueMicrotask(() => setCanvasViewMode(saved))
+      }
+    } catch {
+      // ignore storage errors
+    } finally {
+      hasLoadedCanvasViewModeRef.current = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!hasLoadedCanvasViewModeRef.current) {
+      return
+    }
+    try {
+      window.localStorage.setItem("fci.canvasViewMode", canvasViewMode)
+    } catch {
+      // ignore storage errors
+    }
+  }, [canvasViewMode])
+  const [canvasZoom, setCanvasZoom] = useState(1)
+  const [sidebarTab, setSidebarTab] = useState<"photos" | "settings">("photos")
+  const [rightPanelTab, setRightPanelTab] = useState<"prompt" | "adjust">("prompt")
+  const [adjustLayer, setAdjustLayer] = useState<"all" | "subject" | "background">("all")
+  const [isPreparingLayers, setIsPreparingLayers] = useState(false)
+  const [isApplyingAdjustments, setIsApplyingAdjustments] = useState(false)
+  const [isHarmonizing, setIsHarmonizing] = useState(false)
+  const [isExportingPsd, setIsExportingPsd] = useState(false)
+  const [actualImageSize, setActualImageSize] = useState<string | null>(null)
+  const [aiEnhanceBackground, setAiEnhanceBackground] = useState(false)
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("fci.aiEnhanceBackground") === "1") {
+        queueMicrotask(() => setAiEnhanceBackground(true))
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("fci.aiEnhanceBackground", aiEnhanceBackground ? "1" : "0")
+    } catch {
+      // ignore storage errors
+    }
+  }, [aiEnhanceBackground])
+  const [isSaveMenuOpen, setIsSaveMenuOpen] = useState(false)
+  const [saveDirectoryHandle, setSaveDirectoryHandle] = useState<FileSystemDirectoryHandle | null>(
+    null
+  )
+  const [saveFormats, setSaveFormats] = useState<{
+    jpeg: boolean
+    png: boolean
+    webp: boolean
+    psd: boolean
+  }>({
+    jpeg: true,
+    png: false,
+    webp: false,
+    psd: false,
+  })
+  const [layerAdjustmentsByRefId, setLayerAdjustmentsByRefId] = useState<
+    Record<
+      string,
+      {
+        all: LayerAdjustments
+        subject: LayerAdjustments
+        background: LayerAdjustments
+      }
+    >
+  >({})
+  const [canvasPan, setCanvasPan] = useState({ x: 0, y: 0 })
+  const [startFresh, setStartFresh] = useState(false)
+  const [skipGeneratedInBatch, setSkipGeneratedInBatch] = useState(true)
+  const locale = localeOverride ?? browserLocale
+  const text = studioMessages[locale]
+  const workflow = getWorkflowCopy(locale)
+  const regionEditCopy = getRegionEditCopy(locale)
+  const isCjk = isCjkLocale(locale)
+  const selectedLocale = LOCALE_OPTIONS.find((item) => item.value === locale) || LOCALE_OPTIONS[0]
+  const promptPresets = useMemo(() => studioPromptPresets[locale], [locale])
+  const prompt = customPrompt ?? promptPresets[selectedPromptPresetIndex] ?? promptPresets[0]
+  const sizeOptions = useMemo(() => getSizeOptions(locale), [locale])
+  const customSizeValue = useMemo(() => normalizeCustomSize(customSize), [customSize])
+  const isCustomSize = sizeMode === CUSTOM_SIZE_OPTION_VALUE
+  const size: SizeValue = isCustomSize ? customSizeValue || customSize.trim() : sizeMode
+  const qualityItems = useMemo(() => getQualityItems(locale), [locale])
+  const backgroundItems = useMemo(() => getBackgroundItems(locale), [locale])
+  const qualityLabelByValue = useMemo(
+    () => Object.fromEntries(qualityItems.map((item) => [item.value, item.label])),
+    [qualityItems]
+  )
+
+  const selectedSizeOption = useMemo(
+    () => sizeOptions.find((item) => item.value === sizeMode) || sizeOptions[0],
+    [sizeOptions, sizeMode]
+  )
+  const selectedSizeLabel = isCustomSize
+    ? customSizeValue
+      ? `${customSizeValue} · ${text.aspectCustom}`
+      : text.customAspectDescription
+    : selectedSizeOption.label
+  const selectedUploads = useMemo(
+    () => uploads.filter((upload) => selectedUploadIds.includes(upload.id)),
+    [uploads, selectedUploadIds]
+  )
+  const batchGeneratedCount = useMemo(
+    () =>
+      selectedUploads.filter((upload) => Boolean(resultsByRefId[upload.id]?.images?.length)).length,
+    [resultsByRefId, selectedUploads]
+  )
+  const effectiveBatchRequestCount =
+    selectedUploads.length > 1 && skipGeneratedInBatch
+      ? Math.max(0, selectedUploads.length - batchGeneratedCount)
+      : Math.max(selectedUploads.length, 1)
+  const batchRequestCount = effectiveBatchRequestCount
+  const activePreviewUpload = useMemo(
+    () =>
+      uploads.find((upload) => upload.id === activeUploadId) ??
+      selectedUploads[0] ??
+      null,
+    [activeUploadId, selectedUploads, uploads]
+  )
+  const displayReferencePreviews = useMemo(() => {
+    if (!activePreviewUpload) {
+      return []
+    }
+
+    return [
+      {
+        id: activePreviewUpload.id,
+        label: activePreviewUpload.file.name,
+        url: activePreviewUpload.url,
+      },
+    ]
+  }, [activePreviewUpload])
+  const result = useMemo<StudioResponse | null>(() => {
+    if (displayReferencePreviews.length === 0) {
+      return null
+    }
+
+    const matchedResponses = displayReferencePreviews
+      .map((item) => resultsByRefId[item.id])
+      .filter((item): item is StudioResponse => Boolean(item?.images?.length))
+
+    if (matchedResponses.length === 0) {
+      return null
+    }
+
+    const first = matchedResponses[0]
+    return {
+      ...first,
+      images: matchedResponses.flatMap((item) => item.images),
+      requestedCount: isGenerating ? batchRequestCount : matchedResponses.length,
+    }
+  }, [batchRequestCount, displayReferencePreviews, isGenerating, resultsByRefId])
+  const [originalImageSize, setOriginalImageSize] = useState<string | null>(null)
+  const originalPreviewUrl = displayReferencePreviews[0]?.url ?? null
+
+  useEffect(() => {
+    if (!originalPreviewUrl) {
+      queueMicrotask(() => setOriginalImageSize(null))
+      return
+    }
+    let cancelled = false
+    const img = new window.Image()
+    img.onload = () => {
+      if (!cancelled && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        setOriginalImageSize(`${img.naturalWidth}x${img.naturalHeight}`)
+      }
+    }
+    img.src = originalPreviewUrl
+    return () => {
+      cancelled = true
+    }
+  }, [originalPreviewUrl])
+
+  const selectedImage = result?.images[selectedImageIndex] || result?.images[0] || null
+  useEffect(() => {
+    if (!selectedImage?.src) {
+      return
+    }
+    let cancelled = false
+    const img = new window.Image()
+    img.onload = () => {
+      if (!cancelled && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        setActualImageSize(`${img.naturalWidth}x${img.naturalHeight}`)
+      }
+    }
+    img.src = selectedImage.src
+    return () => {
+      cancelled = true
+    }
+  }, [selectedImage?.src])
+
+  const hasGeneratedImages = Boolean(result?.images.length)
+  const activeHistoryKey = displayReferencePreviews[0]?.id ?? "text-to-image"
+
+  useEffect(() => {
+    queueMicrotask(() => setRegionEditorTarget(null))
+  }, [activeHistoryKey])
+  const layerAdjustments = layerAdjustmentsByRefId[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
+  const activeAdjustments = layerAdjustments[adjustLayer]
+  const allCssFilter = buildCssFilter(layerAdjustments.all, "fci-temp-all")
+  const subjectCssFilter = buildCssFilter(layerAdjustments.subject, "fci-temp-subject")
+  const backgroundCssFilter = buildCssFilter(layerAdjustments.background, "fci-temp-background")
+  const allVignette = layerAdjustments.all.vignette
+  const backgroundVignette = layerAdjustments.background.vignette
+  const hasActiveAdjustments = Boolean(
+    allCssFilter ||
+      subjectCssFilter ||
+      backgroundCssFilter ||
+      allVignette > 0 ||
+      backgroundVignette > 0 ||
+      layerAdjustments.subject.vignette > 0
+  )
+  const activeHistory = historyByRefId[activeHistoryKey] ?? null
+  const effectiveCanvasViewMode: CanvasViewMode =
+    canvasViewMode === "original" && displayReferencePreviews.length === 0 && hasGeneratedImages
+      ? "result"
+      : canvasViewMode === "result" && !hasGeneratedImages && displayReferencePreviews.length > 0
+        ? "original"
+        : canvasViewMode
+  const inputUploadCount = uploads.length
+  const maxReferenceUploads = MAX_UPLOADS
+  const nextGeneration = (result?.generation ?? 0) + 1
+  const continuesFromResult =
+    !startFresh && selectedUploads.length <= 1 && Boolean(selectedImage)
+
+  useEffect(() => {
+    document.documentElement.lang = getDocumentLang(locale)
+    document.title = text.metadataTitle
+  }, [locale, text.metadataTitle])
+
+  useEffect(() => {
+    if (localeOverride === null) {
+      return
+    }
+
+    localStorage.setItem(LOCALE_STORAGE_KEY, localeOverride)
+    document.cookie = `${LOCALE_COOKIE_KEY}=${encodeURIComponent(localeOverride)}; Path=/; Max-Age=31536000; SameSite=Lax`
+  }, [localeOverride])
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      const preferences = readStoredConnectionPreferences()
+
+      setRememberKey(preferences.remember)
+      setApiKey(preferences.apiKey)
+      setEndpoint(preferences.endpoint)
+
+      try {
+        const storedOutput = localStorage.getItem(OUTPUT_PREFERENCES_KEY)
+        if (storedOutput) {
+          const parsed = JSON.parse(storedOutput) as {
+            sizeMode?: SizeSelectValue
+            customSize?: string
+            quality?: string
+            outputFormat?: string
+            background?: string
+            preserveOriginalSubject?: boolean
+          }
+          if (parsed.sizeMode) setSizeMode(parsed.sizeMode)
+          if (parsed.customSize) setCustomSize(parsed.customSize)
+          if (parsed.quality) setQuality(parsed.quality)
+          if (parsed.outputFormat) setOutputFormat(parsed.outputFormat)
+          if (parsed.background) setBackground(parsed.background)
+          if (typeof parsed.preserveOriginalSubject === "boolean") {
+            setPreserveOriginalSubject(parsed.preserveOriginalSubject)
+          }
+        }
+      } catch {
+        // Ignore malformed output preferences.
+      }
+
+      try {
+        const storedPresets = localStorage.getItem(CUSTOM_PRESETS_KEY)
+        if (storedPresets) {
+          const parsed = JSON.parse(storedPresets) as { id: string; name: string; prompt: string }[]
+          if (Array.isArray(parsed)) {
+            setCustomPresets(parsed.filter((item) => item?.id && item?.name && item?.prompt))
+          }
+        }
+      } catch {
+        // Ignore malformed custom presets in localStorage.
+      }
+
+      setHasLoadedPreferences(true)
+    }, 0)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [])
+
+  useEffect(() => {
+    if (!hasLoadedPreferences) {
+      return
+    }
+
+    if (!rememberKey) {
+      clearStoredConnectionPreferences()
+      return
+    }
+
+    writeStoredConnectionPreferences({ apiKey, endpoint })
+  }, [apiKey, endpoint, hasLoadedPreferences, rememberKey])
+
+  useEffect(() => {
+    if (!hasLoadedPreferences) {
+      return
+    }
+
+    try {
+      localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(customPresets))
+    } catch {
+      // Ignore localStorage quota errors.
+    }
+  }, [customPresets, hasLoadedPreferences])
+
+  useEffect(() => {
+    if (!hasLoadedPreferences) {
+      return
+    }
+
+    try {
+      localStorage.setItem(
+        OUTPUT_PREFERENCES_KEY,
+        JSON.stringify({
+          sizeMode,
+          customSize,
+          quality,
+          outputFormat,
+          background,
+          preserveOriginalSubject,
+        })
+      )
+    } catch {
+      // Ignore localStorage quota errors.
+    }
+  }, [
+    background,
+    customSize,
+    hasLoadedPreferences,
+    outputFormat,
+    preserveOriginalSubject,
+    quality,
+    sizeMode,
+  ])
+
+  useEffect(() => {
+    if (!isConnectionOpen && openCreativeMenuIndex === null) {
+      return
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setIsConnectionOpen(false)
+        setOpenCreativeMenuIndex(null)
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [isConnectionOpen, openCreativeMenuIndex])
+
+  useEffect(() => {
+    let cancelled = false
+
+    void readCachedStudioResult<{
+      historyByRefId?: Record<string, { items: StudioResponse[]; index: number }>
+      resultsByRefId?: Record<string, StudioResponse>
+      selectedImageIndex?: number
+    }>().then((cached) => {
+      if (cancelled) {
+        return
+      }
+
+      const restoredHistory: Record<string, { items: StudioResponse[]; index: number }> =
+        cached?.historyByRefId ??
+        Object.fromEntries(
+          Object.entries(cached?.resultsByRefId ?? {}).map(([key, value]) => [
+            key,
+            { items: [value], index: 0 },
+          ])
+        )
+
+      if (Object.keys(restoredHistory).length > 0) {
+        setHistoryByRefId((current) =>
+          Object.keys(current).length > 0 ? current : restoredHistory
+        )
+        if (typeof cached?.selectedImageIndex === "number" && cached.selectedImageIndex >= 0) {
+          setSelectedImageIndex(cached.selectedImageIndex)
+        }
+      }
+
+      setHasLoadedResultCache(true)
+    })
+
+    void readCachedReferences().then((cached) => {
+      if (cancelled) {
+        return
+      }
+
+      if (cached?.items?.length) {
+        const restored = cached.items
+          .filter((item) => item?.file instanceof File)
+          .map((item) => ({
+            file: item.file,
+            id: item.id,
+            url: URL.createObjectURL(item.file),
+          }))
+
+        if (restored.length) {
+          setUploads((current) => (current.length > 0 ? current : restored))
+          const validIds = new Set(restored.map((item) => item.id))
+          const restoredSelected = (cached.selectedIds ?? []).filter((id) => validIds.has(id))
+          setSelectedUploadIds((current) => (current.length > 0 ? current : restoredSelected))
+          setActiveUploadId((current) => current ?? restoredSelected[0] ?? null)
+        }
+      }
+
+      setHasLoadedReferencesCache(true)
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!hasLoadedReferencesCache) {
+      return
+    }
+
+    void writeCachedReferences({
+      items: uploads.map(({ id, file }) => ({ id, file })),
+      selectedIds: selectedUploadIds,
+    })
+  }, [hasLoadedReferencesCache, selectedUploadIds, uploads])
+
+  useEffect(() => {
+    if (!hasLoadedResultCache) {
+      return
+    }
+
+    if (Object.keys(historyByRefId).length === 0) {
+      void clearCachedStudioResult()
+      return
+    }
+
+    void writeCachedStudioResult({ historyByRefId, selectedImageIndex })
+  }, [hasLoadedResultCache, historyByRefId, selectedImageIndex])
+
+  useEffect(() => {
+    uploadsRef.current = uploads
+  }, [uploads])
+
+  useEffect(() => {
+    return () => {
+      for (const upload of uploadsRef.current) {
+        URL.revokeObjectURL(upload.url)
+      }
+
+      if (progressResetTimeoutRef.current) {
+        window.clearTimeout(progressResetTimeoutRef.current)
+      }
+    }
+  }, [])
+
+  const updatePrompt = useCallback((next: string | ((current: string) => string)) => {
+    setCustomPrompt((current) => (typeof next === "function" ? next(current ?? prompt) : next))
+  }, [prompt])
+
+  const addUploads = useCallback((files: FileList | File[]) => {
+    const accepted: UploadPreview[] = []
+
+    for (const file of Array.from(files)) {
+      if (!ACCEPTED_TYPES.has(file.type)) {
+        toast.error(t(locale, "unsupportedImageFormat", { name: file.name }))
+        continue
+      }
+
+      if (file.size > MAX_FILE_SIZE) {
+        toast.error(t(locale, "exceedsMaxFileSize", { name: file.name }))
+        continue
+      }
+
+      accepted.push({
+        file,
+        id: `${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
+        url: URL.createObjectURL(file),
+      })
+    }
+
+    setUploads((current) => {
+      const merged = [...current, ...accepted]
+      const { overflow, visible } = splitUploadsByLimit(merged, maxReferenceUploads)
+
+      for (const upload of overflow) {
+        URL.revokeObjectURL(upload.url)
+      }
+
+      if (overflow.length) {
+        toast.warning(t(locale, "maxUploadsWarning", { count: maxReferenceUploads }))
+      }
+
+      if (current.length === 0 && visible.length > 0) {
+        setSelectedUploadIds([visible[0].id])
+        setActiveUploadId(visible[0].id)
+      }
+
+      return visible
+    })
+  }, [locale, maxReferenceUploads])
+
+  const handleReferenceDragEnter = useCallback((event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (!Array.from(event.dataTransfer.types).includes("Files")) {
+      return
+    }
+
+    referenceDropDepthRef.current += 1
+    event.dataTransfer.dropEffect = "copy"
+    setIsReferenceDropActive(true)
+  }, [])
+
+  const handleReferenceDragOver = useCallback((event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (Array.from(event.dataTransfer.types).includes("Files")) {
+      event.dataTransfer.dropEffect = "copy"
+    }
+  }, [])
+
+  const handleReferenceDragLeave = useCallback((event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+
+    referenceDropDepthRef.current = Math.max(referenceDropDepthRef.current - 1, 0)
+
+    if (referenceDropDepthRef.current === 0) {
+      setIsReferenceDropActive(false)
+    }
+  }, [])
+
+  const handleReferenceDrop = useCallback((event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+
+    referenceDropDepthRef.current = 0
+    setIsReferenceDropActive(false)
+
+    if (event.dataTransfer.files.length > 0) {
+      addUploads(event.dataTransfer.files)
+      return
+    }
+
+    const droppedFiles = Array.from(event.dataTransfer.items)
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null)
+
+    if (droppedFiles.length > 0) {
+      addUploads(droppedFiles)
+    }
+  }, [addUploads])
+
+  const resetCanvasZoom = useCallback(() => {
+    setCanvasZoom(1)
+    setCanvasPan({ x: 0, y: 0 })
+  }, [])
+
+  const updateCanvasZoom = useCallback((nextZoom: number) => {
+    const clamped = Math.min(7, Math.max(1, Math.round(nextZoom * 100) / 100))
+    setCanvasZoom(clamped)
+    if (clamped <= 1) {
+      setCanvasPan({ x: 0, y: 0 })
+    }
+  }, [])
+
+  const removeUpload = useCallback((id: string) => {
+    setUploads((current) => {
+      const removed = current.find((upload) => upload.id === id)
+
+      if (removed) {
+        URL.revokeObjectURL(removed.url)
+      }
+
+      return current.filter((upload) => upload.id !== id)
+    })
+    setSelectedUploadIds((current) => current.filter((item) => item !== id))
+    setActiveUploadId((current) => (current === id ? null : current))
+    setHistoryByRefId((current) => {
+      if (!(id in current)) {
+        return current
+      }
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }, [])
+
+  const toggleUploadSelection = useCallback((id: string) => {
+    setSelectedUploadIds((current) => {
+      const exists = current.includes(id)
+      const next = exists ? current.filter((item) => item !== id) : [...current, id]
+      setActiveUploadId((active) => {
+        if (exists && active === id) {
+          return next[0] ?? null
+        }
+        if (!exists && !active) {
+          return id
+        }
+        return active
+      })
+      return next
+    })
+    setStartFresh(false)
+  }, [])
+
+  function applyRecipe(recipeId: RemixRecipeId) {
+    const recipe = workflow.recipes[recipeId]
+
+    // The next generate continues from the image currently on the canvas.
+    setStartFresh(false)
+    updatePrompt((current) => appendRemixInstruction(current, recipe.instruction))
+    toast.success(workflow.recipeSuccess)
+  }
+
+  async function copyPromptToClipboard(value: string) {
+    try {
+      await navigator.clipboard.writeText(value)
+      toast.success(workflow.copyPromptSuccess)
+    } catch {
+      toast.error(workflow.copyPromptFailed)
+    }
+  }
+
+  async function callProxy(
+    requestedCount: number,
+    targetUploads: UploadPreview[],
+    continuesResult: boolean
+  ): Promise<{ endpoint: string; images: GeneratedImage[]; usage?: ImageUsage }> {
+    const formData = new FormData()
+    const expandedPrompt = expandSlashCommands(prompt).prompt
+    const basePrompt = buildRequestPrompt(expandedPrompt, continuesResult)
+    const preserveGuard =
+      preserveOriginalSubject && targetUploads.length > 0
+        ? "\n\nCRITICAL: Keep the person's exact pixel position, body proportions, pose, silhouette, and camera framing 100% identical to the input photo—do not shift, resize, or crop the subject."
+        : ""
+    const requestPrompt = `${basePrompt}${preserveGuard}`
+
+    formData.append("apiKey", apiKey.trim())
+    formData.append("background", background)
+    formData.append("endpoint", endpoint.trim())
+    formData.append("imageCount", String(requestedCount))
+    formData.append("locale", locale)
+    formData.append("model", model)
+    formData.append("outputFormat", outputFormat)
+    formData.append("prompt", requestPrompt)
+    formData.append("quality", quality)
+    formData.append("size", size)
+
+    for (const upload of targetUploads) {
+      formData.append("images", upload.file, upload.file.name)
+    }
+    for (const style of styleUploads) {
+      formData.append("styleImages", style.file, style.file.name)
+    }
+
+    const response = await fetch("/api/images", {
+      method: "POST",
+      body: formData,
+    })
+    const payload = (await response.json()) as {
+      endpoint?: string
+      error?: string
+      images?: GeneratedImage[]
+      usage?: ImageUsage
+    }
+
+    if (!response.ok) {
+      throw new Error(payload.error || t(locale, "requestFailedStatus", { status: response.status }))
+    }
+
+    if (!payload.images?.length) {
+      throw new Error(t(locale, "noImageInPayload"))
+    }
+
+    return {
+      endpoint: payload.endpoint || endpoint,
+      images: payload.images,
+      usage: payload.usage,
+    }
+  }
+
+  async function buildBatchTargets(): Promise<{
+    continuesResult: boolean
+    targets: { refKey: string; uploads: UploadPreview[]; continuesResult: boolean }[]
+  }> {
+    if (selectedUploads.length > 1) {
+      const batchPool = skipGeneratedInBatch
+        ? selectedUploads.filter((upload) => !resultsByRefId[upload.id]?.images?.length)
+        : selectedUploads
+      if (batchPool.length === 0) {
+        throw new Error(
+          "All selected photos already have results. Uncheck 'Skip already generated' to regenerate."
+        )
+      }
+      const targets = await Promise.all(
+        batchPool.map(async (upload) => {
+          const existingRes = resultsByRefId[upload.id]
+          const existingImg = existingRes?.images?.[0]
+          if (!startFresh && existingImg) {
+            const continuationUpload = await createGeneratedUploadPreview({
+              image: existingImg,
+              index: 0,
+              locale,
+              outputFormat: existingRes.outputFormat || outputFormat,
+            })
+            return {
+              refKey: upload.id,
+              uploads: [continuationUpload],
+              continuesResult: true,
+            }
+          }
+          return {
+            refKey: upload.id,
+            uploads: [upload],
+            continuesResult: false,
+          }
+        })
+      )
+      return {
+        continuesResult: targets.some((t) => t.continuesResult),
+        targets,
+      }
+    }
+
+    if (!startFresh && selectedImage) {
+      const continuationUpload = await createGeneratedUploadPreview({
+        image: selectedImage,
+        index: selectedImageIndex,
+        locale,
+        outputFormat: result?.outputFormat || outputFormat,
+      })
+
+      return {
+        continuesResult: true,
+        targets: [
+          {
+            refKey: activeHistoryKey,
+            uploads: [continuationUpload],
+            continuesResult: true,
+          },
+        ],
+      }
+    }
+
+    if (selectedUploads.length === 1) {
+      const upload = selectedUploads[0]
+      return {
+        continuesResult: false,
+        targets: [
+          {
+            refKey: upload.id,
+            uploads: [upload],
+            continuesResult: false,
+          },
+        ],
+      }
+    }
+
+    if (activePreviewUpload) {
+      return {
+        continuesResult: false,
+        targets: [
+          {
+            refKey: activePreviewUpload.id,
+            uploads: [activePreviewUpload],
+            continuesResult: false,
+          },
+        ],
+      }
+    }
+
+    return {
+      continuesResult: false,
+      targets: [
+        {
+          refKey: "text-to-image",
+          uploads: [],
+          continuesResult: false,
+        },
+      ],
+    }
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    if (progressResetTimeoutRef.current) {
+      window.clearTimeout(progressResetTimeoutRef.current)
+      progressResetTimeoutRef.current = null
+    }
+
+    if (!prompt.trim()) {
+      toast.error(text.promptRequired)
+      return
+    }
+
+    if (isCustomSize && !customSizeValue) {
+      toast.error(text.customAspectInvalid)
+      return
+    }
+
+    let batch: Awaited<ReturnType<typeof buildBatchTargets>>
+
+    try {
+      batch = await buildBatchTargets()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : workflow.stageFailed)
+      return
+    }
+
+    const { continuesResult, targets } = batch
+
+    if (targets.length === 0) {
+      toast.error(workflow.selectPhotoRequired)
+      return
+    }
+
+    setIsGenerating(true)
+    setProgress(8)
+    setSelectedImageIndex(0)
+    resetCanvasZoom()
+    setCanvasViewMode((current) => (current === "compare" ? "compare" : "result"))
+
+    const total = targets.length
+    const continuationUrl = continuesResult ? targets[0]?.uploads[0]?.url ?? null : null
+    let completedCount = 0
+    let firstError: unknown = null
+    let activeSliceCap = total > 1 ? Math.round((1 / total) * 55) + 5 : 55
+    const statusToastId = "studio-generation-status"
+    const updateStatus = (message: string, nextPct?: number) => {
+      toast.loading(message, { id: statusToastId })
+      setGenerationStatus(message)
+      if (typeof nextPct === "number") {
+        setProgress((current) => Math.max(current, nextPct))
+      }
+    }
+
+    const formatStepLabel = (idx: number, label: string) =>
+      total > 1 ? `(${idx + 1}/${total}) ${label}` : label
+
+    updateStatus(formatStepLabel(0, "Generating AI image..."), 5)
+
+    const progressTimer = window.setInterval(() => {
+      setProgress((current) => {
+        if (current >= activeSliceCap) {
+          return current
+        }
+        return Math.min(activeSliceCap, current + 2)
+      })
+    }, 650)
+
+    try {
+      const runTarget = async (
+        target: {
+          refKey: string
+          uploads: UploadPreview[]
+          continuesResult: boolean
+        },
+        targetIndex: number
+      ) => {
+        const sliceStart = 5 + Math.round((targetIndex / total) * 90)
+        const sliceSpan = Math.max(1, Math.round(((targetIndex + 1) / total) * 90) + 5 - sliceStart)
+        const stepPct = (fraction: number) => Math.min(95, sliceStart + Math.round(sliceSpan * fraction))
+        activeSliceCap = stepPct(0.55)
+        updateStatus(formatStepLabel(targetIndex, "Generating AI image..."), stepPct(0.05))
+
+        try {
+          const subjectFile = target.continuesResult
+            ? (uploads.find((u) => u.id === target.refKey)?.file ??
+              activePreviewUpload?.file ??
+              selectedUploads[0]?.file ??
+              target.uploads[0]?.file)
+            : target.uploads[0]?.file
+
+          const topUp = await callProxy(1, target.uploads, target.continuesResult)
+          const singleResponse: StudioResponse = {
+            endpoint: topUp.endpoint,
+            generation: nextGeneration,
+            images: topUp.images.slice(0, 1),
+            model,
+            outputFormat,
+            prompt: prompt.trim(),
+            quality,
+            requestedCount: 1,
+            size,
+            usage: topUp.usage,
+          }
+
+          let resolvedRefKey = target.refKey
+
+          if (preserveOriginalSubject && subjectFile && singleResponse.images[0]) {
+            try {
+              let backgroundLayerSrc = singleResponse.images[0].src
+              if (aiEnhanceBackground) {
+                const [subjectBitmap, bgBitmap] = await Promise.all([
+                  createImageBitmap(subjectFile),
+                  fetch(backgroundLayerSrc)
+                    .then((r) => r.blob())
+                    .then((b) => createImageBitmap(b)),
+                ])
+                let targetScale: 2 | 4 | null = null
+                try {
+                  const origLong = Math.max(subjectBitmap.width, subjectBitmap.height)
+                  const bgLong = Math.max(bgBitmap.width, bgBitmap.height)
+                  const ratio = bgLong > 0 ? origLong / bgLong : 1
+                  if (bgLong < 3200 && ratio > 1.15) {
+                    targetScale = ratio >= 2.6 ? 4 : 2
+                  }
+                } finally {
+                  subjectBitmap.close()
+                  bgBitmap.close()
+                }
+                if (targetScale) {
+                  activeSliceCap = stepPct(0.72)
+                  updateStatus(
+                    formatStepLabel(targetIndex, "Enhancing background..."),
+                    stepPct(0.62)
+                  )
+                  const upRes = await fetch("/api/upscale", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ imageDataUrl: backgroundLayerSrc, scale: targetScale }),
+                  })
+                  if (upRes.ok) {
+                    const upData = (await upRes.json()) as { dataUrl?: string }
+                    if (upData.dataUrl) {
+                      backgroundLayerSrc = upData.dataUrl
+                    }
+                  } else {
+                    const errData = (await upRes.json().catch(() => ({}))) as { error?: string }
+                    toast.warning(errData.error || "Background AI enhance skipped.")
+                  }
+                }
+              }
+              activeSliceCap = stepPct(0.86)
+              updateStatus(
+                formatStepLabel(targetIndex, "Cropping original subject..."),
+                stepPct(0.76)
+              )
+              const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+              activeSliceCap = stepPct(0.96)
+              updateStatus(
+                formatStepLabel(targetIndex, "Matching subject color..."),
+                stepPct(0.88)
+              )
+              const {
+                subjectLayerSrc,
+                compositedSrc,
+                backgroundLayerSrc: compactBgSrc,
+              } =
+                await harmonizeSubjectWithBackground(
+                  rawSubjectLayerSrc,
+                  backgroundLayerSrc,
+                  0.55
+                )
+              singleResponse.images[0] = {
+                ...singleResponse.images[0],
+                src: compositedSrc,
+                backgroundLayerSrc: compactBgSrc,
+                subjectLayerSrc,
+              }
+            } catch (compositeError) {
+              toast.warning(
+                compositeError instanceof Error
+                  ? `Subject composite skipped: ${compositeError.message}`
+                  : "Subject composite skipped."
+              )
+            }
+          } else if (aiEnhanceBackground && singleResponse.images[0]) {
+            try {
+              const bgBitmap = await fetch(singleResponse.images[0].src)
+                .then((r) => r.blob())
+                .then((b) => createImageBitmap(b))
+              const bgLong = Math.max(bgBitmap.width, bgBitmap.height)
+              bgBitmap.close()
+              if (bgLong < 3200) {
+                activeSliceCap = stepPct(0.85)
+                updateStatus(
+                  formatStepLabel(targetIndex, "Enhancing AI image..."),
+                  stepPct(0.72)
+                )
+                const upRes = await fetch("/api/upscale", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ imageDataUrl: singleResponse.images[0].src, scale: 2 }),
+                })
+                if (upRes.ok) {
+                  const upData = (await upRes.json()) as { dataUrl?: string }
+                  if (upData.dataUrl) {
+                    singleResponse.images[0] = {
+                      ...singleResponse.images[0],
+                      src: upData.dataUrl,
+                    }
+                  }
+                } else {
+                  const errData = (await upRes.json().catch(() => ({}))) as { error?: string }
+                  toast.warning(errData.error || "AI enhance skipped.")
+                }
+              }
+            } catch (enhanceError) {
+              toast.warning(
+                enhanceError instanceof Error ? enhanceError.message : "AI enhance skipped."
+              )
+            }
+          }
+
+          if (target.refKey === "text-to-image" && !continuesResult && singleResponse.images[0]) {
+            const generatedUpload = await createGeneratedUploadPreview({
+              image: singleResponse.images[0],
+              index: uploads.length,
+              locale,
+              outputFormat,
+            })
+            resolvedRefKey = generatedUpload.id
+            setUploads((current) => {
+              const merged = [...current, generatedUpload]
+              return merged.slice(0, MAX_UPLOADS)
+            })
+            setSelectedUploadIds([generatedUpload.id])
+            setActiveUploadId(generatedUpload.id)
+          }
+
+          completedCount += 1
+          setHistoryByRefId((current) => {
+            const entry = current[resolvedRefKey]
+            const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+            const items = [...kept, singleResponse].slice(-5)
+            return { ...current, [resolvedRefKey]: { items, index: items.length - 1 } }
+          })
+          setProgress(stepPct(1))
+        } catch (error) {
+          if (!firstError) {
+            firstError = error
+          }
+        }
+      }
+
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        await runTarget(targets[idx], idx)
+      }
+
+      if (completedCount === 0) {
+        throw firstError instanceof Error
+          ? firstError
+          : new Error(text.allRequestsFailed)
+      }
+
+      setProgress(100)
+
+      if (completedCount < total && firstError) {
+        toast.warning(
+          t(locale, "generatedPartialWarning", {
+            count: completedCount,
+            total,
+            error: getGenerationErrorMessage(firstError, String(firstError)),
+          })
+        )
+      } else {
+        toast.success(
+          t(locale, "generatedSuccess", {
+            count: completedCount,
+            suffix: pluralSuffix(locale, completedCount),
+          })
+        )
+      }
+
+      // After a run the canvas keeps evolving: the next generate continues the
+      // newest version instead of restarting from the raw photo.
+      setStartFresh(false)
+
+      setGenerationStatus("Done")
+      progressResetTimeoutRef.current = window.setTimeout(() => {
+        setProgress(0)
+        setGenerationStatus("")
+        progressResetTimeoutRef.current = null
+      }, 900)
+    } catch (error) {
+      toast.error(getGenerationErrorMessage(error, text.generationFailed), { id: statusToastId })
+      setProgress(0)
+      setGenerationStatus("")
+    } finally {
+      toast.dismiss(statusToastId)
+      window.clearInterval(progressTimer)
+      setIsGenerating(false)
+
+      if (continuationUrl) {
+        URL.revokeObjectURL(continuationUrl)
+      }
+    }
+  }
+
+  async function handleSelectAdjustLayer(layer: "all" | "subject" | "background") {
+    if (
+      layer === "all" ||
+      (selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc)
+    ) {
+      setAdjustLayer(layer)
+      return
+    }
+    const subjectFile = activePreviewUpload?.file ?? selectedUploads[0]?.file
+    const originalUrl = displayReferencePreviews.length === 1 ? displayReferencePreviews[0].url : null
+    if ((!selectedImage && !originalUrl) || !subjectFile || isPreparingLayers) {
+      return
+    }
+    setIsPreparingLayers(true)
+    const toastId = toast.loading("Preparing Subject & Background layers...")
+    try {
+      const subjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+      const backgroundLayerSrc = selectedImage?.src ?? originalUrl!
+      if (selectedImage) {
+        setHistoryByRefId((current) => {
+          const entry = current[activeHistoryKey]
+          if (!entry) return current
+          const activeResp = entry.items[entry.index]
+          if (!activeResp) return current
+          const nextImages = activeResp.images.map((img, idx) =>
+            idx === selectedImageIndex
+              ? { ...img, backgroundLayerSrc, subjectLayerSrc }
+              : img
+          )
+          const nextItems = entry.items.map((item, idx) =>
+            idx === entry.index ? { ...item, images: nextImages } : item
+          )
+          return { ...current, [activeHistoryKey]: { ...entry, items: nextItems } }
+        })
+      } else {
+        const layeredResponse: StudioResponse = {
+          endpoint: "",
+          generation: 1,
+          images: [{ src: backgroundLayerSrc, backgroundLayerSrc, subjectLayerSrc }],
+          model: "local-adjust",
+          outputFormat: "jpeg",
+          prompt: "",
+          quality: "high",
+          requestedCount: 1,
+          size: originalImageSize || "auto",
+        }
+        setHistoryByRefId((current) => ({
+          ...current,
+          [activeHistoryKey]: { items: [layeredResponse], index: 0 },
+        }))
+        setCanvasViewMode("result")
+      }
+      setAdjustLayer(layer)
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to prepare layers."
+      )
+    } finally {
+      toast.dismiss(toastId)
+      setIsPreparingLayers(false)
+    }
+  }
+
+  const generatedBatchItems = useMemo(
+    () =>
+      uploads
+        .map((upload) => {
+          const res = resultsByRefId[upload.id]
+          const img = res?.images?.[0]
+          if (!res || !img) return null
+          return { upload, response: res, image: img }
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+    [resultsByRefId, uploads]
+  )
+
+  async function saveBlobToDestination(blob: Blob, fileName: string) {
+    const cleaned = fileName
+      .replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\ufeff<>:"/\\|?*]/g, "_")
+      .replace(/^[\s.]+/, "")
+      .replace(/[\s.]+(?=\.[^.]+$)/g, "")
+      .trim()
+    const safeName = cleaned || `fci-output-${Date.now()}.png`
+
+    if (saveDirectoryHandle) {
+      const handleWithPerm = saveDirectoryHandle as FileSystemDirectoryHandle & {
+        queryPermission?: (desc: { mode: "readwrite" }) => Promise<PermissionState>
+        requestPermission?: (desc: { mode: "readwrite" }) => Promise<PermissionState>
+      }
+      if (handleWithPerm.queryPermission && handleWithPerm.requestPermission) {
+        const perm = await handleWithPerm.queryPermission({ mode: "readwrite" })
+        if (perm !== "granted") {
+          await handleWithPerm.requestPermission({ mode: "readwrite" })
+        }
+      }
+      let fileHandle: FileSystemFileHandle
+      try {
+        fileHandle = await saveDirectoryHandle.getFileHandle(safeName, { create: true })
+      } catch {
+        const ext = safeName.split(".").pop() || "png"
+        const asciiFallback = `${safeName.replace(/[^\w.-]/g, "_") || `fci-output-${Date.now()}`}`
+        const finalAscii = asciiFallback.endsWith(`.${ext}`) ? asciiFallback : `fci-output-${Date.now()}.${ext}`
+        fileHandle = await saveDirectoryHandle.getFileHandle(finalAscii, { create: true })
+      }
+      const writable = await fileHandle.createWritable()
+      await writable.write(blob)
+      await writable.close()
+      return
+    }
+    const url = URL.createObjectURL(blob)
+    try {
+      const link = document.createElement("a")
+      link.href = url
+      link.download = safeName
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+    await new Promise((r) => setTimeout(r, 120))
+  }
+
+  async function handleChooseSaveFolder() {
+    const picker = (
+      window as unknown as {
+        showDirectoryPicker?: (opts?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>
+      }
+    ).showDirectoryPicker
+    if (!picker) {
+      toast.info("Browser ini tidak mendukung pemilihan folder langsung; file akan diunduh ke Downloads.")
+      return
+    }
+    try {
+      const dirHandle = await picker({ mode: "readwrite" })
+      setSaveDirectoryHandle(dirHandle)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return
+      }
+      toast.error(error instanceof Error ? error.message : "Failed to select folder.")
+    }
+  }
+
+  async function exportImageFormats(
+    image: GeneratedImage & { backgroundLayerSrc?: string; subjectLayerSrc?: string },
+    baseName: string,
+    chosen: readonly ("jpeg" | "png" | "webp" | "psd")[]
+  ) {
+    const rasterFormats = chosen.filter((f): f is "jpeg" | "png" | "webp" => f !== "psd")
+    if (rasterFormats.length > 0) {
+      const res = await fetch(image.src)
+      const blob = await res.blob()
+      const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" })
+      try {
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+        const ctx = canvas.getContext("2d")
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height)
+          for (const fmt of rasterFormats) {
+            const mime =
+              fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png"
+            const outBlob = await canvas.convertToBlob({ type: mime, quality: 0.95 })
+            await saveBlobToDestination(outBlob, `${baseName}.${fmt}`)
+          }
+        }
+      } finally {
+        bitmap.close()
+      }
+    }
+
+    if (chosen.includes("psd")) {
+      await exportResultAsPsd({
+        src: image.src,
+        backgroundLayerSrc: image.backgroundLayerSrc,
+        subjectLayerSrc: image.subjectLayerSrc,
+        fileName: `${baseName}.psd`,
+        onSaveBlob: saveDirectoryHandle
+          ? async (blob, name) => saveBlobToDestination(blob, name)
+          : undefined,
+      })
+      if (!saveDirectoryHandle) {
+        await new Promise((r) => setTimeout(r, 150))
+      }
+    }
+  }
+
+  async function handleSaveAllResults() {
+    if (generatedBatchItems.length === 0 || isExportingPsd) return
+    const chosen = (["jpeg", "png", "webp", "psd"] as const).filter((f) => saveFormats[f])
+    if (chosen.length === 0) return
+    setIsExportingPsd(true)
+    setIsSaveMenuOpen(false)
+    const toastId = toast.loading(`Saving ${generatedBatchItems.length} results...`)
+    try {
+      for (let i = 0; i < generatedBatchItems.length; i += 1) {
+        const { upload, image } = generatedBatchItems[i]
+        const baseName = upload.file.name.replace(/\.[^.]+$/, "")
+        await exportImageFormats(image, `${baseName}-result`, chosen)
+      }
+      const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
+      toast.success(
+        `Saved ${generatedBatchItems.length} images (${chosen.map((f) => f.toUpperCase()).join(", ")})${targetNote}`
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to save all.")
+    } finally {
+      toast.dismiss(toastId)
+      setIsExportingPsd(false)
+    }
+  }
+
+  async function handleDownloadSelectedFormats() {
+    if (!selectedImage || isExportingPsd) return
+    const chosen = (["jpeg", "png", "webp", "psd"] as const).filter((f) => saveFormats[f])
+    if (chosen.length === 0) return
+    setIsExportingPsd(true)
+    setIsSaveMenuOpen(false)
+    try {
+      const baseName =
+        activePreviewUpload?.file.name.replace(/\.[^.]+$/, "") ??
+        `fci-${selectedImageIndex + 1}`
+
+      await exportImageFormats(selectedImage, baseName, chosen)
+      const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
+      toast.success(`Saved ${chosen.map((f) => f.toUpperCase()).join(", ")}${targetNote}`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to save.")
+    } finally {
+      setIsExportingPsd(false)
+    }
+  }
+
+  async function handleAutoMatchSubject() {
+    if (
+      !selectedImage?.backgroundLayerSrc ||
+      !selectedImage?.subjectLayerSrc ||
+      !result ||
+      isHarmonizing
+    ) {
+      return
+    }
+    setIsHarmonizing(true)
+    const toastId = toast.loading("Matching subject tone to background...")
+    try {
+      const { subjectLayerSrc, compositedSrc } = await harmonizeSubjectWithBackground(
+        selectedImage.subjectLayerSrc,
+        selectedImage.backgroundLayerSrc,
+        0.55
+      )
+      const harmonizedResponse: StudioResponse = {
+        ...result,
+        generation: result.generation + 1,
+        images: [
+          {
+            ...selectedImage,
+            src: compositedSrc,
+            subjectLayerSrc,
+          },
+        ],
+      }
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+        const items = [...kept, harmonizedResponse].slice(-5)
+        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+      })
+      toast.success("Subject matched to background")
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to match subject color."
+      )
+    } finally {
+      toast.dismiss(toastId)
+      setIsHarmonizing(false)
+    }
+  }
+
+  function handleApplySubjectEraser({
+    subjectLayerSrc,
+    compositedSrc,
+  }: {
+    subjectLayerSrc: string
+    compositedSrc: string
+  }) {
+    if (!selectedImage || !result) return
+    const nextResponse: StudioResponse = {
+      ...result,
+      generation: result.generation + 1,
+      images: [
+        {
+          ...selectedImage,
+          src: compositedSrc,
+          subjectLayerSrc,
+        },
+      ],
+    }
+    setHistoryByRefId((current) => {
+      const entry = current[activeHistoryKey]
+      const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+      const items = [...kept, nextResponse].slice(-5)
+      return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+    })
+    setIsSubjectEraserOpen(false)
+    toast.success("Subject edge cleaned")
+  }
+
+  async function handleExtractStyleToPrompt() {
+    if (styleUploads.length === 0 || isExtractingStyle) return
+    setIsExtractingStyle(true)
+    const toastId = toast.loading("Extracting style prompt from attachment...")
+    try {
+      const formData = new FormData()
+      formData.append("locale", locale)
+      if (apiKey.trim()) formData.append("apiKey", apiKey.trim())
+      if (endpoint.trim()) formData.append("endpoint", endpoint.trim())
+      for (const item of styleUploads) {
+        formData.append("styleImages", item.file, item.file.name)
+      }
+      const res = await fetch("/api/describe-style", {
+        method: "POST",
+        body: formData,
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        description?: string
+        cached?: boolean
+        usage?: { prompt_tokens?: number; completion_tokens?: number }
+        error?: string
+      }
+      if (!res.ok || !data.description) {
+        throw new Error(data.error || "Failed to extract style prompt.")
+      }
+      setCustomPrompt(
+        `Keep the people, pose, outfit, camera framing, and original architectural structure (walls, pillars, floor) unchanged. Apply this exact visual style, lighting, and permanent fixture design (adapt movable props naturally to open floor space, ignore any people in the description): ${data.description}`
+      )
+      for (const item of styleUploads) {
+        URL.revokeObjectURL(item.url)
+      }
+      setStyleUploads([])
+      let costNote = "-"
+      if (!data.cached && data.usage) {
+        const inTok = data.usage.prompt_tokens ?? 0
+        const outTok = data.usage.completion_tokens ?? 0
+        const usd = (inTok * 2.5 + outTok * 10) / 1_000_000
+        const idr = Math.round(usd * 16_000)
+        costNote = `~$${usd.toFixed(4)} (Rp ${idr.toLocaleString("id-ID")})`
+      }
+      toast.success(`Style prompt extracted — cost: ${costNote}`, { id: toastId })
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to extract style prompt.",
+        { id: toastId }
+      )
+    } finally {
+      setIsExtractingStyle(false)
+    }
+  }
+
+  async function applyAdjustmentsToResult() {
+    const sourceTargetSrc =
+      selectedImage?.src ??
+      (displayReferencePreviews.length === 1 ? displayReferencePreviews[0].url : null)
+    if (!sourceTargetSrc || !hasActiveAdjustments || isApplyingAdjustments) {
+      return
+    }
+    setIsApplyingAdjustments(true)
+    const useLayerSplit = Boolean(
+      selectedImage?.backgroundLayerSrc &&
+        selectedImage?.subjectLayerSrc &&
+        (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+    )
+    const loadBitmap = async (src: string) => {
+      const res = await fetch(src)
+      const blob = await res.blob()
+      return createImageBitmap(blob, { imageOrientation: "from-image" })
+    }
+    const bgBitmap = await loadBitmap(
+      useLayerSplit ? selectedImage!.backgroundLayerSrc! : sourceTargetSrc
+    )
+    const fgBitmap = useLayerSplit ? await loadBitmap(selectedImage!.subjectLayerSrc!) : null
+    try {
+      const canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+      const ctx = canvas.getContext("2d")
+      if (!ctx) return
+      const drawVignette = (strength: number) => {
+        if (strength <= 0) return
+        const cx = bgBitmap.width / 2
+        const cy = bgBitmap.height / 2
+        const radius = Math.hypot(cx, cy)
+        const grad = ctx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
+        grad.addColorStop(0, "rgba(0,0,0,0)")
+        grad.addColorStop(1, `rgba(0,0,0,${(strength / 100) * 0.85})`)
+        ctx.fillStyle = grad
+        ctx.fillRect(0, 0, bgBitmap.width, bgBitmap.height)
+      }
+      let nextBackgroundLayerSrc = selectedImage?.backgroundLayerSrc
+      let nextSubjectLayerSrc = selectedImage?.subjectLayerSrc
+      const toDataUrl = (b: Blob) =>
+        new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result))
+          reader.onerror = () => reject(reader.error ?? new Error("Failed to apply adjustments."))
+          reader.readAsDataURL(b)
+        })
+      if (useLayerSplit && fgBitmap) {
+        const bgFilter = [buildCssFilter(layerAdjustments.background), buildCssFilter(layerAdjustments.all)]
+          .filter(Boolean)
+          .join(" ")
+        const fgFilter = [buildCssFilter(layerAdjustments.subject), buildCssFilter(layerAdjustments.all)]
+          .filter(Boolean)
+          .join(" ")
+        const bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        const bgCtx = bgCanvas.getContext("2d")
+        if (bgCtx) {
+          bgCtx.filter = bgFilter || "none"
+          bgCtx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+          bgCtx.filter = "none"
+          applyTemperatureToCanvas(
+            bgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            layerAdjustments.background.warmth + layerAdjustments.all.warmth
+          )
+          if (backgroundVignette > 0) {
+            const cx = bgBitmap.width / 2
+            const cy = bgBitmap.height / 2
+            const radius = Math.hypot(cx, cy)
+            const grad = bgCtx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
+            grad.addColorStop(0, "rgba(0,0,0,0)")
+            grad.addColorStop(1, `rgba(0,0,0,${(backgroundVignette / 100) * 0.85})`)
+            bgCtx.fillStyle = grad
+            bgCtx.fillRect(0, 0, bgBitmap.width, bgBitmap.height)
+          }
+          nextBackgroundLayerSrc = await toDataUrl(
+            await bgCanvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+          )
+        }
+        const fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        const fgCtx = fgCanvas.getContext("2d")
+        if (fgCtx) {
+          fgCtx.filter = fgFilter || "none"
+          fgCtx.drawImage(fgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+          fgCtx.filter = "none"
+          applyTemperatureToCanvas(
+            fgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            layerAdjustments.subject.warmth + layerAdjustments.all.warmth
+          )
+          nextSubjectLayerSrc = await toDataUrl(
+            await fgCanvas.convertToBlob({ type: "image/png" })
+          )
+        }
+        ctx.drawImage(bgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
+        ctx.drawImage(fgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
+        drawVignette(allVignette)
+      } else {
+        ctx.filter = buildCssFilter(layerAdjustments.all) || "none"
+        ctx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+        ctx.filter = "none"
+        applyTemperatureToCanvas(ctx, bgBitmap.width, bgBitmap.height, layerAdjustments.all.warmth)
+        drawVignette(allVignette)
+      }
+      ctx.filter = "none"
+      const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+      const dataUrl = await toDataUrl(outBlob)
+      const adjustedResponse: StudioResponse = result && selectedImage
+        ? {
+            ...result,
+            generation: result.generation + 1,
+            images: [
+              {
+                ...selectedImage,
+                src: dataUrl,
+                backgroundLayerSrc: nextBackgroundLayerSrc,
+                subjectLayerSrc: nextSubjectLayerSrc,
+              },
+            ],
+          }
+        : {
+            endpoint: "",
+            generation: 1,
+            images: [{ src: dataUrl }],
+            model: "local-adjust",
+            outputFormat: "jpeg",
+            prompt: "",
+            quality: "high",
+            requestedCount: 1,
+            size: `${bgBitmap.width}x${bgBitmap.height}`,
+          }
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+        const items = [...kept, adjustedResponse].slice(-5)
+        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+      })
+      setLayerAdjustmentsByRefId((current) => ({
+        ...current,
+        [activeHistoryKey]: {
+          all: { ...DEFAULT_ADJUSTMENTS },
+          subject: { ...DEFAULT_ADJUSTMENTS },
+          background: { ...DEFAULT_ADJUSTMENTS },
+        },
+      }))
+      setCanvasViewMode("result")
+      toast.success("Adjustments applied")
+    } finally {
+      bgBitmap.close()
+      fgBitmap?.close()
+      setIsApplyingAdjustments(false)
+    }
+  }
+
+  async function handleRegionEdit({
+    action,
+    mask,
+    prompt: editPrompt,
+    referenceFiles,
+  }: {
+    action: RegionEditAction
+    mask: Blob
+    prompt: string
+    referenceFiles?: File[]
+  }) {
+    const target = regionEditorTarget
+
+    if (!target) {
+      throw new Error(getRegionEditCopy(locale).failed)
+    }
+
+    const expandedEditPrompt = expandSlashCommands(editPrompt).prompt
+
+    // Only a crop around the lasso goes to the model (plus the whole photo, reduced, as a scene
+    // reference); the result is tone matched and placed through the feathered selection.
+    const session = await createFillSession({
+      action,
+      baseSrc: target.image.src,
+      maskBlob: mask,
+      prompt: expandedEditPrompt,
+      referenceFiles,
+    })
+
+    let payload: {
+      endpoint?: string
+      error?: string
+      images?: GeneratedImage[]
+      size?: string
+      usage?: ImageUsage
+    }
+    let regionSrc: string
+
+    try {
+      const formData = new FormData()
+
+      formData.append("apiKey", apiKey.trim())
+      formData.append("background", "auto")
+      formData.append("endpoint", endpoint.trim())
+      formData.append("imageCount", "1")
+      formData.append("locale", locale)
+      formData.append("mask", session.files.mask, session.files.mask.name)
+      formData.append("model", model)
+      formData.append("outputFormat", "png")
+      formData.append("prompt", session.prompt)
+      formData.append("quality", quality)
+      formData.append("size", session.size)
+      formData.append("images", session.files.image, session.files.image.name)
+      if (session.files.scene) {
+        formData.append("images", session.files.scene, session.files.scene.name)
+      }
+      for (const refFile of session.files.references) {
+        formData.append("images", refFile, refFile.name)
+      }
+
+      const response = await fetch("/api/images", {
+        method: "POST",
+        body: formData,
+      })
+      payload = (await response.json()) as typeof payload
+
+      if (!response.ok) {
+        throw new Error(
+          payload.error || t(locale, "requestFailedStatus", { status: response.status })
+        )
+      }
+
+      if (!payload.images?.length) {
+        throw new Error(t(locale, "noImageInPayload"))
+      }
+
+      regionSrc = await session.place(payload.images[0].src)
+    } finally {
+      session.close()
+    }
+
+    const subjectFile = activePreviewUpload?.file ?? selectedUploads[0]?.file
+    let finalSrc = regionSrc
+    let backgroundLayerSrc: string | undefined
+    let subjectLayerSrc: string | undefined
+
+    if (preserveOriginalSubject && subjectFile) {
+      try {
+        backgroundLayerSrc = finalSrc
+        const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+        const harmonized = await harmonizeSubjectWithBackground(
+          rawSubjectLayerSrc,
+          backgroundLayerSrc,
+          0.55
+        )
+        finalSrc = harmonized.compositedSrc
+        subjectLayerSrc = harmonized.subjectLayerSrc
+      } catch {
+        backgroundLayerSrc = undefined
+        subjectLayerSrc = undefined
+      }
+    }
+
+    const editedResponse: StudioResponse = {
+      endpoint: payload.endpoint || endpoint,
+      generation: (result?.generation ?? 0) + 1,
+      images: [{ ...payload.images[0], src: finalSrc, backgroundLayerSrc, subjectLayerSrc }],
+      model,
+      outputFormat: "png",
+      prompt: editPrompt,
+      quality,
+      requestedCount: 1,
+      size: payload.size || "auto",
+      usage: payload.usage,
+    }
+    const matchedHistoryKey =
+      Object.entries(resultsByRefId).find(([, entry]) =>
+        entry.images.some((image) => image.src === target.image.src)
+      )?.[0] ?? activeHistoryKey
+
+    setHistoryByRefId((current) => {
+      const entry = current[matchedHistoryKey]
+      const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+      const items = [...kept, editedResponse].slice(-5)
+      return { ...current, [matchedHistoryKey]: { items, index: items.length - 1 } }
+    })
+    const targetPosition = displayReferencePreviews.findIndex(
+      (item) => item.id === matchedHistoryKey
+    )
+    setSelectedImageIndex(targetPosition >= 0 ? targetPosition : 0)
+    setCanvasViewMode("result")
+    toast.success(getRegionEditCopy(locale).success)
+  }
+
+  return (
+    <div
+      data-locale={locale}
+      translate="no"
+      className={cn("notranslate studio-shell flex min-h-screen flex-col text-foreground lg:h-screen lg:overflow-hidden", isCjk && "studio-cjk")}
+    >
+      <svg aria-hidden="true" className="pointer-events-none absolute size-0 overflow-hidden">
+        <defs>
+          {(
+            [
+              ["fci-temp-all", layerAdjustments.all.warmth],
+              ["fci-temp-subject", layerAdjustments.subject.warmth],
+              ["fci-temp-background", layerAdjustments.background.warmth],
+            ] as const
+          ).map(([id, warmth]) => {
+            const [r, g, b] = getTemperatureGains(warmth)
+            return (
+              <filter key={id} id={id} colorInterpolationFilters="sRGB">
+                <feColorMatrix
+                  type="matrix"
+                  values={`${r} 0 0 0 0  0 ${g} 0 0 0  0 0 ${b} 0 0  0 0 0 1 0`}
+                />
+              </filter>
+            )
+          })}
+        </defs>
+      </svg>
+      <header className="studio-header-surface sticky top-0 z-30 border-b backdrop-blur-xl">
+        <div className="mx-auto flex w-full max-w-[1840px] items-center justify-between gap-3 px-4 py-3 sm:gap-5 sm:px-6">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <Image
+              priority
+              alt="FCI Studio"
+              className="h-8 w-8 shrink-0 rounded-md object-contain"
+              height={32}
+              src="/fci-logo.png"
+              width={32}
+            />
+            <span className="text-base font-bold tracking-tight text-foreground sm:text-lg">
+              FCI <span className="font-normal text-muted-foreground">Studio</span>
+            </span>
+          </div>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <UpdateButton />
+            <Select
+              items={LOCALE_OPTIONS}
+              value={locale}
+              onValueChange={(value) => {
+                const next = resolveLocale(value)
+                const currentPresetIndex = customPrompt ? promptPresets.indexOf(customPrompt) : selectedPromptPresetIndex
+
+                if (currentPresetIndex !== -1) {
+                  setSelectedPromptPresetIndex(currentPresetIndex)
+                  setCustomPrompt(null)
+                }
+
+                setLocaleOverride(next)
+              }}
+            >
+              <SelectTrigger
+                aria-label={text.localeSwitchAria}
+                className="h-10 w-14 rounded-md bg-muted/40 px-2 text-xs font-semibold shadow-sm sm:w-[154px] sm:px-3"
+              >
+                <LanguagesIcon data-icon="inline-start" />
+                <SelectValue className="hidden sm:flex" placeholder={text.localeLabel}>
+                  {selectedLocale.nativeLabel}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false} className="min-w-[190px]">
+                <SelectGroup>
+                  {LOCALE_OPTIONS.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      <span className="flex items-baseline justify-between gap-4">
+                        <span>{item.nativeLabel}</span>
+                        <span className="text-xs text-muted-foreground">{item.value}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <div className="relative">
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={text.sectionConnectionTitle}
+                aria-expanded={isConnectionOpen}
+                aria-haspopup="dialog"
+                title={text.sectionConnectionTitle}
+                className="h-10 w-10 rounded-md bg-muted/40 shadow-sm"
+                onClick={() => setIsConnectionOpen((open) => !open)}
+              >
+                <SettingsIcon className="size-4" />
+              </Button>
+              {isConnectionOpen ? (
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="fixed inset-0 z-30"
+                    onClick={() => setIsConnectionOpen(false)}
+                  />
+                  <div
+                    role="dialog"
+                    aria-label={text.sectionConnectionTitle}
+                    className="studio-panel absolute top-full right-0 z-40 mt-2 w-[min(92vw,380px)] rounded-xl border bg-background/95 p-4 shadow-2xl backdrop-blur-xl"
+                  >
+                    <div className="mb-3 flex items-center justify-between gap-3 border-b pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <SettingsIcon className="size-4 text-muted-foreground" />
+                        <h2 className="text-sm font-semibold tracking-tight text-foreground">
+                          {text.sectionConnectionTitle}
+                        </h2>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {text.sectionConnectionHint}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Close"
+                          className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                          onClick={() => setIsConnectionOpen(false)}
+                        >
+                          <XIcon className="size-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <FieldGroup>
+                      <Field>
+                        <FieldLabel className="text-xs font-semibold text-muted-foreground">
+                          {text.model}
+                        </FieldLabel>
+                        <Select
+                          items={modelItems}
+                          value={model}
+                          onValueChange={(value) => setModel(selectValue(value, "gpt-image-2"))}
+                        >
+                          <SelectTrigger className="studio-control w-full rounded-md">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              {modelItems.map((item) => (
+                                <SelectItem key={item.value} value={item.value}>
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field>
+                        <FieldLabel
+                          htmlFor="endpoint"
+                          className="text-xs font-semibold text-muted-foreground"
+                        >
+                          {text.baseUrl}
+                        </FieldLabel>
+                        <Input
+                          id="endpoint"
+                          className="studio-control rounded-md font-mono text-xs focus-visible:border-primary focus-visible:ring-primary/20"
+                          value={endpoint}
+                          onChange={(event) => setEndpoint(event.target.value)}
+                        />
+                        <FieldDescription className="text-xs">
+                          {text.baseUrlDescription}
+                        </FieldDescription>
+                      </Field>
+
+                      <Field>
+                        <FieldLabel
+                          htmlFor="api-key"
+                          className="text-xs font-semibold text-muted-foreground"
+                        >
+                          {text.apiKey}
+                        </FieldLabel>
+                        <div className="relative">
+                          <input
+                            id="api-key"
+                            autoComplete="off"
+                            spellCheck={false}
+                            placeholder="sk-..."
+                            type={isApiKeyVisible ? "text" : "password"}
+                            className="studio-control h-11 w-full min-w-0 rounded-md border px-3 py-1 pr-11 font-mono text-xs transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-primary/20"
+                            value={apiKey}
+                            onChange={(event) => setApiKey(event.target.value)}
+                          />
+                          <button
+                            type="button"
+                            aria-controls="api-key"
+                            aria-label={isApiKeyVisible ? text.hideApiKey : text.showApiKey}
+                            aria-pressed={isApiKeyVisible}
+                            className="absolute top-1/2 right-2 inline-flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={() => setIsApiKeyVisible((visible) => !visible)}
+                          >
+                            {isApiKeyVisible ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
+                          </button>
+                        </div>
+                      </Field>
+
+                      <Field orientation="horizontal">
+                        <Switch
+                          checked={rememberKey}
+                          id="remember-key"
+                          onCheckedChange={setRememberKey}
+                        />
+                        <FieldContent>
+                          <FieldLabel htmlFor="remember-key" className="text-xs">
+                            {text.rememberOnDevice}
+                          </FieldLabel>
+                          <FieldDescription className="text-xs">
+                            {text.rememberDescription}
+                          </FieldDescription>
+                        </FieldContent>
+                      </Field>
+                    </FieldGroup>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {!hasLoadedResultCache || !hasLoadedReferencesCache ? (
+        <div className="flex flex-1 items-center justify-center">
+          <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
+        </div>
+      ) : (
+      <div className="mx-auto grid w-full max-w-[1920px] flex-1 gap-4 px-4 py-4 sm:px-5 lg:min-h-0 lg:grid-cols-[320px_minmax(0,1fr)_320px] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)_340px]">
+        <aside className="studio-panel hidden flex-col overflow-hidden rounded-lg backdrop-blur-xl lg:flex lg:min-h-0">
+          <div className="studio-scroll flex flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-3.5">
+            <Section
+              title="Photos"
+              hint={uploads.length > 0 ? `${selectedUploads.length} selected · ${uploads.length}/${MAX_UPLOADS}` : `0 / ${MAX_UPLOADS}`}
+            >
+              <FieldGroup>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragEnter={handleReferenceDragEnter}
+                  onDragLeave={handleReferenceDragLeave}
+                  onDragOver={handleReferenceDragOver}
+                  onDrop={handleReferenceDrop}
+                  className={cn(
+                    "studio-accent-card group flex h-14 w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground",
+                    isReferenceDropActive && "border-foreground/40 bg-muted/50 text-foreground"
+                  )}
+                >
+                  <span className="font-medium">Click or drop photos</span>
+                  <span className="text-[11px] text-muted-foreground">{text.referenceDropHint}</span>
+                </button>
+                {inputUploadCount > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {uploads.length > 1 && (
+                      <div className="flex flex-col gap-1.5 text-[11px] text-muted-foreground">
+                        <span>{workflow.selectHint}</span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedUploadIds(uploads.map((upload) => upload.id))}
+                            className="rounded border bg-muted/40 px-2 py-0.5 font-medium text-foreground transition-colors hover:bg-muted"
+                          >
+                            {workflow.selectAll}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUploadIds([])
+                              setActiveUploadId(null)
+                            }}
+                            className="rounded border bg-muted/40 px-2 py-0.5 font-medium transition-colors hover:bg-muted hover:text-foreground"
+                          >
+                            {workflow.clearSelection}
+                          </button>
+                          {selectedUploadIds.length > 0 && (
+                            <button
+                              type="button"
+                              title={`Delete ${selectedUploadIds.length} selected photo(s)`}
+                              onClick={() => {
+                                const selectedSet = new Set(selectedUploadIds)
+                                const hasSelectedResult = selectedUploadIds.some((id) =>
+                                  Boolean(resultsByRefId[id]?.images?.length)
+                                )
+                                const doDelete = () => {
+                                  setUploads((current) =>
+                                    current.filter((upload) => !selectedSet.has(upload.id))
+                                  )
+                                  setSelectedUploadIds([])
+                                  setActiveUploadId((current) =>
+                                    current && selectedSet.has(current) ? null : current
+                                  )
+                                }
+                                if (!hasSelectedResult) {
+                                  doDelete()
+                                  return
+                                }
+                                toast(
+                                  `Delete ${selectedUploadIds.length} selected photo${selectedUploadIds.length > 1 ? "s" : ""}?`,
+                                  {
+                                    description: "Some selected photos have generated results.",
+                                    duration: Infinity,
+                                    action: {
+                                      label: "Delete",
+                                      onClick: doDelete,
+                                    },
+                                    cancel: {
+                                      label: "Cancel",
+                                      onClick: () => {},
+                                    },
+                                  }
+                                )
+                              }}
+                              className="ml-auto rounded border border-destructive/30 bg-destructive/10 px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/20"
+                            >
+                              Delete ({selectedUploadIds.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-1.5">
+                      {uploads.map((upload) => {
+                        const isSelected = selectedUploadIds.includes(upload.id)
+                        const isActivePreview = activePreviewUpload?.id === upload.id
+                        const hasResult = Boolean(resultsByRefId[upload.id]?.images?.length)
+
+                        return (
+                          <div
+                            key={upload.id}
+                            className={cn(
+                              "flex items-center gap-2 rounded-md border px-2 py-1.5 transition-colors",
+                              isActivePreview
+                                ? "border-primary bg-primary/5"
+                                : "border-border bg-muted/20 opacity-80 hover:opacity-100"
+                            )}
+                          >
+                            <button
+                              type="button"
+                              aria-label={`Centang batch ${upload.file.name}`}
+                              aria-pressed={isSelected}
+                              onClick={() => toggleUploadSelection(upload.id)}
+                              className={cn(
+                                "inline-flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                                isSelected
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-muted-foreground/40 bg-background/60 text-transparent hover:border-foreground"
+                              )}
+                            >
+                              <CheckIcon className="size-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Select ${upload.file.name}`}
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                setActiveUploadId(upload.id)
+                                setSelectedUploadIds((current) =>
+                                  current.length > 1 ? current : [upload.id]
+                                )
+                                setStartFresh(false)
+                                resetCanvasZoom()
+                                setCanvasViewMode((current) => {
+                                  if (current === "compare") {
+                                    return "compare"
+                                  }
+                                  return resultsByRefId[upload.id]?.images?.length ? "result" : "original"
+                                })
+                              }}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left outline-none"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                {hasResult && (
+                                  <span
+                                    title="Sudah di-generate"
+                                    className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                                  />
+                                )}
+                                <span className="truncate text-xs font-medium text-foreground">
+                                  {upload.file.name}
+                                </span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t(locale, "removeReferenceAria", { name: upload.file.name })}
+                              onClick={() => {
+                                if (!hasResult) {
+                                  removeUpload(upload.id)
+                                  return
+                                }
+                                toast(`Remove "${upload.file.name}"?`, {
+                                  description: "This photo has generated results.",
+                                  duration: Infinity,
+                                  action: {
+                                    label: "Remove",
+                                    onClick: () => removeUpload(upload.id),
+                                  },
+                                  cancel: {
+                                    label: "Cancel",
+                                    onClick: () => {},
+                                  },
+                                })
+                              }}
+                              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                            >
+                              <XIcon className="size-3" />
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </FieldGroup>
+            </Section>
+          </div>
+        </aside>
+
+        <form
+          onSubmit={handleSubmit}
+          className="studio-panel relative flex flex-col overflow-hidden rounded-lg backdrop-blur-xl lg:order-3 lg:min-h-0"
+        >
+          <div className="hidden shrink-0 gap-1 border-b px-4 py-2.5 lg:flex">
+            {(
+              [
+                { id: "prompt", label: "Prompt" },
+                { id: "adjust", label: "Adjust" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setRightPanelTab(tab.id)}
+                className={cn(
+                  "flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                  rightPanelTab === tab.id
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "bg-muted/40 text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex shrink-0 gap-1 border-b px-4 py-2.5 lg:hidden">
+            {(
+              [
+                { id: "photos", label: uploads.length > 0 ? `Photos · ${uploads.length}` : "Photos" },
+                { id: "settings", label: "Settings" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSidebarTab(tab.id)}
+                className={cn(
+                  "flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                  sidebarTab === tab.id
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "bg-muted/40 text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="studio-scroll flex flex-col gap-5 overflow-y-auto px-4 py-4">
+            <div className={cn("flex-col gap-5", rightPanelTab === "adjust" ? "hidden" : sidebarTab !== "settings" ? "hidden lg:flex" : "flex")}>
+            <Section title={text.sectionPromptTitle} hint={text.sectionPromptHint}>
+              <FieldGroup>
+                <Field>
+                  <SlashPromptTextarea
+                    id="prompt"
+                    className="studio-control min-h-48 resize-y rounded-md p-4 pb-12 text-sm leading-6 placeholder:text-muted-foreground/65"
+                    placeholder={text.promptPlaceholder}
+                    value={prompt}
+                    onValueChange={updatePrompt}
+                    overlayBottomRight={
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsSavingPreset((open) => !open)
+                          setNewPresetName("")
+                        }}
+                        className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1.5 rounded-md border bg-background/85 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-muted"
+                      >
+                        <BookmarkPlusIcon className="size-3" />
+                        Save to preset
+                      </button>
+                    }
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {promptPresets.map((preset, index) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPromptPresetIndex(index)
+                        setCustomPrompt(null)
+                      }}
+                      className="inline-flex h-9 w-full min-w-0 items-center gap-1.5 rounded-md border bg-muted/40 px-2 text-left text-[10.5px] leading-tight font-medium text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <WandSparklesIcon className="size-3 shrink-0" />
+                      <span className="line-clamp-2 break-words">
+                        {["Street Photography", "Vintage Cozy", "Clean Editorial", "Match Attachment"][index] ??
+                          t(locale, "presetLabel", { index: index + 1 })}
+                      </span>
+                    </button>
+                  ))}
+                  {customPresets.map((item) => (
+                    <div
+                      key={item.id}
+                      className="inline-flex h-9 w-full min-w-0 items-stretch rounded-md border bg-muted/40 text-[10.5px] leading-tight font-medium text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setCustomPrompt(item.prompt)}
+                        className="inline-flex min-w-0 flex-1 items-center gap-1.5 px-2 text-left"
+                      >
+                        <WandSparklesIcon className="size-3 shrink-0" />
+                        <span className="line-clamp-2 break-words">{item.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${item.name}`}
+                        onClick={() => setConfirmDeletePreset({ id: item.id, name: item.name })}
+                        className="inline-flex shrink-0 items-center border-l px-1.5 text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {isSavingPreset && (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      autoFocus
+                      placeholder="Preset name..."
+                      value={newPresetName}
+                      onChange={(event) => setNewPresetName(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault()
+                          const trimmedName = newPresetName.trim()
+                          const trimmedPrompt = prompt.trim()
+                          if (!trimmedName || !trimmedPrompt) {
+                            return
+                          }
+                          setCustomPresets((current) => [
+                            ...current,
+                            { id: crypto.randomUUID(), name: trimmedName, prompt: trimmedPrompt },
+                          ])
+                          setIsSavingPreset(false)
+                          setNewPresetName("")
+                          toast.success(`Preset "${trimmedName}" saved`)
+                        } else if (event.key === "Escape") {
+                          setIsSavingPreset(false)
+                          setNewPresetName("")
+                        }
+                      }}
+                      className="studio-control h-8 flex-1 rounded-md text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-8 rounded-md px-3 text-xs"
+                      onClick={() => {
+                        const trimmedName = newPresetName.trim()
+                        const trimmedPrompt = prompt.trim()
+                        if (!trimmedName) {
+                          toast.error("Enter a preset name.")
+                          return
+                        }
+                        if (!trimmedPrompt) {
+                          toast.error(text.promptRequired)
+                          return
+                        }
+                        setCustomPresets((current) => [
+                          ...current,
+                          { id: crypto.randomUUID(), name: trimmedName, prompt: trimmedPrompt },
+                        ])
+                        setIsSavingPreset(false)
+                        setNewPresetName("")
+                        toast.success(`Preset "${trimmedName}" saved`)
+                      }}
+                    >
+                      Save
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="Cancel"
+                      className="h-8 w-8 rounded-md"
+                      onClick={() => {
+                        setIsSavingPreset(false)
+                        setNewPresetName("")
+                      }}
+                    >
+                      <XIcon className="size-3.5" />
+                    </Button>
+                  </div>
+                )}
+                <div className="flex flex-col gap-1.5 pt-1">
+                  <input
+                    ref={styleFileInputRef}
+                    accept="image/jpeg,image/jpg,image/png,image/webp"
+                    className="sr-only"
+                    multiple
+                    type="file"
+                    onChange={(event) => {
+                      const files = Array.from(event.target.files ?? [])
+                      const accepted: UploadPreview[] = []
+                      for (const file of files) {
+                        if (!ACCEPTED_TYPES.has(file.type)) {
+                          toast.error(t(locale, "unsupportedImageFormat", { name: file.name }))
+                          continue
+                        }
+                        if (file.size > MAX_FILE_SIZE) {
+                          toast.error(t(locale, "exceedsMaxFileSize", { name: file.name }))
+                          continue
+                        }
+                        accepted.push({
+                          file,
+                          id: `style-${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
+                          url: URL.createObjectURL(file),
+                        })
+                      }
+                      if (accepted.length) {
+                        setStyleUploads((current) => [...current, ...accepted].slice(0, 2))
+                      }
+                      event.target.value = ""
+                    }}
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      Style / look (optional)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => styleFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                    >
+                      <ImagePlusIcon className="size-3" />
+                      + Attachment ({styleUploads.length}/2)
+                    </button>
+                  </div>
+                  {styleUploads.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      {styleUploads.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs"
+                        >
+                          <span className="truncate text-foreground">{item.file.name}</span>
+                          <button
+                            type="button"
+                            aria-label={`Hapus ${item.file.name}`}
+                            onClick={() => {
+                              URL.revokeObjectURL(item.url)
+                              setStyleUploads((current) => current.filter((u) => u.id !== item.id))
+                            }}
+                            className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
+                          >
+                            <XIcon className="size-3" />
+                          </button>
+                        </div>
+                      ))}
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isExtractingStyle}
+                        onClick={() => void handleExtractStyleToPrompt()}
+                        className="mt-0.5 w-full text-[11px]"
+                      >
+                        {isExtractingStyle ? (
+                          <LoaderCircleIcon className="size-3 animate-spin" />
+                        ) : (
+                          <SparklesIcon className="size-3" />
+                        )}
+                        {isExtractingStyle ? "Extracting..." : "Extract to Prompt (Save Cost)"}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </FieldGroup>
+            </Section>
+
+            <Section title={text.sectionOutputTitle} hint={text.sectionOutputHint}>
+              <FieldGroup>
+                <Field data-invalid={isCustomSize && !customSizeValue ? true : undefined}>
+                  <FieldLabel className="text-xs font-semibold text-muted-foreground">
+                    {text.aspect}
+                  </FieldLabel>
+                  <Select
+                    items={sizeOptions}
+                    value={sizeMode}
+                    onValueChange={(value) => setSizeMode(getNextSizeMode(value))}
+                  >
+                    <SelectTrigger className="studio-control h-11 w-full rounded-md font-mono text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="start">
+                      <SelectGroup>
+                        {sizeOptions.map((item) => (
+                          <SelectItem key={item.value} value={item.value} className="font-mono text-xs">
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                  {isCustomSize && (
+                    <Input
+                      aria-invalid={!customSizeValue}
+                      className="studio-control mt-2 h-11 rounded-md font-mono text-xs"
+                      inputMode="text"
+                      placeholder={text.customAspectPlaceholder}
+                      spellCheck={false}
+                      value={customSize}
+                      onChange={(event) => setCustomSize(event.target.value)}
+                    />
+                  )}
+                  <FieldDescription className="text-xs">
+                    {selectedSizeLabel}
+                  </FieldDescription>
+                </Field>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Field>
+                    <FieldLabel className="text-xs font-semibold text-muted-foreground">
+                      {text.quality}
+                    </FieldLabel>
+                    <Select
+                      items={qualityItems}
+                      value={quality}
+                      onValueChange={(value) => setQuality(selectValue(value, "auto"))}
+                    >
+                        <SelectTrigger className="studio-control w-full rounded-md">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          {qualityItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <Field>
+                    <FieldLabel className="text-xs font-semibold text-muted-foreground">
+                      {text.background}
+                    </FieldLabel>
+                    <Select
+                      items={backgroundItems}
+                      value={background}
+                      onValueChange={(value) => setBackground(selectValue(value, "auto"))}
+                    >
+                        <SelectTrigger className="studio-control w-full rounded-md">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          {backgroundItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </div>
+
+                <Field
+                  orientation="horizontal"
+                  className={cn(
+                    selectedUploads.length === 0 && !activePreviewUpload && "opacity-45"
+                  )}
+                >
+                  <Switch
+                    checked={
+                      (selectedUploads.length > 0 || Boolean(activePreviewUpload)) &&
+                      preserveOriginalSubject
+                    }
+                    disabled={selectedUploads.length === 0 && !activePreviewUpload}
+                    id="preserve-original-subject"
+                    onCheckedChange={setPreserveOriginalSubject}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="preserve-original-subject" className="text-xs">
+                      Preserve original subject
+                    </FieldLabel>
+                    <FieldDescription className="text-xs">
+                      {selectedUploads.length === 0 && !activePreviewUpload
+                        ? "Select a photo from the list to enable subject preservation."
+                        : "Cuts out the original subject in-browser and composites it onto the AI result."}
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+                <Field orientation="horizontal">
+                  <Switch
+                    id="ai-enhance-background"
+                    checked={aiEnhanceBackground}
+                    onCheckedChange={setAiEnhanceBackground}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="ai-enhance-background" className="text-xs">
+                      AI Enhance
+                    </FieldLabel>
+                    <FieldDescription className="text-xs">
+                      Upscales &amp; sharpens AI output locally.
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+              </FieldGroup>
+            </Section>
+            </div>
+
+            {rightPanelTab === "adjust" && (
+              <div className="hidden flex-col gap-4 lg:flex">
+                <Section title="Adjust" hint="live preview">
+                  <div className="mb-3 flex flex-col gap-1.5">
+                    <div className="grid grid-cols-3 gap-1 rounded-lg border bg-background p-1">
+                      {(
+                        [
+                          { id: "all", label: "All" },
+                          { id: "subject", label: "Subject" },
+                          { id: "background", label: "Background" },
+                        ] as const
+                      ).map((layer) => {
+                        const hasLayers = Boolean(
+                          selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc
+                        )
+                        const canPrepareLayers = Boolean(
+                          (selectedImage || displayReferencePreviews.length === 1) &&
+                            (activePreviewUpload?.file ?? selectedUploads[0]?.file)
+                        )
+                        const isLayerDisabled =
+                          layer.id !== "all" && ((!hasLayers && !canPrepareLayers) || isPreparingLayers)
+                        return (
+                          <button
+                            key={layer.id}
+                            type="button"
+                            disabled={isLayerDisabled}
+                            onClick={() => void handleSelectAdjustLayer(layer.id)}
+                            className={cn(
+                              "rounded-md px-2 py-1 text-xs font-medium transition",
+                              adjustLayer === layer.id
+                                ? "bg-primary text-primary-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground",
+                              isLayerDisabled && "cursor-not-allowed opacity-40"
+                            )}
+                          >
+                            {layer.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {!(selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc) && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Enable Preserve original subject to adjust Subject &amp; Background separately.
+                      </p>
+                    )}
+                  </div>
+                  <FieldGroup>
+                    {(
+                      [
+                        { key: "brightness", label: "Brightness", min: 50, max: 150, unit: "%" },
+                        { key: "contrast", label: "Contrast", min: 50, max: 150, unit: "%" },
+                        { key: "saturation", label: "Saturation", min: 0, max: 200, unit: "%" },
+                        { key: "warmth", label: "Warmth", min: -60, max: 60, unit: "%" },
+                        { key: "blur", label: "Blur", min: 0, max: 20, unit: "px" },
+                        { key: "vignette", label: "Vignette", min: 0, max: 100, unit: "%" },
+                      ] as const
+                    )
+                      .filter(
+                        (item) =>
+                          adjustLayer !== "subject" ||
+                          (item.key !== "blur" && item.key !== "vignette")
+                      )
+                      .map((item) => (
+                      <Field key={item.key}>
+                        <div className="flex items-center justify-between">
+                          <FieldLabel
+                            title="Double-click to reset"
+                            onDoubleClick={() =>
+                              setLayerAdjustmentsByRefId((current) => {
+                                const prev = current[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
+                                return {
+                                  ...current,
+                                  [activeHistoryKey]: {
+                                    ...prev,
+                                    [adjustLayer]: {
+                                      ...prev[adjustLayer],
+                                      [item.key]: DEFAULT_ADJUSTMENTS[item.key],
+                                    },
+                                  },
+                                }
+                              })
+                            }
+                            className="cursor-pointer text-xs font-semibold text-muted-foreground select-none hover:text-foreground"
+                          >
+                            {item.label}
+                          </FieldLabel>
+                          <span className="font-mono text-xs text-foreground">
+                            {activeAdjustments[item.key]}{item.unit}
+                          </span>
+                        </div>
+                        <Slider
+                          min={item.min}
+                          max={item.max}
+                          step={1}
+                          value={[activeAdjustments[item.key]]}
+                          onValueChange={(vals) => {
+                            const nextVal = Array.isArray(vals) ? vals[0] : vals
+                            if (typeof nextVal === "number") {
+                              setLayerAdjustmentsByRefId((current) => {
+                                const prev = current[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
+                                return {
+                                  ...current,
+                                  [activeHistoryKey]: {
+                                    ...prev,
+                                    [adjustLayer]: {
+                                      ...prev[adjustLayer],
+                                      [item.key]: nextVal,
+                                    },
+                                  },
+                                }
+                              })
+                            }
+                          }}
+                        />
+                      </Field>
+                    ))}
+                    {adjustLayer === "subject" &&
+                      selectedImage?.backgroundLayerSrc &&
+                      selectedImage?.subjectLayerSrc && (
+                        <div className="flex flex-col gap-2">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={isHarmonizing}
+                            onClick={() => void handleAutoMatchSubject()}
+                            className="w-full"
+                          >
+                            <SparklesIcon data-icon="inline-start" />
+                            {isHarmonizing ? "Matching..." : "Auto Match Background"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setIsSubjectEraserOpen(true)}
+                            className="w-full"
+                          >
+                            <EraserIcon data-icon="inline-start" />
+                            Clean Subject Edge (Eraser)
+                          </Button>
+                        </div>
+                      )}
+                    <div className="grid grid-cols-2 gap-2 pt-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasActiveAdjustments}
+                        onClick={() =>
+                          setLayerAdjustmentsByRefId((current) => ({
+                            ...current,
+                            [activeHistoryKey]: {
+                              all: { ...DEFAULT_ADJUSTMENTS },
+                              subject: { ...DEFAULT_ADJUSTMENTS },
+                              background: { ...DEFAULT_ADJUSTMENTS },
+                            },
+                          }))
+                        }
+                      >
+                        Reset
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          isApplyingAdjustments ||
+                          !hasActiveAdjustments ||
+                          (!selectedImage && displayReferencePreviews.length !== 1)
+                        }
+                        onClick={() => void applyAdjustmentsToResult()}
+                      >
+                        {isApplyingAdjustments ? "Applying..." : "Apply"}
+                      </Button>
+                    </div>
+                  </FieldGroup>
+                </Section>
+              </div>
+            )}
+
+            <div className={cn("flex flex-col gap-5 lg:hidden", sidebarTab !== "photos" && "hidden")}>
+            <Section
+              title="Photos"
+              hint={uploads.length > 0 ? `${selectedUploads.length} selected · ${uploads.length}/${MAX_UPLOADS}` : `0 / ${MAX_UPLOADS}`}
+            >
+              <FieldGroup>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragEnter={handleReferenceDragEnter}
+                  onDragLeave={handleReferenceDragLeave}
+                  onDragOver={handleReferenceDragOver}
+                  onDrop={handleReferenceDrop}
+                  className={cn(
+                    "studio-accent-card group flex h-14 w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground",
+                    isReferenceDropActive && "border-foreground/40 bg-muted/50 text-foreground"
+                  )}
+                >
+                  <span className="font-medium">Click or drop photos</span>
+                  <span className="text-[11px] text-muted-foreground">{text.referenceDropHint}</span>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  accept="image/jpeg,image/jpg,image/png,image/webp"
+                  className="sr-only"
+                  multiple
+                  type="file"
+                  onChange={(event) => {
+                    if (event.target.files) {
+                      addUploads(event.target.files)
+                      event.target.value = ""
+                    }
+                  }}
+                />
+
+                {inputUploadCount > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {uploads.length > 1 && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span>{workflow.selectHint}</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUploadIds(uploads.map((upload) => upload.id))
+                              setStartFresh(false)
+                            }}
+                            className="rounded border bg-muted/40 px-2 py-0.5 font-medium text-foreground transition-colors hover:bg-muted"
+                          >
+                            {workflow.selectAll}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUploadIds([])
+                              setActiveUploadId(null)
+                            }}
+                            className="rounded border bg-muted/40 px-2 py-0.5 font-medium transition-colors hover:bg-muted hover:text-foreground"
+                          >
+                            {workflow.clearSelection}
+                          </button>
+                          {selectedUploadIds.length > 0 && (
+                            <button
+                              type="button"
+                              title={`Delete ${selectedUploadIds.length} selected photo(s)`}
+                              onClick={() => {
+                                const selectedSet = new Set(selectedUploadIds)
+                                const hasSelectedResult = selectedUploadIds.some((id) =>
+                                  Boolean(resultsByRefId[id]?.images?.length)
+                                )
+                                const doDelete = () => {
+                                  setUploads((current) =>
+                                    current.filter((upload) => !selectedSet.has(upload.id))
+                                  )
+                                  setSelectedUploadIds([])
+                                  setActiveUploadId((current) =>
+                                    current && selectedSet.has(current) ? null : current
+                                  )
+                                }
+                                if (!hasSelectedResult) {
+                                  doDelete()
+                                  return
+                                }
+                                toast(
+                                  `Delete ${selectedUploadIds.length} selected photo${selectedUploadIds.length > 1 ? "s" : ""}?`,
+                                  {
+                                    description: "Some selected photos have generated results.",
+                                    duration: Infinity,
+                                    action: {
+                                      label: "Delete",
+                                      onClick: doDelete,
+                                    },
+                                    cancel: {
+                                      label: "Cancel",
+                                      onClick: () => {},
+                                    },
+                                  }
+                                )
+                              }}
+                              className="ml-auto rounded border border-destructive/30 bg-destructive/10 px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/20"
+                            >
+                              Delete ({selectedUploadIds.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-1.5">
+                      {uploads.map((upload) => {
+                        const isSelected = selectedUploadIds.includes(upload.id)
+                        const isActivePreview = activePreviewUpload?.id === upload.id
+                        const hasResult = Boolean(resultsByRefId[upload.id]?.images?.length)
+
+                        return (
+                          <div
+                            key={upload.id}
+                            className={cn(
+                              "flex items-center gap-2 rounded-md border px-2.5 py-2 transition-colors",
+                              isActivePreview
+                                ? "border-primary bg-primary/5"
+                                : "border-border bg-muted/20 opacity-80 hover:opacity-100"
+                            )}
+                          >
+                            <button
+                              type="button"
+                              aria-label={workflow.toggleBatchAria.replace("{name}", upload.file.name)}
+                              aria-pressed={isSelected}
+                              onClick={() => toggleUploadSelection(upload.id)}
+                              className={cn(
+                                "inline-flex size-5 shrink-0 items-center justify-center rounded border transition-colors",
+                                isSelected
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-muted-foreground/40 bg-background/60 text-transparent hover:border-foreground"
+                              )}
+                            >
+                              <CheckIcon className="size-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={workflow.selectPhotoAria.replace("{name}", upload.file.name)}
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                setActiveUploadId(upload.id)
+                                setStartFresh(false)
+                                setSelectedUploadIds((current) =>
+                                  current.length > 1 ? current : [upload.id]
+                                )
+                                resetCanvasZoom()
+                                setCanvasViewMode((current) => {
+                                  if (current === "compare") {
+                                    return "compare"
+                                  }
+                                  return resultsByRefId[upload.id]?.images?.length ? "result" : "original"
+                                })
+                              }}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left outline-none"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                {hasResult && (
+                                  <span
+                                    title="Sudah di-generate"
+                                    className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                                  />
+                                )}
+                                <span className="truncate text-xs font-medium text-foreground">
+                                  {upload.file.name}
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                                {formatBytes(upload.file.size)}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t(locale, "removeReferenceAria", { name: upload.file.name })}
+                              onClick={() => {
+                                if (!hasResult) {
+                                  removeUpload(upload.id)
+                                  return
+                                }
+                                toast(`Remove "${upload.file.name}"?`, {
+                                  description: "This photo has generated results.",
+                                  duration: Infinity,
+                                  action: {
+                                    label: "Remove",
+                                    onClick: () => removeUpload(upload.id),
+                                  },
+                                  cancel: {
+                                    label: "Cancel",
+                                    onClick: () => {},
+                                  },
+                                })
+                              }}
+                              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                            >
+                              <XIcon className="size-3.5" />
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </FieldGroup>
+            </Section>
+            </div>
+          </div>
+
+          <div className="sticky bottom-0 mt-auto flex flex-col gap-3 border-t bg-background/80 px-4 py-4 backdrop-blur-xl">
+            <div className="flex flex-col gap-1.5">
+              {selectedUploads.length > 1 && batchGeneratedCount > 0 && (
+                <label className="flex items-start gap-2 text-[11px] leading-snug text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={skipGeneratedInBatch}
+                    onChange={(event) => setSkipGeneratedInBatch(event.target.checked)}
+                    className="mt-0.5 size-3.5 shrink-0 accent-primary"
+                  />
+                  <span>
+                    <span className="font-medium text-foreground">
+                      Skip already generated ({batchGeneratedCount})
+                    </span>
+                    <span className="block">
+                      Only process ungenerated photos in this batch.
+                    </span>
+                  </span>
+                </label>
+              )}
+              {((selectedUploads.length <= 1 && hasGeneratedImages) ||
+                (selectedUploads.length > 1 && !skipGeneratedInBatch && batchGeneratedCount > 0)) && (
+                <label className="flex items-start gap-2 text-[11px] leading-snug text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={startFresh}
+                    onChange={(event) => setStartFresh(event.target.checked)}
+                    className="mt-0.5 size-3.5 shrink-0 accent-primary"
+                  />
+                  <span>
+                    <span className="font-medium text-foreground">{workflow.startFresh}</span>
+                    <span className="block">{workflow.startFreshHint}</span>
+                  </span>
+                </label>
+              )}
+            </div>
+            <Button
+              type="submit"
+              size="lg"
+              disabled={
+                isGenerating || (selectedUploads.length > 1 && effectiveBatchRequestCount === 0)
+              }
+              className="studio-primary-button h-[52px] w-full justify-center rounded-lg text-base font-semibold tracking-tight"
+            >
+              <span
+                aria-hidden="true"
+                data-icon="inline-start"
+                className="relative grid size-4 place-items-center"
+              >
+                <LoaderCircleIcon
+                  className={cn(
+                    "absolute transition-opacity",
+                    isGenerating ? "animate-spin opacity-100" : "opacity-0"
+                  )}
+                />
+                <PlayIcon className={cn("transition-opacity", isGenerating ? "opacity-0" : "opacity-100")} />
+              </span>
+              {isGenerating
+                ? text.generating
+                : continuesFromResult
+                  ? workflow.continueGeneration
+                  : text.generateImages}
+              {batchRequestCount > 1 && (
+                <span className="ml-2 text-xs font-medium opacity-80">
+                  ×{batchRequestCount}
+                </span>
+              )}
+            </Button>
+            {selectedUploads.length > 1 && !skipGeneratedInBatch && batchGeneratedCount > 0 && (
+              <p className="text-center text-[11px] leading-snug text-muted-foreground">
+                {startFresh
+                  ? "All selected photos will regenerate from their original photo."
+                  : "Photos with existing results will generate from result unless Start fresh is checked."}
+              </p>
+            )}
+            {(isGenerating || progress > 0) && (
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                <span className="truncate">{generationStatus || text.generating}</span>
+                <span className="shrink-0 font-mono tabular-nums">{progress}%</span>
+              </div>
+            )}
+            <Progress
+              value={progress}
+              className={cn(
+                "h-1.5 rounded-sm transition-opacity duration-300",
+                isGenerating || progress > 0 ? "opacity-100" : "opacity-0"
+              )}
+            />
+          </div>
+        </form>
+
+        <main className="studio-panel relative flex min-h-[480px] flex-col overflow-hidden rounded-lg backdrop-blur-xl lg:order-2 lg:min-h-0">
+          <div className="studio-vignette pointer-events-none absolute inset-0" aria-hidden />
+          <div className="relative flex min-h-16 flex-wrap items-center justify-between gap-3 border-b bg-muted/20 px-5 py-4 backdrop-blur">
+            <div className="min-w-0">
+              {hasLoadedResultCache && hasLoadedReferencesCache ? (
+                displayReferencePreviews.length === 1 ? (
+                  <span className="block truncate text-sm font-semibold text-foreground">
+                    {displayReferencePreviews[0].label}
+                  </span>
+                ) : displayReferencePreviews.length > 1 ? (
+                  <span className="text-sm font-semibold text-foreground">
+                    {displayReferencePreviews.length} files
+                  </span>
+                ) : null
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {hasLoadedResultCache &&
+                hasLoadedReferencesCache &&
+                (displayReferencePreviews.length > 0 || hasGeneratedImages) && (
+                <>
+                  {(
+                    <div
+                      aria-label="History controls"
+                      className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 shadow-sm"
+                    >
+                      <button
+                        type="button"
+                        aria-label="Undo"
+                        title="Undo"
+                        disabled={!activeHistory || activeHistory.index <= 0 || isGenerating}
+                        onClick={() => stepResultHistory(activeHistoryKey, -1)}
+                        className="inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <UndoIcon className="size-3.5" />
+                      </button>
+                      <span className="min-w-[34px] text-center font-mono text-[11px] text-muted-foreground">
+                        {activeHistory ? `${activeHistory.index + 1}/${activeHistory.items.length}` : "0/0"}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Redo"
+                        title="Redo"
+                        disabled={!activeHistory || activeHistory.index >= activeHistory.items.length - 1 || isGenerating}
+                        onClick={() => stepResultHistory(activeHistoryKey, 1)}
+                        className="inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <RedoIcon className="size-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  <div
+                    aria-label="Zoom controls"
+                    className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 shadow-sm"
+                  >
+                    <button
+                      type="button"
+                      aria-label="Zoom out"
+                      title="Zoom out"
+                      disabled={canvasZoom <= 1}
+                      onClick={() => updateCanvasZoom(canvasZoom - 0.5)}
+                      className={cn(
+                        "inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground",
+                        canvasZoom <= 1 && "cursor-not-allowed opacity-40 hover:text-muted-foreground"
+                      )}
+                    >
+                      <ZoomOutIcon className="size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Reset zoom"
+                      title="Reset zoom (100%)"
+                      onClick={resetCanvasZoom}
+                      className="min-w-[44px] rounded px-1.5 py-1 text-center font-mono text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                    >
+                      {Math.round(canvasZoom * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Zoom in"
+                      title="Zoom in"
+                      disabled={canvasZoom >= 7}
+                      onClick={() => updateCanvasZoom(canvasZoom + 0.5)}
+                      className={cn(
+                        "inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground",
+                        canvasZoom >= 7 && "cursor-not-allowed opacity-40 hover:text-muted-foreground"
+                      )}
+                    >
+                      <ZoomInIcon className="size-3.5" />
+                    </button>
+                    {canvasZoom > 1 && (
+                      <button
+                        type="button"
+                        aria-label="Reset pan and zoom"
+                        title="Reset"
+                        onClick={resetCanvasZoom}
+                        className="inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <RotateCcwIcon className="size-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="Canvas view mode"
+                    className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 shadow-sm"
+                  >
+                    {(
+                      [
+                        { id: "original", label: "Original", disabled: displayReferencePreviews.length === 0 },
+                        { id: "compare", label: "Compare", disabled: displayReferencePreviews.length === 0 && !hasGeneratedImages },
+                        { id: "result", label: "Result", disabled: !hasGeneratedImages },
+                      ] as const
+                    ).map((tab) => {
+                      const isActive = effectiveCanvasViewMode === tab.id
+
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          disabled={tab.disabled}
+                          onClick={() => {
+                            setCanvasViewMode(tab.id)
+                            if (tab.id === "compare") {
+                              setRegionEditorTarget(null)
+                            }
+                          }}
+                          className={cn(
+                            "rounded px-2.5 py-1 text-xs font-medium transition-colors",
+                            isActive
+                              ? "bg-primary text-primary-foreground shadow-sm"
+                              : "text-muted-foreground hover:text-foreground",
+                            tab.disabled && "cursor-not-allowed opacity-40 hover:text-muted-foreground"
+                          )}
+                        >
+                          {tab.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className={cn("relative flex min-h-0 flex-1 flex-col overflow-y-auto p-4", regionEditorTarget && "xl:pr-[372px]")}>
+            {!hasLoadedResultCache || !hasLoadedReferencesCache ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center">
+                <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
+              </div>
+            ) : isGenerating ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center">
+                <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
+              </div>
+            ) : effectiveCanvasViewMode === "original" && displayReferencePreviews.length > 0 ? (
+              <section className="flex min-h-0 flex-1 flex-col gap-3">
+                <div
+                  className={cn(
+                    displayReferencePreviews.length === 1
+                      ? "flex min-h-0 w-full flex-1 flex-col"
+                      : "mx-auto grid w-full max-w-[1120px] gap-4 [grid-template-columns:repeat(auto-fit,minmax(280px,1fr))]"
+                  )}
+                >
+                  {displayReferencePreviews.map((item, index) => {
+                    const isSingleOriginal = displayReferencePreviews.length === 1
+                    return (
+                    <article
+                      key={item.id}
+                      className={cn(
+                        "flex flex-col overflow-hidden",
+                        isSingleOriginal
+                          ? "min-h-0 flex-1 border-0 bg-transparent shadow-none"
+                          : "rounded-lg border bg-card shadow-[0_24px_70px_-50px_rgba(0,0,0,0.9)]"
+                      )}
+                    >
+                      <div className={cn("relative flex min-h-0 flex-1", isSingleOriginal ? "bg-transparent" : "bg-background")}>
+                        <ZoomableImage
+                          alt={item.label}
+                          containerFilter={isSingleOriginal && !result ? allCssFilter : undefined}
+                          filter={isSingleOriginal && !result ? allCssFilter : undefined}
+                          vignette={isSingleOriginal && !result ? allVignette : 0}
+                          pan={canvasPan}
+                          regionId={
+                            isSingleOriginal && regionEditorTarget?.index === index
+                              ? "region-target"
+                              : undefined
+                          }
+                          src={item.url}
+                          zoom={canvasZoom}
+                          onPanChange={setCanvasPan}
+                          onReset={resetCanvasZoom}
+                          onZoomChange={updateCanvasZoom}
+                        />
+                        {!isSingleOriginal && (
+                          <div className="pointer-events-none absolute top-2.5 left-2.5 rounded-full border border-white/15 bg-black/55 px-2.5 py-0.5 text-[11px] font-medium tracking-wide text-white shadow-lg backdrop-blur-md">
+                            {`Original · ${String(index + 1).padStart(2, "0")}`}
+                          </div>
+                        )}
+                      </div>
+                      {displayReferencePreviews.length > 1 && (
+                        <div className="flex items-center justify-between gap-2 border-t px-4 py-2 text-xs font-medium text-muted-foreground">
+                          <span className="truncate">{item.label}</span>
+                        </div>
+                      )}
+                    </article>
+                    )
+                  })}
+                </div>
+              </section>
+            ) : effectiveCanvasViewMode === "compare" && (displayReferencePreviews.length > 0 || hasGeneratedImages) ? (
+              <section className="flex min-h-0 flex-1 flex-col gap-4">
+                {Array.from(
+                  { length: Math.max(displayReferencePreviews.length, result?.images.length ?? 0) },
+                  (_, index) => {
+                    const beforeItem = displayReferencePreviews[index] ?? displayReferencePreviews[0]
+                    const matchedResponse = beforeItem ? resultsByRefId[beforeItem.id] : result
+                    const afterImage = matchedResponse?.images[0] ?? (displayReferencePreviews.length === 0 ? result?.images[index] : undefined)
+                    const afterResponse = matchedResponse ?? result
+                    const isSinglePair = Math.max(displayReferencePreviews.length, result?.images.length ?? 0) === 1
+
+                    return (
+                      <div
+                        key={`${beforeItem?.id ?? "before"}-${index}`}
+                        className={cn(
+                          "grid gap-4 md:grid-cols-2",
+                          isSinglePair
+                            ? "min-h-0 flex-1 border-0 bg-transparent p-0"
+                            : "rounded-lg border bg-card/50 p-3"
+                        )}
+                      >
+                        <article
+                          className={cn(
+                            "flex min-h-0 flex-col overflow-hidden",
+                            isSinglePair ? "border-0 bg-transparent" : "rounded-lg border bg-card"
+                          )}
+                        >
+                          <div className={cn("relative flex min-h-0 flex-1", isSinglePair ? "bg-transparent" : "bg-background")}>
+                            {beforeItem ? (
+                              <ZoomableImage
+                                alt={beforeItem.label}
+                                pan={canvasPan}
+                                src={beforeItem.url}
+                                zoom={canvasZoom}
+                                onPanChange={setCanvasPan}
+                                onReset={resetCanvasZoom}
+                                onZoomChange={updateCanvasZoom}
+                              />
+                            ) : (
+                              <div className="flex min-h-[260px] flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+                                No original selected
+                              </div>
+                            )}
+                          </div>
+                          {!isSinglePair && (
+                            <div className="flex h-11 shrink-0 items-center border-t px-4 text-xs text-muted-foreground">
+                              <span className="block truncate">{beforeItem?.label ?? "Original"}</span>
+                            </div>
+                          )}
+                        </article>
+
+                        <article
+                          className={cn(
+                            "flex min-h-0 flex-col overflow-hidden",
+                            isSinglePair ? "border-0 bg-transparent" : "rounded-lg border bg-card"
+                          )}
+                        >
+                          <div className={cn("relative flex min-h-0 flex-1", isSinglePair ? "bg-transparent" : "bg-background")}>
+                            {afterImage && afterResponse ? (
+                              <ZoomableImage
+                                  alt={`${text.generateImages} ${index + 1}`}
+                                  containerFilter={allCssFilter}
+                                  backgroundVignette={
+                                    afterImage.backgroundLayerSrc && afterImage.subjectLayerSrc
+                                      ? backgroundVignette
+                                      : 0
+                                  }
+                                  vignette={allVignette}
+                                  filter={
+                                    afterImage.backgroundLayerSrc &&
+                                    afterImage.subjectLayerSrc &&
+                                    (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                      ? backgroundCssFilter
+                                      : allCssFilter
+                                  }
+                                  overlayFilter={subjectCssFilter}
+                                  overlaySrc={
+                                    afterImage.backgroundLayerSrc &&
+                                    afterImage.subjectLayerSrc &&
+                                    (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                      ? afterImage.subjectLayerSrc
+                                      : undefined
+                                  }
+                                  pan={canvasPan}
+                                  src={
+                                    afterImage.backgroundLayerSrc &&
+                                    afterImage.subjectLayerSrc &&
+                                    (subjectCssFilter || backgroundCssFilter)
+                                      ? afterImage.backgroundLayerSrc
+                                      : afterImage.src
+                                  }
+                                  zoom={canvasZoom}
+                                  onPanChange={setCanvasPan}
+                                  onReset={resetCanvasZoom}
+                                  onZoomChange={updateCanvasZoom}
+                                />
+                            ) : (
+                              <div className="flex min-h-[260px] flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+                                {isGenerating ? text.generating : "Not generated yet"}
+                              </div>
+                            )}
+                          </div>
+                          {!isSinglePair && (
+                            <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-t px-4 text-xs text-muted-foreground">
+                              <span>
+                                {afterResponse ? `${afterResponse.outputFormat.toUpperCase()} · ${afterResponse.size}` : "Result"}
+                              </span>
+                              {afterImage && afterResponse && (
+                                <a
+                                  className={cn(
+                                    buttonVariants({ size: "sm", variant: "outline" }),
+                                    "h-7 rounded-md bg-muted/40 px-2.5 text-xs font-semibold"
+                                  )}
+                                  download={`fci-${index + 1}.${afterResponse.outputFormat}`}
+                                  href={afterImage.src}
+                                >
+                                  <ArrowDownToLineIcon data-icon="inline-start" />
+                                  {text.save}
+                                </a>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      </div>
+                    )
+                  }
+                )}
+              </section>
+            ) : result?.images.length ? (
+              <section className="flex min-h-0 flex-1 flex-col gap-3">
+                  <div
+                    className={cn(
+                      result.images.length === 1
+                        ? "flex min-h-0 w-full flex-1 flex-col"
+                        : "mx-auto grid w-full max-w-[1120px] gap-5 [grid-template-columns:repeat(auto-fit,minmax(280px,1fr))]"
+                    )}
+                  >
+                    {result.images.map((image, index) => {
+                      const isSelected = index === selectedImageIndex
+                      const isSingleResult = result.images.length === 1
+
+                      return (
+                        <article
+                          key={`${image.src}-${index}`}
+                          className={cn(
+                            "group relative flex flex-col transition-colors duration-200",
+                            isSingleResult
+                              ? "min-h-0 flex-1 border-0 bg-transparent shadow-none"
+                              : cn(
+                                  "rounded-lg border bg-card shadow-[0_24px_70px_-50px_rgba(0,0,0,0.9)]",
+                                  isSelected
+                                    ? "border-primary bg-primary/5 ring-[3px] ring-primary/15"
+                                    : "border-border opacity-90 hover:border-foreground/30 hover:opacity-100"
+                                )
+                          )}
+                        >
+                          {isSelected && !isSingleResult && (
+                            <div
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 z-10 rounded-lg ring-1 ring-inset ring-primary"
+                            />
+                          )}
+                          <div
+                            onClick={() => setSelectedImageIndex(index)}
+                            className={cn(
+                              "relative flex overflow-hidden",
+                              isSingleResult
+                                ? "min-h-0 flex-1 bg-transparent"
+                                : "aspect-square rounded-t-lg bg-background"
+                            )}
+                          >
+                            <ZoomableImage
+                              alt={`${text.generateImages} ${index + 1}`}
+                              containerFilter={allCssFilter}
+                              backgroundVignette={
+                                image.backgroundLayerSrc && image.subjectLayerSrc
+                                  ? backgroundVignette
+                                  : 0
+                              }
+                              vignette={allVignette}
+                              filter={
+                                image.backgroundLayerSrc &&
+                                image.subjectLayerSrc &&
+                                (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                  ? backgroundCssFilter
+                                  : allCssFilter
+                              }
+                              overlayFilter={subjectCssFilter}
+                              overlaySrc={
+                                image.backgroundLayerSrc &&
+                                image.subjectLayerSrc &&
+                                (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                  ? image.subjectLayerSrc
+                                  : undefined
+                              }
+                              pan={canvasPan}
+                              regionId={
+                                regionEditorTarget?.index === index ? "region-target" : undefined
+                              }
+                              src={
+                                image.backgroundLayerSrc &&
+                                image.subjectLayerSrc &&
+                                (subjectCssFilter || backgroundCssFilter)
+                                  ? image.backgroundLayerSrc
+                                  : image.src
+                              }
+                              zoom={canvasZoom}
+                              onPanChange={setCanvasPan}
+                              onReset={resetCanvasZoom}
+                              onZoomChange={updateCanvasZoom}
+                            />
+                            {!isSingleResult && (
+                              <div className="pointer-events-none absolute left-3 top-3 rounded-md bg-background/80 px-2.5 py-1 text-xs font-semibold text-foreground shadow-sm backdrop-blur">
+                                {String(index + 1).padStart(2, "0")}
+                              </div>
+                            )}
+                            {isSelected && !isSingleResult && (
+                              <Badge className="pointer-events-none absolute right-3 top-3 rounded-md px-3 py-1.5 text-[11px] shadow-xl ring-1 ring-background/70">
+                                <CheckCircle2Icon data-icon="inline-start" />
+                                {workflow.selected}
+                              </Badge>
+                            )}
+                          </div>
+
+                          {!isSingleResult && (
+                          <div className="flex flex-col gap-3 border-t px-4 py-3">
+                            {!isSingleResult && (
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">
+                                  {result.outputFormat.toUpperCase()} · {result.size}
+                                </span>
+                                {image.revisedPrompt && (
+                                  <Badge variant="outline" className="rounded-md bg-muted/40 text-[10px]">
+                                    <SparklesIcon data-icon="inline-start" />
+                                    prompt
+                                  </Badge>
+                                )}
+                              </div>
+                            )}
+                            <div className={cn("flex items-center gap-1.5", !isSingleResult && "flex-wrap gap-2")}>
+                              <a
+                                className={cn(
+                                  buttonVariants({ size: "sm", variant: isSingleResult ? "ghost" : "outline" }),
+                                  isSingleResult
+                                    ? "h-8 rounded-full px-3 text-xs font-semibold hover:bg-white/10"
+                                    : "h-9 min-w-[6rem] flex-1 rounded-md bg-muted/40 px-3 text-xs font-semibold"
+                                )}
+                                download={`fci-${index + 1}.${result.outputFormat}`}
+                                href={image.src}
+                              >
+                                <ArrowDownToLineIcon data-icon="inline-start" />
+                                {text.save}
+                              </a>
+                              <Button
+                                type="button"
+                                size="icon-sm"
+                                variant="outline"
+                                aria-label={regionEditCopy.open}
+                                title={regionEditCopy.open}
+                                className="h-9 w-9 rounded-md bg-muted/40"
+                                onClick={() => setRegionEditorTarget({ image, index })}
+                              >
+                                <LassoSelectIcon className="size-4" />
+                              </Button>
+                              <div className="relative">
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="outline"
+                                  aria-label={workflow.recipesTitle}
+                                  aria-expanded={openCreativeMenuIndex === index}
+                                  aria-haspopup="menu"
+                                  title={workflow.recipesTitle}
+                                  className="h-9 w-9 rounded-md bg-muted/40"
+                                  onClick={() => setOpenCreativeMenuIndex((current) => current === index ? null : index)}
+                                >
+                                  <SettingsIcon className="size-4" />
+                                </Button>
+                                {openCreativeMenuIndex === index ? (
+                                  <>
+                                    <div
+                                      aria-hidden="true"
+                                      className="fixed inset-0 z-30"
+                                      onClick={() => setOpenCreativeMenuIndex(null)}
+                                    />
+                                    <div
+                                      role="menu"
+                                      aria-label={workflow.recipesTitle}
+                                      className="studio-panel absolute right-0 bottom-full z-40 mb-2 w-[min(86vw,300px)] rounded-xl border bg-background/95 p-2 shadow-2xl backdrop-blur-xl"
+                                    >
+                                      <div className="flex items-center gap-2 border-b px-2 py-1.5 text-xs font-semibold text-foreground">
+                                        <Layers3Icon className="size-3.5 text-primary" />
+                                        <span>{workflow.recipesTitle}</span>
+                                      </div>
+                                      <p className="px-2 pt-1.5 text-[10px] leading-snug text-muted-foreground">
+                                        {workflow.recipesHint}
+                                      </p>
+                                      <div className="mt-1.5 flex flex-col gap-1">
+                                        {remixRecipeItems.map((item) => {
+                                          const recipe = workflow.recipes[item.id]
+                                          const Icon = item.icon
+
+                                          return (
+                                            <button
+                                              key={item.id}
+                                              type="button"
+                                              role="menuitem"
+                                              onClick={() => {
+                                                setOpenCreativeMenuIndex(null)
+                                                setSelectedImageIndex(index)
+                                                applyRecipe(item.id)
+                                              }}
+                                              className="flex items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                                            >
+                                              <Icon className="mt-0.5 size-4 shrink-0 text-primary" />
+                                              <div className="min-w-0 flex-1">
+                                                <span className="block text-xs font-semibold text-foreground">
+                                                  {recipe.title}
+                                                </span>
+                                                <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                                                  {recipe.description}
+                                                </p>
+                                              </div>
+                                            </button>
+                                          )
+                                        })}
+                                      </div>
+                                      <Separator className="my-1.5" />
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                          setOpenCreativeMenuIndex(null)
+                                          void copyPromptToClipboard(image.revisedPrompt || prompt)
+                                        }}
+                                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                                      >
+                                        <CopyPlusIcon className="size-3.5 text-muted-foreground" />
+                                        <span>{workflow.copyPrompt}</span>
+                                      </button>
+                                    </div>
+                                  </>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+                          )}
+                        </article>
+                      )
+                    })}
+                  </div>
+                </section>
+            ) : (
+              <EmptyCanvas isCjk={isCjk} text={text} />
+            )}
+
+            {regionEditorTarget &&
+              (effectiveCanvasViewMode === "result" ||
+                effectiveCanvasViewMode === "original") && (
+              <RegionEditor
+                imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
+                imageSelector={'img[data-region-id="region-target"]'}
+                locale={locale}
+                zoom={canvasZoom}
+                onZoomChange={updateCanvasZoom}
+                onApply={handleRegionEdit}
+                onClose={() => setRegionEditorTarget(null)}
+              />
+            )}
+            {isSubjectEraserOpen &&
+              selectedImage?.backgroundLayerSrc &&
+              selectedImage?.subjectLayerSrc && (
+              <SubjectEraserDialog
+                open
+                backgroundSrc={selectedImage.backgroundLayerSrc}
+                subjectSrc={selectedImage.subjectLayerSrc}
+                onApply={handleApplySubjectEraser}
+                onClose={() => setIsSubjectEraserOpen(false)}
+              />
+            )}
+          </div>
+
+          {(result ||
+            (effectiveCanvasViewMode === "original" &&
+              displayReferencePreviews.length === 1)) && (
+            <div className="relative z-40 flex min-h-11 items-center border-t bg-background/70 px-5 py-1.5 backdrop-blur">
+              <div className="flex w-full flex-wrap items-center justify-between gap-x-5 gap-y-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                  {!result && displayReferencePreviews.length === 1 && originalImageSize && (
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground">{text.summarySize}:</span>
+                      <span className="font-mono font-medium text-foreground">{originalImageSize}</span>
+                    </div>
+                  )}
+                  {result &&
+                    [
+                      [text.summarySize, actualImageSize || result.size],
+                      [text.summaryQuality, qualityLabelByValue[result.quality] || result.quality],
+                      [text.summaryFormat, result.outputFormat.toUpperCase()],
+                      ["cost", formatGenerationCost(result.usage)],
+                    ].map(([key, value]) => (
+                      <div key={key} className="flex items-baseline gap-1.5">
+                        <span className="text-muted-foreground">{key}:</span>
+                        <span className="font-mono font-medium text-foreground">{value}</span>
+                      </div>
+                    ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {selectedImage &&
+                    result &&
+                    (effectiveCanvasViewMode === "result" ||
+                      effectiveCanvasViewMode === "compare") && (
+                      <>
+                        <div className="relative">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isSaveMenuOpen ? "default" : "outline"}
+                            aria-pressed={isSaveMenuOpen}
+                            disabled={isExportingPsd}
+                            className={cn(
+                              "h-7 rounded-md px-2.5 text-xs font-semibold",
+                              !isSaveMenuOpen && "bg-muted/40"
+                            )}
+                            onClick={() => {
+                              setRegionEditorTarget(null)
+                              setIsSaveMenuOpen((open) => !open)
+                            }}
+                          >
+                            <ArrowDownToLineIcon data-icon="inline-start" />
+                            {isExportingPsd ? "Saving..." : text.save}
+                          </Button>
+                        </div>
+                      </>
+                    )}
+                  {(effectiveCanvasViewMode === "result" ||
+                    (effectiveCanvasViewMode === "original" &&
+                      displayReferencePreviews.length === 1)) && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={regionEditorTarget ? "default" : "outline"}
+                      aria-label={regionEditCopy.open}
+                      aria-pressed={Boolean(regionEditorTarget)}
+                      title={regionEditCopy.open}
+                      className={cn(
+                        "relative z-40 h-7 rounded-md px-2.5 text-xs font-semibold",
+                        !regionEditorTarget && "bg-muted/40"
+                      )}
+                      onClick={() => {
+                        setIsSaveMenuOpen(false)
+                        const targetImg =
+                          effectiveCanvasViewMode === "original" &&
+                          displayReferencePreviews[0]
+                            ? { src: displayReferencePreviews[0].url }
+                            : selectedImage
+                        if (!targetImg) return
+                        setRegionEditorTarget((current) =>
+                          current
+                            ? null
+                            : {
+                                image: targetImg,
+                                index:
+                                  effectiveCanvasViewMode === "original"
+                                    ? 0
+                                    : selectedImageIndex,
+                              }
+                        )
+                      }}
+                    >
+                      <LassoSelectIcon data-icon="inline-start" />
+                      Region
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+      )}
+
+      {confirmDeletePreset && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete preset confirmation"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+          onClick={() => setConfirmDeletePreset(null)}
+        >
+          <div
+            onClick={(event) => event.stopPropagation()}
+            className="studio-panel w-full max-w-sm rounded-xl border bg-background p-5 shadow-2xl"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-sm font-semibold text-foreground">Delete preset</span>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setConfirmDeletePreset(null)}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <XIcon className="size-4" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Delete preset <span className="font-semibold text-foreground">&ldquo;{confirmDeletePreset.name}&rdquo;</span>? This action cannot be undone.
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setConfirmDeletePreset(null)}
+                className="h-8 text-xs font-semibold"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  setCustomPresets((current) =>
+                    current.filter((p) => p.id !== confirmDeletePreset.id)
+                  )
+                  setConfirmDeletePreset(null)
+                }}
+                className="h-8 text-xs font-semibold"
+              >
+                Delete
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isSaveMenuOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Export options"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+          onClick={() => setIsSaveMenuOpen(false)}
+        >
+          <div
+            onClick={(event) => event.stopPropagation()}
+            className="studio-panel w-full max-w-md rounded-xl border bg-background p-5 shadow-2xl"
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-semibold text-foreground">
+                Export
+              </span>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setIsSaveMenuOpen(false)}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <XIcon className="size-4" />
+              </button>
+            </div>
+
+            <div className="mb-3 flex flex-col gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                Save to
+              </span>
+              <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-2.5 py-2">
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  <FolderOpenIcon className="size-3.5 shrink-0 text-primary" />
+                  <span className="truncate font-medium text-foreground">
+                    {saveDirectoryHandle
+                      ? saveDirectoryHandle.name
+                      : "Downloads (default)"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {saveDirectoryHandle && (
+                    <button
+                      type="button"
+                      onClick={() => setSaveDirectoryHandle(null)}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleChooseSaveFolder()}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    Choose
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              Format
+            </div>
+            <div className="flex flex-col gap-1">
+              {(
+                [
+                  { id: "jpeg", label: "JPEG" },
+                  { id: "png", label: "PNG" },
+                  { id: "webp", label: "WEBP" },
+                  { id: "psd", label: "PSD (Layers)" },
+                ] as const
+              ).map((fmt) => (
+                <label
+                  key={fmt.id}
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted"
+                >
+                  <input
+                    type="checkbox"
+                    checked={saveFormats[fmt.id]}
+                    onChange={(e) =>
+                      setSaveFormats((prev) => ({
+                        ...prev,
+                        [fmt.id]: e.target.checked,
+                      }))
+                    }
+                    className="size-3.5 rounded border-border accent-primary"
+                  />
+                  <span>{fmt.label}</span>
+                </label>
+              ))}
+            </div>
+            <div
+              className={cn(
+                "mt-3.5 grid gap-2",
+                generatedBatchItems.length > 1 ? "grid-cols-2" : "grid-cols-1"
+              )}
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={
+                  isExportingPsd ||
+                  !Object.values(saveFormats).some(Boolean)
+                }
+                onClick={() => void handleDownloadSelectedFormats()}
+                className="h-8 w-full text-xs font-semibold"
+              >
+                {text.save}
+              </Button>
+              {generatedBatchItems.length > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    isExportingPsd ||
+                    !Object.values(saveFormats).some(Boolean)
+                  }
+                  onClick={() => void handleSaveAllResults()}
+                  className="h-8 w-full text-xs font-semibold"
+                >
+                  Save all ({generatedBatchItems.length})
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  )
+}
+
+function EmptyCanvas({
+  isCjk,
+  text,
+}: {
+  isCjk: boolean
+  text: StudioMessages
+}) {
+  return (
+    <div className="relative flex h-full min-h-[66vh] flex-col overflow-hidden rounded-lg border bg-background/40">
+      <Empty className="min-h-[520px] flex-1 border-0 bg-[radial-gradient(circle_at_center,rgba(255,255,255,0.035),transparent_42%)]">
+        <EmptyHeader>
+          <EmptyTitle className="font-sans text-xl font-semibold tracking-tight text-foreground">
+            {text.readyForNextConcept}
+          </EmptyTitle>
+          <EmptyDescription className={cn("max-w-md text-sm leading-relaxed", isCjk && "leading-6")}>
+            {text.idleDescription}
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    </div>
+  )
+}
+
+function Section({
+  title,
+  hint,
+  children,
+}: {
+  title: string
+  hint?: string
+  children: React.ReactNode
+}) {
+  return (
+    <section className="flex flex-col gap-3.5">
+      <div className="flex items-baseline justify-between">
+        <div className="flex items-center gap-2.5">
+          <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
+        </div>
+        {hint && (
+          <span className="font-mono text-[11px] font-medium text-muted-foreground">
+            {hint}
+          </span>
+        )}
+      </div>
+      <Separator />
+      {children}
+    </section>
+  )
+}
+
+function ZoomableImage({
+  src,
+  alt,
+  zoom,
+  pan,
+  regionId,
+  filter,
+  overlaySrc,
+  overlayFilter,
+  containerFilter,
+  backgroundVignette,
+  vignette,
+  onZoomChange,
+  onPanChange,
+  onReset,
+}: {
+  src: string
+  alt: string
+  zoom: number
+  pan: { x: number; y: number }
+  regionId?: string
+  filter?: string
+  overlaySrc?: string
+  overlayFilter?: string
+  containerFilter?: string
+  backgroundVignette?: number
+  vignette?: number
+  onZoomChange: (nextZoom: number) => void
+  onPanChange: (nextPan: { x: number; y: number }) => void
+  onReset: () => void
+}) {
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const dragStateRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    originX: number
+    originY: number
+  } | null>(null)
+  const [isDragging, setIsDragging] = useState(false)
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null)
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport) {
+      return
+    }
+    const updateSize = () => {
+      setViewportSize({ width: viewport.clientWidth, height: viewport.clientHeight })
+    }
+    updateSize()
+    const observer = new ResizeObserver(updateSize)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [])
+
+  const fittedSize = useMemo(() => {
+    if (!viewportSize || !naturalSize || viewportSize.width <= 0 || viewportSize.height <= 0) {
+      return null
+    }
+    const baseScale = Math.min(
+      viewportSize.width / naturalSize.width,
+      viewportSize.height / naturalSize.height
+    )
+    return {
+      width: Math.max(1, naturalSize.width * baseScale * zoom),
+      height: Math.max(1, naturalSize.height * baseScale * zoom),
+    }
+  }, [naturalSize, viewportSize, zoom])
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport) {
+      return
+    }
+
+    function handleWheel(event: WheelEvent) {
+      event.preventDefault()
+      const step = event.deltaY < 0 ? 0.25 : -0.25
+      onZoomChange(zoom + step)
+    }
+
+    viewport.addEventListener("wheel", handleWheel, { passive: false })
+    return () => viewport.removeEventListener("wheel", handleWheel)
+  }, [onZoomChange, zoom])
+
+  return (
+    <div
+      ref={viewportRef}
+      onDoubleClick={() => {
+        if (zoom > 1) {
+          onReset()
+        } else {
+          onZoomChange(2)
+        }
+      }}
+      onPointerDown={(event) => {
+        if (zoom <= 1 || event.button !== 0) {
+          return
+        }
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId)
+        } catch {
+          // Pointer capture can fail for synthetic or already-released pointers.
+        }
+        dragStateRef.current = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          originX: pan.x,
+          originY: pan.y,
+        }
+        setIsDragging(true)
+      }}
+      onPointerMove={(event) => {
+        const drag = dragStateRef.current
+        if (!drag || drag.pointerId !== event.pointerId) {
+          return
+        }
+        onPanChange({
+          x: drag.originX + (event.clientX - drag.startX),
+          y: drag.originY + (event.clientY - drag.startY),
+        })
+      }}
+      onPointerUp={(event) => {
+        if (dragStateRef.current?.pointerId === event.pointerId) {
+          dragStateRef.current = null
+          setIsDragging(false)
+        }
+      }}
+      onPointerCancel={(event) => {
+        if (dragStateRef.current?.pointerId === event.pointerId) {
+          dragStateRef.current = null
+          setIsDragging(false)
+        }
+      }}
+      className={cn(
+        "flex h-full w-full flex-1 items-center justify-center overflow-hidden select-none",
+        zoom > 1 ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+      )}
+    >
+      <div
+        className={cn(
+          "relative flex shrink-0 items-center justify-center overflow-hidden",
+          fittedSize ? "" : naturalSize ? "max-h-full max-w-full" : "h-full w-full"
+        )}
+        style={{
+          width: fittedSize ? `${fittedSize.width}px` : undefined,
+          height: fittedSize ? `${fittedSize.height}px` : undefined,
+          aspectRatio:
+            !fittedSize && naturalSize ? `${naturalSize.width} / ${naturalSize.height}` : undefined,
+          transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
+          ...(overlaySrc && containerFilter ? { filter: containerFilter } : {}),
+        }}
+      >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          alt={alt}
+          data-region-id={regionId}
+          draggable={false}
+          src={src}
+          onLoad={(event) => {
+            const img = event.currentTarget
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight })
+            }
+          }}
+          style={{ filter }}
+          className={cn(
+            "object-contain",
+            fittedSize || naturalSize ? "h-full w-full" : "max-h-full max-w-full"
+          )}
+        />
+        {backgroundVignette && backgroundVignette > 0 ? (
+          <div
+            className="pointer-events-none absolute inset-0"
+            style={{
+              background: `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${(backgroundVignette / 100) * 0.85}) 100%)`,
+            }}
+          />
+        ) : null}
+        {overlaySrc && (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            alt={`${alt} subject`}
+            draggable={false}
+            src={overlaySrc}
+            style={{ filter: overlayFilter }}
+            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+          />
+        )}
+        {vignette && vignette > 0 ? (
+          <div
+            className="pointer-events-none absolute inset-0"
+            style={{
+              background: `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${(vignette / 100) * 0.85}) 100%)`,
+            }}
+          />
+        ) : null}
+      </div>
+    </div>
+  )
+}

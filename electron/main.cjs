@@ -1,0 +1,290 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron")
+const { spawn } = require("node:child_process")
+const { existsSync } = require("node:fs")
+const http = require("node:http")
+const net = require("node:net")
+const path = require("node:path")
+
+let mainWindow = null
+let serverProcess = null
+let isQuitting = false
+
+const PREFERRED_PORT = 45832
+
+function tryPort(port) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.unref()
+    server.on("error", reject)
+    server.listen(port, "127.0.0.1", () => {
+      const address = server.address()
+      const resolved = typeof address === "object" && address ? address.port : port
+      server.close((err) => (err ? reject(err) : resolve(resolved)))
+    })
+  })
+}
+
+async function getFreePort() {
+  try {
+    return await tryPort(PREFERRED_PORT)
+  } catch {
+    return await tryPort(0)
+  }
+}
+
+function waitForServer(url, timeoutMs = 30000) {
+  const start = Date.now()
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (isQuitting) return reject(new Error("App is quitting"))
+      const req = http.get(url, (res) => {
+        res.resume()
+        resolve()
+      })
+      req.on("error", () => {
+        if (Date.now() - start > timeoutMs) {
+          reject(new Error("Timed out waiting for local FCI Studio server."))
+          return
+        }
+        setTimeout(check, 200)
+      })
+      req.setTimeout(1500, () => {
+        req.destroy()
+      })
+    }
+    check()
+  })
+}
+
+function resolveStandaloneDir() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, "standalone")
+  }
+  return path.join(__dirname, "..", ".next", "standalone")
+}
+
+function stopServer() {
+  if (!serverProcess || serverProcess.killed) return
+  try {
+    serverProcess.kill()
+  } catch {
+    // ignore
+  }
+  serverProcess = null
+}
+
+async function startApp() {
+  const standaloneDir = resolveStandaloneDir()
+  const serverEntry = path.join(standaloneDir, "server.js")
+  const port = await getFreePort()
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  serverProcess = spawn(process.execPath, [serverEntry], {
+    cwd: standaloneDir,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      NODE_ENV: "production",
+      HOSTNAME: "127.0.0.1",
+      PORT: String(port),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  })
+
+  let stderrLog = ""
+  serverProcess.stderr?.on("data", (chunk) => {
+    stderrLog = (stderrLog + chunk.toString()).slice(-2000)
+  })
+
+  serverProcess.on("exit", (code) => {
+    if (!isQuitting && code !== 0 && code !== null) {
+      dialog.showErrorBox(
+        "FCI Studio Server Error",
+        `Local server exited with code ${code}.\n\n${stderrLog}`
+      )
+      app.quit()
+    }
+  })
+
+  await waitForServer(baseUrl)
+
+  const iconPath = path.join(__dirname, "..", "src", "app", "favicon.ico")
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 700,
+    title: "FCI Studio",
+    icon: iconPath,
+    backgroundColor: "#09090b",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith("http://") || url.startsWith("https://")) {
+      shell.openExternal(url)
+    }
+    return { action: "deny" }
+  })
+
+  await mainWindow.loadURL(baseUrl)
+  mainWindow.on("closed", () => {
+    mainWindow = null
+  })
+}
+
+let updaterState = {
+  status: "idle",
+  version: null,
+  percent: 0,
+  message: null,
+}
+let updaterInitialized = false
+
+function setUpdaterState(patch) {
+  updaterState = { ...updaterState, ...patch }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("fci-updater:state", updaterState)
+  }
+}
+
+function getAutoUpdaterIfConfigured() {
+  if (!app.isPackaged) return null
+  const updateConfigPath = path.join(process.resourcesPath, "app-update.yml")
+  if (!existsSync(updateConfigPath)) return null
+
+  const { autoUpdater } = require("electron-updater")
+  if (!updaterInitialized) {
+    updaterInitialized = true
+    autoUpdater.autoDownload = true
+    autoUpdater.autoInstallOnAppQuit = true
+
+    autoUpdater.on("checking-for-update", () => {
+      setUpdaterState({ status: "checking", percent: 0, message: null })
+    })
+    autoUpdater.on("update-available", (info) => {
+      setUpdaterState({
+        status: "downloading",
+        version: info?.version ?? null,
+        percent: 0,
+        message: null,
+      })
+    })
+    autoUpdater.on("download-progress", (progress) => {
+      setUpdaterState({
+        status: "downloading",
+        percent: Number(progress?.percent ?? 0),
+        message: null,
+      })
+    })
+    autoUpdater.on("update-downloaded", (info) => {
+      setUpdaterState({
+        status: "downloaded",
+        version: info?.version ?? updaterState.version,
+        percent: 100,
+        message: null,
+      })
+    })
+    autoUpdater.on("update-not-available", () => {
+      setUpdaterState({ status: "up-to-date", percent: 0, message: null })
+    })
+    autoUpdater.on("error", (err) => {
+      setUpdaterState({
+        status: "error",
+        percent: 0,
+        message: err instanceof Error ? err.message : String(err),
+      })
+    })
+  }
+  return autoUpdater
+}
+
+function registerUpdaterIpc() {
+  ipcMain.handle("fci-updater:get-state", () => updaterState)
+
+  ipcMain.handle("fci-updater:check", async () => {
+    const autoUpdater = getAutoUpdaterIfConfigured()
+    if (!autoUpdater) {
+      return {
+        status: "unconfigured",
+        version: null,
+        percent: 0,
+        message: "Auto-update belum aktif (repo GitHub publish belum dikonfigurasi).",
+      }
+    }
+    try {
+      setUpdaterState({ status: "checking", percent: 0, message: null })
+      await autoUpdater.checkForUpdates()
+    } catch (err) {
+      setUpdaterState({
+        status: "error",
+        percent: 0,
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
+    return updaterState
+  })
+
+  ipcMain.handle("fci-updater:install", () => {
+    if (updaterState.status !== "downloaded") return
+    const autoUpdater = getAutoUpdaterIfConfigured()
+    if (!autoUpdater) return
+    isQuitting = true
+    stopServer()
+    autoUpdater.quitAndInstall(false, true)
+  })
+}
+
+function initAutoUpdater() {
+  const autoUpdater = getAutoUpdaterIfConfigured()
+  if (!autoUpdater) return
+  autoUpdater.checkForUpdates().catch((err) => {
+    console.warn("Update check skipped:", err instanceof Error ? err.message : String(err))
+  })
+}
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  app.whenReady().then(() => {
+    registerUpdaterIpc()
+    startApp()
+      .then(() => {
+        initAutoUpdater()
+      })
+      .catch((err) => {
+        dialog.showErrorBox(
+          "Failed to start FCI Studio",
+          err instanceof Error ? err.message : String(err)
+        )
+        stopServer()
+        app.quit()
+      })
+  })
+
+  app.on("before-quit", () => {
+    isQuitting = true
+    stopServer()
+  })
+
+  app.on("window-all-closed", () => {
+    isQuitting = true
+    stopServer()
+    app.quit()
+  })
+}

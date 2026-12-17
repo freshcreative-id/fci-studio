@@ -1,0 +1,35 @@
+appId: com.fci.studio
+productName: FCI Studio
+executableName: fci-studio
+asar: true
+afterPack: scripts/after-pack.cjs
+directories:
+  output: dist-electron
+files:
+  - electron/**/*
+  - package.json
+  - src/app/favicon.ico
+extraResources:
+  - from: .electron-standalone
+    to: standalone
+    filter:
+      - "**/*"
+      - "!node_modules/**"
+win:
+  icon: src/app/favicon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  deleteAppDataOnUninstall: false
+  include: electron/installer.nsh
+publish:
+  - provider: github
+    owner: freshcreative-id
+    repo: fci-studio
