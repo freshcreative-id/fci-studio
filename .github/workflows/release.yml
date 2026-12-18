@@ -34,6 +34,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path tools/birefnet | Out-Null
           curl.exe -fL --retry 3 -o tools/birefnet/ben2-fp16.onnx https://huggingface.co/onnx-community/BEN2-ONNX/resolve/main/onnx/model_fp16.onnx
 
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (-not (gh release view "${{ github.ref_name }}" 2>$null)) {
+            gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes
+          }
+
       - name: Build and publish release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
