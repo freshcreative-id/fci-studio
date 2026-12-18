@@ -5,6 +5,9 @@ const assetPrefix = process.env.NEXT_ASSET_PREFIX;
 const nextConfig: NextConfig = {
   output: "standalone",
   assetPrefix: assetPrefix || undefined,
+  images: {
+    unoptimized: true,
+  },
   serverExternalPackages: ["onnxruntime-node"],
   experimental: {
     optimizePackageImports: ["lucide-react"],
