@@ -1,6 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron")
 const { spawn } = require("node:child_process")
-const { existsSync } = require("node:fs")
+const { existsSync, readFileSync, rmSync } = require("node:fs")
 const http = require("node:http")
 const net = require("node:net")
 const path = require("node:path")
@@ -247,6 +247,22 @@ function registerUpdaterIpc() {
   })
 }
 
+function cleanupAppliedPendingUpdate() {
+  if (!app.isPackaged || !process.env.LOCALAPPDATA) return
+  try {
+    const pendingDir = path.join(process.env.LOCALAPPDATA, "fci-studio-updater", "pending")
+    const infoPath = path.join(pendingDir, "update-info.json")
+    if (!existsSync(infoPath)) return
+    const info = JSON.parse(readFileSync(infoPath, "utf8"))
+    const currentVersion = app.getVersion()
+    if (typeof info?.fileName === "string" && info.fileName.includes(currentVersion)) {
+      rmSync(pendingDir, { recursive: true, force: true })
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 function initAutoUpdater() {
   const autoUpdater = getAutoUpdaterIfConfigured()
   if (!autoUpdater) return
@@ -267,6 +283,7 @@ if (!gotLock) {
   })
 
   app.whenReady().then(() => {
+    cleanupAppliedPendingUpdate()
     registerUpdaterIpc()
     startApp()
       .then(() => {

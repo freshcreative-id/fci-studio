@@ -113,15 +113,15 @@ export function UpdateButton() {
       onClick={handleClick}
       className={
         isDownloaded
-          ? "h-10 w-[156px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-emerald-500"
-          : "h-10 w-[156px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-muted/40 px-4 text-xs font-semibold shadow-sm"
+          ? "h-8 w-[132px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-600 px-3 text-[11px] font-semibold text-white shadow-sm hover:bg-emerald-500"
+          : "h-8 w-[132px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-muted/40 px-3 text-[11px] font-semibold shadow-sm"
       }
       title={isDownloaded ? "Click to restart and apply update" : "Check for FCI Studio updates"}
     >
       {isDownloaded ? (
-        <ArrowDownToLine className="h-3.5 w-3.5" />
+        <ArrowDownToLine className="h-3 w-3" />
       ) : (
-        <RefreshCw className={`h-3.5 w-3.5 ${state.status === "checking" ? "animate-spin" : ""}`} />
+        <RefreshCw className={`h-3 w-3 ${state.status === "checking" ? "animate-spin" : ""}`} />
       )}
       <span>{label}</span>
     </Button>
