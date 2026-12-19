@@ -24,14 +24,22 @@ async function loadImageToCanvas(
 
 export async function exportResultAsPsd({
   src,
+  originalLayerSrc,
   backgroundLayerSrc,
   subjectLayerSrc,
+  shadowLayerSrc,
+  shadowOpacity = 100,
+  shadowEnabled = true,
   fileName,
   onSaveBlob,
 }: {
   src: string
+  originalLayerSrc?: string
   backgroundLayerSrc?: string
   subjectLayerSrc?: string
+  shadowLayerSrc?: string
+  shadowOpacity?: number
+  shadowEnabled?: boolean
   fileName: string
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
@@ -39,15 +47,36 @@ export async function exportResultAsPsd({
   const bgCanvas = await loadImageToCanvas(hasLayers ? backgroundLayerSrc! : src)
   const { width, height } = bgCanvas
 
+  const originalLayer = originalLayerSrc
+    ? [
+        {
+          name: "Original",
+          canvas: await loadImageToCanvas(originalLayerSrc, width, height),
+        },
+      ]
+    : []
+
   const children = hasLayers
     ? [
+        ...originalLayer,
         { name: "Background", canvas: bgCanvas },
+        ...(shadowLayerSrc
+          ? [
+              {
+                name: "Shadow",
+                canvas: await loadImageToCanvas(shadowLayerSrc, width, height),
+                blendMode: "multiply" as const,
+                opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
+                hidden: !shadowEnabled,
+              },
+            ]
+          : []),
         {
           name: "Subject",
           canvas: await loadImageToCanvas(subjectLayerSrc!, width, height),
         },
       ]
-    : [{ name: "Result", canvas: bgCanvas }]
+    : [...originalLayer, { name: "Result", canvas: bgCanvas }]
 
   const buffer = writePsd({
     width,

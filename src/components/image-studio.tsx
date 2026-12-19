@@ -98,15 +98,20 @@ import {
   writeCachedReferences,
   writeCachedStudioResult,
 } from "@/lib/result-cache"
+import { cutoutOriginalSubjectDataUrl } from "@/lib/subject-composite"
+import { harmonizeSubjectWithBackground, type ForegroundFit } from "@/lib/color-harmonize"
 import {
-  cutoutOriginalSubjectDataUrl,
-  prepareSubjectMaskEditPair,
-} from "@/lib/subject-composite"
-import { harmonizeSubjectWithBackground } from "@/lib/color-harmonize"
+  compositeLayeredResult,
+  DEFAULT_SHADOW_SETTINGS,
+  generateSubjectShadowLayer,
+  hasCastShadowCache,
+  renderCastShadowFast,
+  type ShadowSettings,
+} from "@/lib/shadow-layer"
 import { getRegionEditCopy, type RegionEditAction } from "@/lib/region-edit"
 import { expandSlashCommands } from "@/lib/slash-commands"
 import { createFillSession } from "@/lib/generative-fill"
-import { cn, blobToDataUrl, loadImageBitmap } from "@/lib/utils"
+import { cn, blobToDataUrl, compressStyleReferenceFile, loadImageBitmap } from "@/lib/utils"
 import packageJson from "../../package.json"
 
 const MAX_UPLOADS = 20
@@ -550,7 +555,6 @@ const modelItems = [
   { label: "gpt-image-2.6-sunburst", value: "gpt-image-2.6-sunburst" },
   { label: "gpt-image-2 (default)", value: "gpt-image-2" },
   { label: "gpt-image-2-2026-04-21", value: "gpt-image-2-2026-04-21" },
-  { label: "gpt-image-1", value: "gpt-image-1" },
 ]
 
 type PresetSizeValue = (typeof PRESET_SIZE_VALUES)[number]
@@ -677,7 +681,13 @@ const DEFAULT_LAYER_ADJUSTMENTS = {
 type StudioResponse = {
   endpoint: string
   generation: number
-  images: (GeneratedImage & { backgroundLayerSrc?: string; subjectLayerSrc?: string })[]
+  images: (GeneratedImage & {
+    backgroundLayerSrc?: string
+    subjectLayerSrc?: string
+    shadowLayerSrc?: string
+    shadowSettings?: ShadowSettings
+    subjectFit?: ForegroundFit | null
+  })[]
   model: string
   outputFormat: string
   prompt: string
@@ -685,6 +695,13 @@ type StudioResponse = {
   requestedCount: number
   size: string
   usage?: ImageUsage
+}
+
+type ShadowLiveJob = {
+  subjectSrc: string
+  settings: ShadowSettings
+  historyKey: string
+  imageIndex: number
 }
 
 type UploadPreview = {
@@ -1020,6 +1037,19 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [outputFormat, setOutputFormat] = useState("png")
   const [background, setBackground] = useState("auto")
   const [preserveOriginalSubject, setPreserveOriginalSubject] = useState(false)
+  const [showSubjectLayer, setShowSubjectLayer] = useState(true)
+  const [showShadowLayer, setShowShadowLayer] = useState(true)
+  const [showBackgroundLayer, setShowBackgroundLayer] = useState(true)
+  const [isUpdatingShadow, setIsUpdatingShadow] = useState(false)
+  const [liveShadow, setLiveShadow] = useState<{
+    subjectSrc: string
+    settings: ShadowSettings
+    previewSrc?: string
+  } | null>(null)
+  const shadowLiveBusyRef = useRef(false)
+  const shadowLivePendingRef = useRef<ShadowLiveJob | null>(null)
+  const shadowWarmingRef = useRef<string | null>(null)
+  const shadowBakeTimerRef = useRef<number | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
   const [progress, setProgress] = useState(0)
   const [generationStatus, setGenerationStatus] = useState("")
@@ -1737,7 +1767,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       }
     }
     for (const style of styleUploads) {
-      formData.append("styleImages", style.file, style.file.name)
+      const compactStyle = await compressStyleReferenceFile(style.file, 512)
+      formData.append("styleImages", compactStyle, compactStyle.name)
     }
 
     const response = await fetch("/api/images", {
@@ -1784,8 +1815,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           const existingRes = resultsByRefId[upload.id]
           const existingImg = existingRes?.images?.[0]
           if (!startFresh && existingImg) {
+            const continuationSource =
+              preserveOriginalSubject && existingImg.backgroundLayerSrc
+                ? { ...existingImg, src: existingImg.backgroundLayerSrc }
+                : existingImg
             const continuationUpload = await createGeneratedUploadPreview({
-              image: existingImg,
+              image: continuationSource,
               index: 0,
               locale,
               outputFormat: existingRes.outputFormat || outputFormat,
@@ -1810,8 +1845,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
 
     if (!startFresh && selectedImage) {
+      const continuationSource =
+        preserveOriginalSubject && selectedImage.backgroundLayerSrc
+          ? { ...selectedImage, src: selectedImage.backgroundLayerSrc }
+          : selectedImage
       const continuationUpload = await createGeneratedUploadPreview({
-        image: selectedImage,
+        image: continuationSource,
         index: selectedImageIndex,
         locale,
         outputFormat: result?.outputFormat || outputFormat,
@@ -1959,18 +1998,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               target.uploads[0]?.file)
             : target.uploads[0]?.file
 
-          let subjectMaskPair: { imageFile: File; maskFile: File } | null = null
-          if (preserveOriginalSubject && subjectFile && !target.continuesResult) {
-            try {
-              updateStatus(formatStepLabel(targetIndex, "Locking subject mask..."), stepPct(0.12))
-              subjectMaskPair = await prepareSubjectMaskEditPair(subjectFile)
-            } catch {
-              subjectMaskPair = null
-            }
-          }
-
           updateStatus(formatStepLabel(targetIndex, "Generating AI image..."), stepPct(0.2))
-          const topUp = await callProxy(1, target.uploads, target.continuesResult, subjectMaskPair)
+          const topUp = await callProxy(1, target.uploads, target.continuesResult)
           const singleResponse: StudioResponse = {
             endpoint: topUp.endpoint,
             generation: nextGeneration,
@@ -2035,7 +2064,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 formatStepLabel(targetIndex, "Cropping original subject..."),
                 stepPct(0.76)
               )
-              const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+              const previousSubjectLayerSrc = target.continuesResult
+                ? (resultsByRefId[target.refKey]?.images?.[0]?.subjectLayerSrc ??
+                  selectedImage?.subjectLayerSrc)
+                : undefined
+              const rawSubjectLayerSrc =
+                previousSubjectLayerSrc ?? (await cutoutOriginalSubjectDataUrl(subjectFile))
               activeSliceCap = stepPct(0.96)
               updateStatus(
                 formatStepLabel(targetIndex, "Matching subject color..."),
@@ -2043,19 +2077,40 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               )
               const {
                 subjectLayerSrc,
-                compositedSrc,
                 backgroundLayerSrc: compactBgSrc,
-              } =
-                await harmonizeSubjectWithBackground(
-                  rawSubjectLayerSrc,
-                  backgroundLayerSrc,
-                  0.55
-                )
+                subjectFit,
+              } = await harmonizeSubjectWithBackground(
+                rawSubjectLayerSrc,
+                backgroundLayerSrc,
+                0.55,
+                { cleanPlate: true }
+              )
+              updateStatus(
+                formatStepLabel(targetIndex, "Generating contact & cast shadow..."),
+                stepPct(0.94)
+              )
+              const originalShadowRefSrc = await blobToDataUrl(subjectFile)
+              const { shadowLayerSrc, shadowSettings } = await generateSubjectShadowLayer(
+                subjectLayerSrc,
+                compactBgSrc,
+                undefined,
+                originalShadowRefSrc
+              )
+              const compositedSrc = await compositeLayeredResult({
+                backgroundSrc: compactBgSrc,
+                subjectSrc: subjectLayerSrc,
+                shadowSrc: shadowLayerSrc,
+                shadowOpacity: shadowSettings.opacity,
+                shadowEnabled: shadowSettings.enabled,
+              })
               singleResponse.images[0] = {
                 ...singleResponse.images[0],
                 src: compositedSrc,
                 backgroundLayerSrc: compactBgSrc,
                 subjectLayerSrc,
+                shadowLayerSrc,
+                shadowSettings,
+                subjectFit,
               }
             } catch (compositeError) {
               toast.warning(
@@ -2201,49 +2256,29 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       return
     }
     const subjectFile = activePreviewUpload?.file ?? selectedUploads[0]?.file
-    const originalUrl = displayReferencePreviews.length === 1 ? displayReferencePreviews[0].url : null
-    if ((!selectedImage && !originalUrl) || !subjectFile || isPreparingLayers) {
+    if (!selectedImage || !subjectFile || isPreparingLayers) {
       return
     }
     setIsPreparingLayers(true)
     const toastId = toast.loading("Preparing Subject & Background layers...")
     try {
       const subjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
-      const backgroundLayerSrc = selectedImage?.src ?? originalUrl!
-      if (selectedImage) {
-        setHistoryByRefId((current) => {
-          const entry = current[activeHistoryKey]
-          if (!entry) return current
-          const activeResp = entry.items[entry.index]
-          if (!activeResp) return current
-          const nextImages = activeResp.images.map((img, idx) =>
-            idx === selectedImageIndex
-              ? { ...img, backgroundLayerSrc, subjectLayerSrc }
-              : img
-          )
-          const nextItems = entry.items.map((item, idx) =>
-            idx === entry.index ? { ...item, images: nextImages } : item
-          )
-          return { ...current, [activeHistoryKey]: { ...entry, items: nextItems } }
-        })
-      } else {
-        const layeredResponse: StudioResponse = {
-          endpoint: "",
-          generation: 1,
-          images: [{ src: backgroundLayerSrc, backgroundLayerSrc, subjectLayerSrc }],
-          model: "local-adjust",
-          outputFormat: "jpeg",
-          prompt: "",
-          quality: "high",
-          requestedCount: 1,
-          size: originalImageSize || "auto",
-        }
-        setHistoryByRefId((current) => ({
-          ...current,
-          [activeHistoryKey]: { items: [layeredResponse], index: 0 },
-        }))
-        setCanvasViewMode("result")
-      }
+      const backgroundLayerSrc = selectedImage.src
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        if (!entry) return current
+        const activeResp = entry.items[entry.index]
+        if (!activeResp) return current
+        const nextImages = activeResp.images.map((img, idx) =>
+          idx === selectedImageIndex
+            ? { ...img, backgroundLayerSrc, subjectLayerSrc }
+            : img
+        )
+        const nextItems = entry.items.map((item, idx) =>
+          idx === entry.index ? { ...item, images: nextImages } : item
+        )
+        return { ...current, [activeHistoryKey]: { ...entry, items: nextItems } }
+      })
       setAdjustLayer(layer)
     } catch (error) {
       toast.error(
@@ -2337,13 +2372,30 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }
 
   async function exportImageFormats(
-    image: GeneratedImage & { backgroundLayerSrc?: string; subjectLayerSrc?: string },
+    image: GeneratedImage & {
+      backgroundLayerSrc?: string
+      subjectLayerSrc?: string
+      shadowLayerSrc?: string
+      shadowSettings?: ShadowSettings
+    },
     baseName: string,
-    chosen: readonly ("jpeg" | "png" | "webp" | "psd")[]
+    chosen: readonly ("jpeg" | "png" | "webp" | "psd")[],
+    originalFile?: File
   ) {
     const rasterFormats = chosen.filter((f): f is "jpeg" | "png" | "webp" => f !== "psd")
     if (rasterFormats.length > 0) {
-      const res = await fetch(image.src)
+      // Ensure raster exports always include the latest live/unbaked shadow settings.
+      const rasterSrc =
+        image.backgroundLayerSrc && image.subjectLayerSrc && image.shadowLayerSrc
+          ? await compositeLayeredResult({
+              backgroundSrc: image.backgroundLayerSrc,
+              subjectSrc: image.subjectLayerSrc,
+              shadowSrc: image.shadowLayerSrc,
+              shadowOpacity: image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
+              shadowEnabled: (image.shadowSettings?.enabled ?? true) && showShadowLayer,
+            })
+          : image.src
+      const res = await fetch(rasterSrc)
       const blob = await res.blob()
       const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" })
       try {
@@ -2365,10 +2417,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
     if (chosen.includes("psd")) {
       const { exportResultAsPsd } = await import("@/lib/psd-export")
+      const originalLayerSrc = originalFile ? await blobToDataUrl(originalFile) : undefined
       await exportResultAsPsd({
         src: image.src,
+        originalLayerSrc,
         backgroundLayerSrc: image.backgroundLayerSrc,
         subjectLayerSrc: image.subjectLayerSrc,
+        shadowLayerSrc: image.shadowLayerSrc,
+        shadowOpacity: image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
+        shadowEnabled: (image.shadowSettings?.enabled ?? true) && showShadowLayer,
         fileName: `${baseName}.psd`,
         onSaveBlob: saveDirectoryHandle
           ? async (blob, name) => saveBlobToDestination(blob, name)
@@ -2391,7 +2448,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       for (let i = 0; i < generatedBatchItems.length; i += 1) {
         const { upload, image } = generatedBatchItems[i]
         const baseName = upload.file.name.replace(/\.[^.]+$/, "")
-        await exportImageFormats(image, `${baseName}-result`, chosen)
+        await exportImageFormats(image, `${baseName}-result`, chosen, upload.file)
       }
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
       toast.success(
@@ -2416,7 +2473,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         activePreviewUpload?.file.name.replace(/\.[^.]+$/, "") ??
         `fci-${selectedImageIndex + 1}`
 
-      await exportImageFormats(selectedImage, baseName, chosen)
+      const originalFile =
+        uploads.find((u) => u.id === activeHistoryKey)?.file ??
+        activePreviewUpload?.file ??
+        selectedUploads[0]?.file
+      await exportImageFormats(selectedImage, baseName, chosen, originalFile)
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
       toast.success(`Saved ${chosen.map((f) => f.toUpperCase()).join(", ")}${targetNote}`)
     } catch (error) {
@@ -2438,11 +2499,20 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setIsHarmonizing(true)
     const toastId = toast.loading("Matching subject tone to background...")
     try {
-      const { subjectLayerSrc, compositedSrc } = await harmonizeSubjectWithBackground(
+      const { subjectLayerSrc } = await harmonizeSubjectWithBackground(
         selectedImage.subjectLayerSrc,
         selectedImage.backgroundLayerSrc,
-        0.55
+        0.55,
+        { cleanPlate: true }
       )
+      const shadowSettings = selectedImage.shadowSettings ?? DEFAULT_SHADOW_SETTINGS
+      const compositedSrc = await compositeLayeredResult({
+        backgroundSrc: selectedImage.backgroundLayerSrc,
+        subjectSrc: subjectLayerSrc,
+        shadowSrc: selectedImage.shadowLayerSrc,
+        shadowOpacity: shadowSettings.opacity,
+        shadowEnabled: shadowSettings.enabled,
+      })
       const harmonizedResponse: StudioResponse = {
         ...result,
         generation: result.generation + 1,
@@ -2471,7 +2541,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }
 
-  function handleApplySubjectEraser({
+  async function handleApplySubjectEraser({
     subjectLayerSrc,
     compositedSrc,
   }: {
@@ -2479,14 +2549,47 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     compositedSrc: string
   }) {
     if (!selectedImage || !result) return
+    let nextShadowLayerSrc = selectedImage.shadowLayerSrc
+    let nextShadowSettings = selectedImage.shadowSettings
+    let nextCompositedSrc = compositedSrc
+
+    if (selectedImage.backgroundLayerSrc && selectedImage.shadowLayerSrc) {
+      try {
+        const subjectFile =
+          uploads.find((u) => u.id === activeHistoryKey)?.file ??
+          activePreviewUpload?.file ??
+          selectedUploads[0]?.file
+        const origRefSrc = subjectFile ? await blobToDataUrl(subjectFile) : undefined
+        const regenerated = await generateSubjectShadowLayer(
+          subjectLayerSrc,
+          selectedImage.backgroundLayerSrc,
+          selectedImage.shadowSettings,
+          origRefSrc
+        )
+        nextShadowLayerSrc = regenerated.shadowLayerSrc
+        nextShadowSettings = regenerated.shadowSettings
+        nextCompositedSrc = await compositeLayeredResult({
+          backgroundSrc: selectedImage.backgroundLayerSrc,
+          subjectSrc: subjectLayerSrc,
+          shadowSrc: nextShadowLayerSrc,
+          shadowOpacity: nextShadowSettings.opacity,
+          shadowEnabled: nextShadowSettings.enabled,
+        })
+      } catch {
+        // Fallback to eraser's direct composite if shadow regeneration fails.
+      }
+    }
+
     const nextResponse: StudioResponse = {
       ...result,
       generation: result.generation + 1,
       images: [
         {
           ...selectedImage,
-          src: compositedSrc,
+          src: nextCompositedSrc,
           subjectLayerSrc,
+          shadowLayerSrc: nextShadowLayerSrc,
+          shadowSettings: nextShadowSettings,
         },
       ],
     }
@@ -2500,6 +2603,235 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     toast.success("Subject edge cleaned")
   }
 
+  const shadowLayered = Boolean(selectedImage?.shadowLayerSrc)
+  const activeShadowSettings =
+    liveShadow && liveShadow.subjectSrc === selectedImage?.subjectLayerSrc
+      ? liveShadow.settings
+      : (selectedImage?.shadowSettings ?? DEFAULT_SHADOW_SETTINGS)
+  const activeShadowPreviewSrc =
+    liveShadow && liveShadow.subjectSrc === selectedImage?.subjectLayerSrc && liveShadow.previewSrc
+      ? liveShadow.previewSrc
+      : selectedImage?.shadowLayerSrc
+
+  // Pre-warm cast silhouette cache silently once per selected image so first slider drag is instant.
+  useEffect(() => {
+    const subjSrc = selectedImage?.subjectLayerSrc
+    const bgSrc = selectedImage?.backgroundLayerSrc
+    if (!subjSrc || !bgSrc || !selectedImage?.shadowLayerSrc) return
+    if (hasCastShadowCache(subjSrc) || shadowWarmingRef.current === subjSrc) return
+    shadowWarmingRef.current = subjSrc
+    const s = selectedImage.shadowSettings ?? DEFAULT_SHADOW_SETTINGS
+    void generateSubjectShadowLayer(subjSrc, bgSrc, { ...s, autoFit: false }).finally(() => {
+      if (shadowWarmingRef.current === subjSrc) {
+        shadowWarmingRef.current = null
+      }
+    })
+  }, [
+    selectedImage?.subjectLayerSrc,
+    selectedImage?.backgroundLayerSrc,
+    selectedImage?.shadowLayerSrc,
+    selectedImage?.shadowSettings,
+  ])
+
+  useEffect(() => {
+    return () => {
+      if (shadowBakeTimerRef.current !== null) {
+        window.clearTimeout(shadowBakeTimerRef.current)
+      }
+    }
+  }, [])
+
+  function scheduleQuietShadowBake(
+    historyKey: string,
+    imageIndex: number,
+    backgroundSrc: string,
+    subjectSrc: string,
+    shadowSrc: string,
+    settings: ShadowSettings
+  ) {
+    if (shadowBakeTimerRef.current !== null) {
+      window.clearTimeout(shadowBakeTimerRef.current)
+    }
+    shadowBakeTimerRef.current = window.setTimeout(() => {
+      shadowBakeTimerRef.current = null
+      void compositeLayeredResult({
+        backgroundSrc,
+        subjectSrc,
+        shadowSrc,
+        shadowOpacity: settings.opacity,
+        shadowEnabled: settings.enabled,
+      }).then((nextCompositedSrc) => {
+        setHistoryByRefId((current) => {
+          const entry = current[historyKey]
+          if (!entry) return current
+          const items = [...entry.items]
+          const active = items[entry.index]
+          if (!active || !active.images[imageIndex]) return current
+          if (active.images[imageIndex].subjectLayerSrc !== subjectSrc) return current
+          const nextImages = [...active.images]
+          nextImages[imageIndex] = {
+            ...nextImages[imageIndex],
+            src: nextCompositedSrc,
+          }
+          items[entry.index] = { ...active, images: nextImages }
+          return { ...current, [historyKey]: { ...entry, items } }
+        })
+      })
+    }, 650)
+  }
+
+  async function runLiveShadow(first: ShadowLiveJob) {
+    if (shadowLiveBusyRef.current) {
+      shadowLivePendingRef.current = first
+      return
+    }
+    shadowLiveBusyRef.current = true
+    try {
+      let job: ShadowLiveJob | null = first
+      while (job) {
+        const src = await renderCastShadowFast(job.subjectSrc, job.settings, "preview")
+        if (src) {
+          const done = job
+          setLiveShadow((prev) =>
+            prev && prev.subjectSrc === done.subjectSrc
+              ? { ...prev, previewSrc: src }
+              : { subjectSrc: done.subjectSrc, settings: done.settings, previewSrc: src }
+          )
+        }
+        job = shadowLivePendingRef.current
+        shadowLivePendingRef.current = null
+      }
+    } finally {
+      shadowLiveBusyRef.current = false
+    }
+  }
+
+  async function handleUpdateShadowSettings(
+    patch: Partial<ShadowSettings>,
+    options: { regenerateTexture?: boolean; bakeComposite?: boolean } = {}
+  ) {
+    if (
+      !selectedImage?.backgroundLayerSrc ||
+      !selectedImage?.subjectLayerSrc ||
+      !result
+    ) {
+      return
+    }
+    const { regenerateTexture = false, bakeComposite = false } = options
+    const subjectSrc = selectedImage.subjectLayerSrc
+    const bgSrc = selectedImage.backgroundLayerSrc
+    const baseSettings =
+      liveShadow && liveShadow.subjectSrc === subjectSrc
+        ? liveShadow.settings
+        : (selectedImage.shadowSettings ?? DEFAULT_SHADOW_SETTINGS)
+    const nextSettings: ShadowSettings = { ...baseSettings, ...patch }
+
+    // 1. Live drag: zero history mutation, zero IndexedDB write, zero 26MP encode.
+    if (!regenerateTexture && !bakeComposite) {
+      const geomChanged =
+        patch.directionDeg !== undefined ||
+        patch.wallReach !== undefined ||
+        patch.depth !== undefined ||
+        patch.blur !== undefined
+      setLiveShadow((prev) => ({
+        subjectSrc,
+        settings: nextSettings,
+        previewSrc: prev && prev.subjectSrc === subjectSrc ? prev.previewSrc : undefined,
+      }))
+      if (geomChanged && hasCastShadowCache(subjectSrc)) {
+        void runLiveShadow({
+          subjectSrc,
+          settings: nextSettings,
+          historyKey: activeHistoryKey,
+          imageIndex: selectedImageIndex,
+        })
+      }
+      return
+    }
+
+    // 2. Slider release: fast local shadow commit + quiet debounced background bake (no UI spinner).
+    if (!regenerateTexture && bakeComposite) {
+      let nextShadowSrc =
+        (liveShadow && liveShadow.subjectSrc === subjectSrc && liveShadow.previewSrc) ||
+        selectedImage.shadowLayerSrc
+      if (hasCastShadowCache(subjectSrc)) {
+        nextShadowSrc =
+          (await renderCastShadowFast(subjectSrc, nextSettings, "full")) ?? nextShadowSrc
+      }
+      setLiveShadow(null)
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        if (!entry) return current
+        const items = [...entry.items]
+        const active = items[entry.index]
+        if (!active || !active.images[selectedImageIndex]) return current
+        const nextImages = [...active.images]
+        nextImages[selectedImageIndex] = {
+          ...nextImages[selectedImageIndex],
+          shadowLayerSrc: nextShadowSrc,
+          shadowSettings: nextSettings,
+        }
+        items[entry.index] = { ...active, images: nextImages }
+        return { ...current, [activeHistoryKey]: { ...entry, items } }
+      })
+      if (nextShadowSrc) {
+        scheduleQuietShadowBake(
+          activeHistoryKey,
+          selectedImageIndex,
+          bgSrc,
+          subjectSrc,
+          nextShadowSrc,
+          nextSettings
+        )
+      }
+      return
+    }
+
+    // 3. Explicit Auto-Match Original Shadow button (shows Matching... only here).
+    if (isUpdatingShadow) return
+    setIsUpdatingShadow(true)
+    try {
+      const subjectFile =
+        uploads.find((u) => u.id === activeHistoryKey)?.file ??
+        activePreviewUpload?.file ??
+        selectedUploads[0]?.file
+      const origRefSrc = subjectFile ? await blobToDataUrl(subjectFile) : undefined
+      const regen = await generateSubjectShadowLayer(
+        subjectSrc,
+        bgSrc,
+        nextSettings,
+        origRefSrc
+      )
+      const finalSettings: ShadowSettings = { ...nextSettings, ...regen.shadowSettings }
+      setLiveShadow(null)
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        if (!entry) return current
+        const items = [...entry.items]
+        const active = items[entry.index]
+        if (!active || !active.images[selectedImageIndex]) return current
+        const nextImages = [...active.images]
+        nextImages[selectedImageIndex] = {
+          ...nextImages[selectedImageIndex],
+          shadowLayerSrc: regen.shadowLayerSrc,
+          shadowSettings: finalSettings,
+        }
+        items[entry.index] = { ...active, images: nextImages }
+        return { ...current, [activeHistoryKey]: { ...entry, items } }
+      })
+      scheduleQuietShadowBake(
+        activeHistoryKey,
+        selectedImageIndex,
+        bgSrc,
+        subjectSrc,
+        regen.shadowLayerSrc,
+        finalSettings
+      )
+    } finally {
+      setIsUpdatingShadow(false)
+    }
+  }
+
   async function handleExtractStyleToPrompt() {
     if (styleUploads.length === 0 || isExtractingStyle) return
     setIsExtractingStyle(true)
@@ -2510,7 +2842,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       if (apiKey.trim()) formData.append("apiKey", apiKey.trim())
       if (endpoint.trim()) formData.append("endpoint", endpoint.trim())
       for (const item of styleUploads) {
-        formData.append("styleImages", item.file, item.file.name)
+        const compactStyle = await compressStyleReferenceFile(item.file, 512)
+        formData.append("styleImages", compactStyle, compactStyle.name)
       }
       const res = await fetch("/api/describe-style", {
         method: "POST",
@@ -2568,6 +2901,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       useLayerSplit ? selectedImage!.backgroundLayerSrc! : sourceTargetSrc
     )
     const fgBitmap = useLayerSplit ? await loadImageBitmap(selectedImage!.subjectLayerSrc!) : null
+    const shBitmap =
+      useLayerSplit && selectedImage?.shadowLayerSrc && showShadowLayer
+        ? await loadImageBitmap(selectedImage.shadowLayerSrc)
+        : null
     let canvas: OffscreenCanvas | null = null
     let bgCanvas: OffscreenCanvas | null = null
     let fgCanvas: OffscreenCanvas | null = null
@@ -2634,6 +2971,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           )
         }
         ctx.drawImage(bgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
+        if (shBitmap) {
+          const shOp = (selectedImage?.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity) / 100
+          if (shOp > 0) {
+            ctx.save()
+            ctx.globalCompositeOperation = "multiply"
+            ctx.globalAlpha = shOp
+            ctx.drawImage(shBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+            ctx.restore()
+          }
+          shBitmap.close()
+        }
         ctx.drawImage(fgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
         drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
       } else {
@@ -3695,7 +4043,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc
                         )
                         const canPrepareLayers = Boolean(
-                          (selectedImage || displayReferencePreviews.length === 1) &&
+                          selectedImage &&
                             (activePreviewUpload?.file ?? selectedUploads[0]?.file)
                         )
                         const isLayerDisabled =
@@ -3719,7 +4067,208 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         )
                       })}
                     </div>
-                    {!(selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc) && (
+                    {selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc ? (
+                      <div className="flex flex-col gap-2 pt-0.5">
+                        <div className={cn("grid gap-1.5", selectedImage.shadowLayerSrc ? "grid-cols-3" : "grid-cols-2")}>
+                          <button
+                            type="button"
+                            onClick={() => setShowSubjectLayer((v) => !v)}
+                            className={cn(
+                              "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
+                              showSubjectLayer
+                                ? "border-primary/40 bg-primary/10 text-foreground"
+                                : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
+                            )}
+                            title={showSubjectLayer ? "Hide Subject layer" : "Show Subject layer"}
+                          >
+                            {showSubjectLayer ? (
+                              <EyeIcon className="h-3.5 w-3.5" />
+                            ) : (
+                              <EyeOffIcon className="h-3.5 w-3.5" />
+                            )}
+                            <span>Subj: {showSubjectLayer ? "ON" : "OFF"}</span>
+                          </button>
+                          {selectedImage.shadowLayerSrc && (
+                            <button
+                              type="button"
+                              onClick={() => setShowShadowLayer((v) => !v)}
+                              className={cn(
+                                "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
+                                showShadowLayer
+                                  ? "border-primary/40 bg-primary/10 text-foreground"
+                                  : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
+                              )}
+                              title={showShadowLayer ? "Hide Shadow layer" : "Show Shadow layer"}
+                            >
+                              {showShadowLayer ? (
+                                <EyeIcon className="h-3.5 w-3.5" />
+                              ) : (
+                                <EyeOffIcon className="h-3.5 w-3.5" />
+                              )}
+                              <span>Shadow: {showShadowLayer ? "ON" : "OFF"}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setShowBackgroundLayer((v) => !v)}
+                            className={cn(
+                              "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
+                              showBackgroundLayer
+                                ? "border-primary/40 bg-primary/10 text-foreground"
+                                : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
+                            )}
+                            title={showBackgroundLayer ? "Hide Background layer" : "Show Background layer"}
+                          >
+                            {showBackgroundLayer ? (
+                              <EyeIcon className="h-3.5 w-3.5" />
+                            ) : (
+                              <EyeOffIcon className="h-3.5 w-3.5" />
+                            )}
+                            <span>BG: {showBackgroundLayer ? "ON" : "OFF"}</span>
+                          </button>
+                        </div>
+                        {selectedImage.shadowLayerSrc && showShadowLayer && (
+                          <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
+                              <span>Shadow Layer</span>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Opacity</span>
+                                <span className="font-mono">{activeShadowSettings.opacity}%</span>
+                              </div>
+                              <Slider
+                                min={0}
+                                max={100}
+                                step={1}
+                                value={[activeShadowSettings.opacity]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ opacity: next })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ opacity: next }, { bakeComposite: true })
+                                  }
+                                }}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isUpdatingShadow}
+                              onClick={() =>
+                                void handleUpdateShadowSettings(
+                                  { autoFit: true },
+                                  { regenerateTexture: true }
+                                )
+                              }
+                              className="w-full rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-primary/20 disabled:opacity-50"
+                            >
+                              {isUpdatingShadow ? "Matching..." : "Auto-match original shadow"}
+                            </button>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Direction</span>
+                                <span className="font-mono">{activeShadowSettings.directionDeg}°</span>
+                              </div>
+                              <Slider
+                                min={-45}
+                                max={45}
+                                step={1}
+                                value={[activeShadowSettings.directionDeg]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ directionDeg: next, autoFit: false })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ directionDeg: next, autoFit: false }, { bakeComposite: true })
+                                  }
+                                }}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Length</span>
+                                <span className="font-mono">{Math.round((activeShadowSettings.depth ?? 0.36) * 100)}%</span>
+                              </div>
+                              <Slider
+                                min={20}
+                                max={150}
+                                step={1}
+                                value={[Math.round((activeShadowSettings.depth ?? 0.36) * 100)]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ depth: next / 100, autoFit: false })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ depth: next / 100, autoFit: false }, { bakeComposite: true })
+                                  }
+                                }}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Wall reach</span>
+                                <span className="font-mono">{activeShadowSettings.wallReach ?? 0}%</span>
+                              </div>
+                              <Slider
+                                min={0}
+                                max={100}
+                                step={1}
+                                value={[activeShadowSettings.wallReach ?? 0]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ wallReach: next, autoFit: false })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ wallReach: next, autoFit: false }, { bakeComposite: true })
+                                  }
+                                }}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Softness</span>
+                                <span className="font-mono">{activeShadowSettings.blur}px</span>
+                              </div>
+                              <Slider
+                                min={2}
+                                max={40}
+                                step={1}
+                                value={[activeShadowSettings.blur]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ blur: next })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    void handleUpdateShadowSettings({ blur: next }, { bakeComposite: true })
+                                  }
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
                       <p className="text-[11px] text-muted-foreground">
                         Enable Preserve original subject to adjust Subject &amp; Background separately.
                       </p>
@@ -4401,6 +4950,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             {beforeItem ? (
                               <ZoomableImage
                                 alt={beforeItem.label}
+                                fitTransform={afterImage?.subjectFit}
                                 pan={canvasPan}
                                 src={beforeItem.url}
                                 zoom={canvasZoom}
@@ -4433,7 +4983,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   alt={`${text.generateImages} ${index + 1}`}
                                   containerFilter={allCssFilter}
                                   backgroundVignette={
-                                    afterImage.backgroundLayerSrc && afterImage.subjectLayerSrc
+                                    afterImage.backgroundLayerSrc &&
+                                    afterImage.subjectLayerSrc &&
+                                    showBackgroundLayer
                                       ? backgroundVignette
                                       : 0
                                   }
@@ -4441,15 +4993,53 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   filter={
                                     afterImage.backgroundLayerSrc &&
                                     afterImage.subjectLayerSrc &&
-                                    (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                    (subjectCssFilter ||
+                                      backgroundCssFilter ||
+                                      backgroundVignette > 0 ||
+ shadowLayered ||
+                                      !showSubjectLayer ||
+                                      !showShadowLayer ||
+                                      !showBackgroundLayer)
                                       ? backgroundCssFilter
                                       : allCssFilter
+                                  }
+                                  hideBase={Boolean(
+                                    afterImage.backgroundLayerSrc &&
+                                      afterImage.subjectLayerSrc &&
+                                      !showBackgroundLayer
+                                  )}
+                                  shadowSrc={
+                                    afterImage.backgroundLayerSrc &&
+                                    afterImage.subjectLayerSrc &&
+                                    afterImage.shadowLayerSrc &&
+                                    showShadowLayer &&
+                                    (subjectCssFilter ||
+                                      backgroundCssFilter ||
+                                      backgroundVignette > 0 ||
+                                      shadowLayered ||
+                                      !showSubjectLayer ||
+                                      !showBackgroundLayer)
+                                      ? (afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                          ? activeShadowPreviewSrc
+                                          : afterImage.shadowLayerSrc)
+                                      : undefined
+                                  }
+                                  shadowOpacity={
+                                    (afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? activeShadowSettings.opacity
+                                      : (afterImage.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity)) / 100
                                   }
                                   overlayFilter={subjectCssFilter}
                                   overlaySrc={
                                     afterImage.backgroundLayerSrc &&
                                     afterImage.subjectLayerSrc &&
-                                    (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                    showSubjectLayer &&
+                                    (subjectCssFilter ||
+                                      backgroundCssFilter ||
+                                      backgroundVignette > 0 ||
+ shadowLayered ||
+                                      !showShadowLayer ||
+                                      !showBackgroundLayer)
                                       ? afterImage.subjectLayerSrc
                                       : undefined
                                   }
@@ -4457,7 +5047,13 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   src={
                                     afterImage.backgroundLayerSrc &&
                                     afterImage.subjectLayerSrc &&
-                                    (subjectCssFilter || backgroundCssFilter)
+                                    (subjectCssFilter ||
+                                      backgroundCssFilter ||
+                                      backgroundVignette > 0 ||
+ shadowLayered ||
+                                      !showSubjectLayer ||
+                                      !showShadowLayer ||
+                                      !showBackgroundLayer)
                                       ? afterImage.backgroundLayerSrc
                                       : afterImage.src
                                   }
@@ -4545,7 +5141,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               alt={`${text.generateImages} ${index + 1}`}
                               containerFilter={allCssFilter}
                               backgroundVignette={
-                                image.backgroundLayerSrc && image.subjectLayerSrc
+                                image.backgroundLayerSrc &&
+                                image.subjectLayerSrc &&
+                                showBackgroundLayer
                                   ? backgroundVignette
                                   : 0
                               }
@@ -4553,15 +5151,53 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               filter={
                                 image.backgroundLayerSrc &&
                                 image.subjectLayerSrc &&
-                                (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                (subjectCssFilter ||
+                                  backgroundCssFilter ||
+                                  backgroundVignette > 0 ||
+ shadowLayered ||
+                                  !showSubjectLayer ||
+                                  !showShadowLayer ||
+                                  !showBackgroundLayer)
                                   ? backgroundCssFilter
                                   : allCssFilter
+                              }
+                              hideBase={Boolean(
+                                image.backgroundLayerSrc &&
+                                  image.subjectLayerSrc &&
+                                  !showBackgroundLayer
+                              )}
+                              shadowSrc={
+                                image.backgroundLayerSrc &&
+                                image.subjectLayerSrc &&
+                                image.shadowLayerSrc &&
+                                showShadowLayer &&
+                                (subjectCssFilter ||
+                                  backgroundCssFilter ||
+                                  backgroundVignette > 0 ||
+                                  shadowLayered ||
+                                  !showSubjectLayer ||
+                                  !showBackgroundLayer)
+                                  ? (image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? activeShadowPreviewSrc
+                                      : image.shadowLayerSrc)
+                                  : undefined
+                              }
+                              shadowOpacity={
+                                (image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? activeShadowSettings.opacity
+                                  : (image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity)) / 100
                               }
                               overlayFilter={subjectCssFilter}
                               overlaySrc={
                                 image.backgroundLayerSrc &&
                                 image.subjectLayerSrc &&
-                                (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
+                                showSubjectLayer &&
+                                (subjectCssFilter ||
+                                  backgroundCssFilter ||
+                                  backgroundVignette > 0 ||
+ shadowLayered ||
+                                  !showShadowLayer ||
+                                  !showBackgroundLayer)
                                   ? image.subjectLayerSrc
                                   : undefined
                               }
@@ -4572,7 +5208,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               src={
                                 image.backgroundLayerSrc &&
                                 image.subjectLayerSrc &&
-                                (subjectCssFilter || backgroundCssFilter)
+                                (subjectCssFilter ||
+                                  backgroundCssFilter ||
+                                  backgroundVignette > 0 ||
+ shadowLayered ||
+                                  !showSubjectLayer ||
+                                  !showBackgroundLayer)
                                   ? image.backgroundLayerSrc
                                   : image.src
                               }
@@ -4746,6 +5387,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 open
                 backgroundSrc={selectedImage.backgroundLayerSrc}
                 subjectSrc={selectedImage.subjectLayerSrc}
+                originalSrc={activePreviewUpload?.url ?? selectedUploads[0]?.url}
+                subjectFit={selectedImage.subjectFit}
                 onApply={handleApplySubjectEraser}
                 onClose={() => setIsSubjectEraserOpen(false)}
               />
@@ -5099,6 +5742,10 @@ function ZoomableImage({
   pan,
   regionId,
   filter,
+  fitTransform,
+  hideBase,
+  shadowSrc,
+  shadowOpacity = 0.58,
   overlaySrc,
   overlayFilter,
   containerFilter,
@@ -5114,6 +5761,10 @@ function ZoomableImage({
   pan: { x: number; y: number }
   regionId?: string
   filter?: string
+  fitTransform?: ForegroundFit | null
+  hideBase?: boolean
+  shadowSrc?: string
+  shadowOpacity?: number
   overlaySrc?: string
   overlayFilter?: string
   containerFilter?: string
@@ -5245,6 +5896,15 @@ function ZoomableImage({
           aspectRatio:
             !fittedSize && naturalSize ? `${naturalSize.width} / ${naturalSize.height}` : undefined,
           transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
+          ...(hideBase
+            ? {
+                backgroundImage:
+                  "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
+                backgroundSize: "16px 16px",
+                backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
+                backgroundColor: "#18181b",
+              }
+            : {}),
           ...(overlaySrc && containerFilter ? { filter: containerFilter } : {}),
         }}
       >
@@ -5260,7 +5920,16 @@ function ZoomableImage({
               setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight })
             }
           }}
-          style={{ filter }}
+          style={{
+            filter,
+            opacity: hideBase ? 0 : 1,
+            ...(fitTransform
+              ? {
+                  transformOrigin: `${fitTransform.anchorXRatio * 100}% ${fitTransform.anchorYRatio * 100}%`,
+                  transform: `translate(${fitTransform.shiftXRatio * 100}%, ${fitTransform.shiftYRatio * 100}%) scale(${fitTransform.scale})`,
+                }
+              : {}),
+          }}
           className={cn(
             "object-contain",
             fittedSize || naturalSize ? "h-full w-full" : "max-h-full max-w-full"
@@ -5274,6 +5943,16 @@ function ZoomableImage({
             }}
           />
         ) : null}
+        {shadowSrc && (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            alt={`${alt} shadow`}
+            draggable={false}
+            src={shadowSrc}
+            style={{ opacity: shadowOpacity, mixBlendMode: "multiply" }}
+            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+          />
+        )}
         {overlaySrc && (
           /* eslint-disable-next-line @next/next/no-img-element */
           <img

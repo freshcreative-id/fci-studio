@@ -168,7 +168,7 @@ function getAutoUpdaterIfConfigured() {
   const { autoUpdater } = require("electron-updater")
   if (!updaterInitialized) {
     updaterInitialized = true
-    autoUpdater.autoDownload = true
+    autoUpdater.autoDownload = false
     autoUpdater.autoInstallOnAppQuit = true
 
     autoUpdater.on("checking-for-update", () => {
@@ -176,7 +176,7 @@ function getAutoUpdaterIfConfigured() {
     })
     autoUpdater.on("update-available", (info) => {
       setUpdaterState({
-        status: "downloading",
+        status: "available",
         version: info?.version ?? null,
         percent: 0,
         message: null,
@@ -227,6 +227,23 @@ function registerUpdaterIpc() {
     try {
       setUpdaterState({ status: "checking", percent: 0, message: null })
       await autoUpdater.checkForUpdates()
+    } catch (err) {
+      setUpdaterState({
+        status: "error",
+        percent: 0,
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
+    return updaterState
+  })
+
+  ipcMain.handle("fci-updater:download", async () => {
+    if (updaterState.status !== "available") return updaterState
+    const autoUpdater = getAutoUpdaterIfConfigured()
+    if (!autoUpdater) return updaterState
+    try {
+      setUpdaterState({ status: "downloading", percent: 0, message: null })
+      await autoUpdater.downloadUpdate()
     } catch (err) {
       setUpdaterState({
         status: "error",

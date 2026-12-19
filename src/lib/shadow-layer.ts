@@ -1,0 +1,1234 @@
+/**
+ * Enterprise CPU-only Shadow Layer Engine for FCI Studio.
+ * Supports:
+ * 1. "original" (Differential 3D Shadow Extraction): extracts the real cast & wall shadows
+ *    from the original photo relative to the Clean Empty Plate BG, preserving 3D pillar/floor bending.
+ * 2. "cast" (Procedural Contact + Directional Cast): generates grounded floor + contact shadows
+ *    when the background scene is completely replaced.
+ * Both render as a separate transparent PNG composited with optical `multiply` blending.
+ */
+
+import { blobToDataUrl, loadImageBitmap } from "@/lib/utils"
+
+export type ShadowMode = "cast"
+
+export type ShadowSettings = {
+  enabled: boolean
+  mode: ShadowMode
+  opacity: number // 0..100
+  directionDeg: number // -60..60 (used in "cast" mode)
+  blur: number // 4..40 px (relative to 1024px height)
+  wallReach?: number // 0..100 ("cast" mode): how far to the side the shadow climbs onto a wall, 0 = floor only
+  depth?: number // floor foreshortening of the cast shadow (auto-fitted)
+  autoFit?: boolean // auto-fit direction / wall reach / depth to the real shadow in the original photo
+}
+
+export const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
+  enabled: true,
+  mode: "cast",
+  opacity: 100,
+  directionDeg: 22,
+  blur: 2,
+}
+
+type SceneLightingInfo = {
+  recommendedDirectionDeg: number
+  shadowRgb: [number, number, number]
+  floorLuma: number
+}
+
+/**
+ * Samples the background at 128x128 to estimate dominant light direction,
+ * ambient shadow tint, and floor brightness near the subject's feet.
+ */
+function analyzeBackgroundLighting(
+  bgBitmap: ImageBitmap,
+  footYRatio: number
+): SceneLightingInfo {
+  const S = 128
+  const canvas = new OffscreenCanvas(S, S)
+  const ctx = canvas.getContext("2d")
+  if (!ctx) {
+    return {
+      recommendedDirectionDeg: 22,
+      shadowRgb: [22, 18, 16],
+      floorLuma: 0.45,
+    }
+  }
+  ctx.drawImage(bgBitmap, 0, 0, S, S)
+  const data = ctx.getImageData(0, 0, S, S).data
+  canvas.width = 0
+  canvas.height = 0
+
+  let leftLuma = 0
+  let rightLuma = 0
+  let leftCount = 0
+  let rightCount = 0
+
+  let darkR = 0
+  let darkG = 0
+  let darkB = 0
+  let darkCount = 0
+
+  let floorLumaSum = 0
+  let floorCount = 0
+  const floorRowStart = Math.max(0, Math.min(S - 1, Math.floor(footYRatio * S) - 4))
+  const floorRowEnd = Math.min(S - 1, floorRowStart + 10)
+
+  for (let y = 0; y < S; y += 1) {
+    const row = y * S
+    for (let x = 0; x < S; x += 1) {
+      const i = (row + x) * 4
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+
+      if (y < S * 0.65) {
+        if (x < S * 0.45) {
+          leftLuma += luma
+          leftCount += 1
+        } else if (x > S * 0.55) {
+          rightLuma += luma
+          rightCount += 1
+        }
+      }
+
+      if (luma < 0.25) {
+        darkR += r
+        darkG += g
+        darkB += b
+        darkCount += 1
+      }
+
+      if (y >= floorRowStart && y <= floorRowEnd) {
+        floorLumaSum += luma
+        floorCount += 1
+      }
+    }
+  }
+
+  const avgLeft = leftCount > 0 ? leftLuma / leftCount : 0.5
+  const avgRight = rightCount > 0 ? rightLuma / rightCount : 0.5
+  const diff = avgLeft - avgRight
+  const rawDeg = Math.max(-42, Math.min(42, Math.round(diff * 160)))
+  const recommendedDirectionDeg = Math.abs(rawDeg) < 6 ? 18 : rawDeg
+
+  const shadowRgb: [number, number, number] =
+    darkCount > 20
+      ? [
+          Math.max(4, Math.min(18, Math.round((darkR / darkCount) * 0.25))),
+          Math.max(4, Math.min(18, Math.round((darkG / darkCount) * 0.25))),
+          Math.max(4, Math.min(18, Math.round((darkB / darkCount) * 0.25))),
+        ]
+      : [8, 7, 7]
+
+  return {
+    recommendedDirectionDeg,
+    shadowRgb,
+    floorLuma: floorCount > 0 ? floorLumaSum / floorCount : 0.45,
+  }
+}
+
+function morphAlpha(
+  src: Uint8Array,
+  sw: number,
+  sh: number,
+  zX0: number,
+  zX1: number,
+  zY0: number,
+  zY1: number,
+  r: number,
+  mode: "erode" | "dilate"
+): Uint8Array {
+  const out = new Uint8Array(src.length)
+  const isErode = mode === "erode"
+  for (let y = zY0; y <= zY1; y += 1) {
+    const row = y * sw
+    for (let x = zX0; x <= zX1; x += 1) {
+      const i = row + x
+      if (isErode && src[i] === 0) continue
+      let best = isErode ? 255 : 0
+      const y0 = Math.max(0, y - r)
+      const y1 = Math.min(sh - 1, y + r)
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(sw - 1, x + r)
+      for (let ny = y0; ny <= y1; ny += 1) {
+        const nRow = ny * sw
+        for (let nx = x0; nx <= x1; nx += 1) {
+          const v = src[nRow + nx]
+          if (isErode) {
+            if (v < best) best = v
+            if (best === 0) break
+          } else if (v > best) {
+            best = v
+          }
+        }
+        if (isErode && best === 0) break
+      }
+      out[i] = best
+    }
+  }
+  return out
+}
+
+/**
+ * Box blur that ignores invalid (subject) pixels (normalized convolution) via integral images.
+ * Heavy low-pass removes tile/grout texture and AI sub-pixel misalignment so only the
+ * large-scale illumination (i.e. real cast shadows) remains for a robust quotient image.
+ */
+function normalizedBoxBlur(
+  values: Float32Array,
+  valid: Uint8Array,
+  sw: number,
+  sh: number,
+  r: number
+): Float32Array {
+  const W = sw + 1
+  const sumV = new Float64Array(W * (sh + 1))
+  const sumW = new Float64Array(W * (sh + 1))
+  for (let y = 0; y < sh; y += 1) {
+    let rowV = 0
+    let rowW = 0
+    for (let x = 0; x < sw; x += 1) {
+      const i = y * sw + x
+      const w = valid[i]
+      rowV += values[i] * w
+      rowW += w
+      sumV[(y + 1) * W + x + 1] = sumV[y * W + x + 1] + rowV
+      sumW[(y + 1) * W + x + 1] = sumW[y * W + x + 1] + rowW
+    }
+  }
+  const out = new Float32Array(values)
+  for (let y = 0; y < sh; y += 1) {
+    const y0 = Math.max(0, y - r)
+    const y1 = Math.min(sh, y + r + 1)
+    for (let x = 0; x < sw; x += 1) {
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(sw, x + r + 1)
+      const w =
+        sumW[y1 * W + x1] - sumW[y0 * W + x1] - sumW[y1 * W + x0] + sumW[y0 * W + x0]
+      if (w >= 1) {
+        const v =
+          sumV[y1 * W + x1] - sumV[y0 * W + x1] - sumV[y1 * W + x0] + sumV[y0 * W + x0]
+        out[y * sw + x] = v / w
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Extracts the real 3D cast & contact shadows from the original photo by comparing
+ * luminance against the Clean Empty Plate BG (normalized for global exposure shift),
+ * masked to the subject's proximity aura so faraway props/changes are never touched.
+ */
+function extractDifferentialOriginalShadow(
+  origData: Uint8ClampedArray,
+  bgData: Uint8ClampedArray,
+  silData: Uint8ClampedArray,
+  sw: number,
+  sh: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  shadowRgb: [number, number, number],
+  blurPx: number
+): OffscreenCanvas | null {
+  const n = sw * sh
+  const origL = new Float32Array(n)
+  const bgL = new Float32Array(n)
+  const subjMask = new Uint8Array(n)
+
+  const ratios: number[] = []
+  for (let i = 0; i < n; i += 1) {
+    const p = i * 4
+    const ol = (0.2126 * origData[p] + 0.7152 * origData[p + 1] + 0.0722 * origData[p + 2]) / 255
+    const bl = (0.2126 * bgData[p] + 0.7152 * bgData[p + 1] + 0.0722 * bgData[p + 2]) / 255
+    origL[i] = ol
+    bgL[i] = bl
+    const isSubj = silData[p + 3] >= 8
+    subjMask[i] = isSubj ? 1 : 0
+    if (!isSubj && bl > 0.14 && ol > 0.14 && i % 4 === 0) {
+      ratios.push(ol / bl)
+    }
+  }
+
+  // Dilate subject mask outward by 3px so semi-transparent hair/skirt/shoe fringes
+  // are never mistaken for a cast shadow outline on the lit side.
+  const fringeDilateR = 3
+  const dilatedSubjMask = new Uint8Array(subjMask)
+  for (let y = Math.max(0, minY - fringeDilateR); y <= Math.min(sh - 1, maxY + fringeDilateR); y += 1) {
+    const row = y * sw
+    for (let x = Math.max(0, minX - fringeDilateR); x <= Math.min(sw - 1, maxX + fringeDilateR); x += 1) {
+      if (subjMask[row + x] === 1) continue
+      let nearSubj = 0
+      const y0 = Math.max(0, y - fringeDilateR)
+      const y1 = Math.min(sh - 1, y + fringeDilateR)
+      const x0 = Math.max(0, x - fringeDilateR)
+      const x1 = Math.min(sw - 1, x + fringeDilateR)
+      for (let ny = y0; ny <= y1 && !nearSubj; ny += 1) {
+        const nRow = ny * sw
+        for (let nx = x0; nx <= x1; nx += 1) {
+          if (subjMask[nRow + nx] === 1) {
+            nearSubj = 1
+            break
+          }
+        }
+      }
+      if (nearSubj) dilatedSubjMask[row + x] = 1
+    }
+  }
+
+  const subjW = maxX - minX + 1
+  const subjH = maxY - minY + 1
+  const padX = Math.max(24, subjW * 1.15)
+  const padTop = Math.max(16, subjH * 0.22)
+  const padBottom = Math.max(12, subjH * 0.12)
+
+  const zoneLeft = Math.max(0, minX - padX)
+  const zoneRight = Math.min(sw - 1, maxX + padX)
+  const zoneTop = Math.max(0, minY - padTop)
+  const zoneBottom = Math.min(sh - 1, maxY + padBottom)
+  const zY0 = Math.max(0, Math.floor(zoneTop))
+  const zY1 = Math.min(sh - 1, Math.ceil(zoneBottom))
+  const zX0 = Math.max(0, Math.floor(zoneLeft))
+  const zX1 = Math.min(sw - 1, Math.ceil(zoneRight))
+
+  // Calibrate exposure gain ONLY from lit non-subject pixels in the local zone around the person
+  // (ignoring the dark far corridor so checkerboard & wall ratios stay accurate).
+  const localRatios: number[] = []
+  for (let y = zY0; y <= zY1; y += 2) {
+    const row = y * sw
+    for (let x = zX0; x <= zX1; x += 2) {
+      const i = row + x
+      if (dilatedSubjMask[i] === 1) continue
+      const bl = bgL[i]
+      const ol = origL[i]
+      if (bl > 0.2 && ol > 0.2) {
+        localRatios.push(ol / bl)
+      }
+    }
+  }
+  const activeRatios = localRatios.length >= 80 ? localRatios : ratios
+  if (activeRatios.length < 40) return null
+  activeRatios.sort((a, b) => a - b)
+  const gain = activeRatios[Math.floor(activeRatios.length * 0.65)] || 1
+
+  // Quotient (ratio) image: heavily low-passed original / low-passed Clean Plate BG.
+  // Blur radius (~tile size) wipes out checkerboard texture + AI tile misalignment, so the ratio
+  // is a smooth, hole-free illumination map instead of a noisy thresholded difference.
+  const validPx = new Uint8Array(n)
+  for (let i = 0; i < n; i += 1) validPx[i] = dilatedSubjMask[i] === 1 ? 0 : 1
+  const qR = Math.max(6, Math.round(sh * 0.011))
+  const smoothOrigL = normalizedBoxBlur(origL, validPx, sw, sh, qR)
+  const smoothBgL = normalizedBoxBlur(bgL, validPx, sw, sh, qR)
+
+  // Self-referenced lit-surface estimate from the ORIGINAL only (separable max filter of the
+  // low-passed luminance, subject excluded). A pixel is only a shadow if it is darker than
+  // BOTH the clean BG (differential) AND its own lit neighbourhood in the original. This rejects
+  // false positives caused by AI colour-grade differences, dark tile bands and wall/floor edges.
+  const litR = Math.max(24, Math.round(sh * 0.06))
+  const litTmp = new Float32Array(n)
+  const litMax = new Float32Array(n)
+  for (let y = zY0; y <= zY1; y += 1) {
+    const row = y * sw
+    for (let x = zX0; x <= zX1; x += 1) {
+      let m = 0
+      const xa = Math.max(0, x - litR)
+      const xb = Math.min(sw - 1, x + litR)
+      for (let k = xa; k <= xb; k += 1) {
+        const ki = row + k
+        if (validPx[ki] === 1 && smoothOrigL[ki] > m) m = smoothOrigL[ki]
+      }
+      litTmp[row + x] = m
+    }
+  }
+  for (let y = zY0; y <= zY1; y += 1) {
+    const ya = Math.max(0, y - litR)
+    const yb = Math.min(sh - 1, y + litR)
+    for (let x = zX0; x <= zX1; x += 1) {
+      let m = 0
+      for (let k = ya; k <= yb; k += 1) {
+        const v = litTmp[k * sw + x]
+        if (v > m) m = v
+      }
+      litMax[y * sw + x] = m
+    }
+  }
+
+  const [sr, sg, sb] = shadowRgb
+  const rawA = new Uint8Array(n)
+  let shadowPixels = 0
+
+  for (let y = zY0; y <= zY1; y += 1) {
+    const row = y * sw
+    const vFadeTop = y < minY ? Math.max(0, (y - zoneTop) / Math.max(1, minY - zoneTop)) : 1
+    const vFadeBot = y > maxY ? Math.max(0, (zoneBottom - y) / Math.max(1, zoneBottom - maxY)) : 1
+    const vFade = Math.min(vFadeTop, vFadeBot)
+
+    for (let x = zX0; x <= zX1; x += 1) {
+      const i = row + x
+      if (dilatedSubjMask[i] === 1) continue
+
+      const bl = smoothBgL[i]
+      // Skip pitch-dark night sky, dark foliage, and black recesses that cannot hold a visible cast shadow.
+      if (bl < 0.14) continue
+      const diffRatio = smoothOrigL[i] / Math.max(0.2, gain) / bl
+      const selfRatio = smoothOrigL[i] / Math.max(0.15, litMax[i])
+      const ratio = Math.max(diffRatio, selfRatio)
+      if (ratio >= 0.93) continue
+
+      const hFadeLeft = x < minX ? Math.max(0, (x - zoneLeft) / Math.max(1, minX - zoneLeft)) : 1
+      const hFadeRight = x > maxX ? Math.max(0, (zoneRight - x) / Math.max(1, zoneRight - maxX)) : 1
+      const spatialFade = Math.min(vFade, hFadeLeft, hFadeRight)
+
+      // Crisp but smooth contour (narrow smoothstep band) + physically based depth (alpha ~ 1 - ratio).
+      const s0 = Math.min(1, Math.max(0, (0.93 - ratio) / 0.1))
+      const shape = s0 * s0 * (3 - 2 * s0)
+      const depth = Math.min(1, Math.max(0, (1 - ratio) / 0.9))
+      const a = Math.round(shape * depth * spatialFade * 255)
+      if (a > 10) {
+        rawA[i] = a
+        shadowPixels += 1
+      }
+    }
+  }
+
+  // Keep ONLY shadow regions physically connected to the subject (flood fill from the subject
+  // contact area). Removes every detached blotch / dirty patch around the person.
+  {
+    const nearSubj = morphAlpha(
+      dilatedSubjMask.map((v) => (v === 1 ? 255 : 0)) as unknown as Uint8Array,
+      sw,
+      sh,
+      zX0,
+      zX1,
+      zY0,
+      zY1,
+      7,
+      "dilate"
+    )
+    const keep = new Uint8Array(n)
+    const stack: number[] = []
+    for (let y = zY0; y <= zY1; y += 1) {
+      const row = y * sw
+      for (let x = zX0; x <= zX1; x += 1) {
+        const i = row + x
+        if (rawA[i] > 10 && nearSubj[i] > 0) {
+          keep[i] = 1
+          stack.push(i)
+        }
+      }
+    }
+    while (stack.length) {
+      const i = stack.pop() as number
+      const x = i % sw
+      const y = (i - x) / sw
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = y + dy
+        if (ny < zY0 || ny > zY1) continue
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nx = x + dx
+          if (nx < zX0 || nx > zX1) continue
+          const ni = ny * sw + nx
+          if (keep[ni] === 0 && rawA[ni] > 10) {
+            keep[ni] = 1
+            stack.push(ni)
+          }
+        }
+      }
+    }
+    shadowPixels = 0
+    for (let i = 0; i < n; i += 1) {
+      if (keep[i] === 0) rawA[i] = 0
+      else shadowPixels += 1
+    }
+  }
+
+  // If almost no differential shadow was detected (e.g. completely replaced BG), signal fallback to "cast".
+  if (shadowPixels < (subjW * subjH) * 0.03) {
+    return null
+  }
+
+  // Light tidy only (the quotient image is already smooth & hole-free).
+  const closeR = 3
+  const closedPreA = morphAlpha(
+    morphAlpha(rawA, sw, sh, zX0, zX1, zY0, zY1, closeR, "dilate"),
+    sw,
+    sh,
+    zX0,
+    zX1,
+    zY0,
+    zY1,
+    closeR,
+    "erode"
+  )
+  const openR = 2
+  const openedA = morphAlpha(
+    morphAlpha(closedPreA, sw, sh, zX0, zX1, zY0, zY1, openR, "erode"),
+    sw,
+    sh,
+    zX0,
+    zX1,
+    zY0,
+    zY1,
+    openR,
+    "dilate"
+  )
+
+  // 2D Multi-Scale Harmonic Diffusion inside dilatedSubjMask:
+  // smoothly propagates the outer 3D shadow into the subject interior in both X & Y,
+  // completely eliminating horizontal scanline bars, ankle notches, and hollow cutouts.
+  const diffA = new Float32Array(n)
+  for (let i = 0; i < n; i += 1) {
+    diffA[i] = openedA[i]
+  }
+  const diffB = new Float32Array(diffA)
+  for (const step of [16, 8, 4, 2, 1]) {
+    const passes = step >= 8 ? 3 : 4
+    for (let pass = 0; pass < passes; pass += 1) {
+      for (let y = zY0; y <= zY1; y += 1) {
+        const row = y * sw
+        const yUp = Math.max(0, y - step) * sw
+        const yDn = Math.min(sh - 1, y + step) * sw
+        for (let x = zX0; x <= zX1; x += 1) {
+          const i = row + x
+          if (dilatedSubjMask[i] !== 1) continue
+          const xLt = Math.max(0, x - step)
+          const xRt = Math.min(sw - 1, x + step)
+          diffB[i] =
+            (diffA[row + xLt] + diffA[row + xRt] + diffA[yUp + x] + diffA[yDn + x]) * 0.25
+        }
+      }
+      diffA.set(diffB)
+    }
+  }
+
+  const filledAlpha = new Uint8ClampedArray(n * 4)
+  for (let i = 0; i < n; i += 1) {
+    const a = Math.round(diffA[i])
+    if (a > 12) {
+      const p = i * 4
+      filledAlpha[p] = sr
+      filledAlpha[p + 1] = sg
+      filledAlpha[p + 2] = sb
+      filledAlpha[p + 3] = a
+    }
+  }
+
+  const outCanvas = new OffscreenCanvas(sw, sh)
+  const outCtx = outCanvas.getContext("2d")
+  if (!outCtx) return null
+
+  const tmpCanvas = new OffscreenCanvas(sw, sh)
+  const tmpCtx = tmpCanvas.getContext("2d")
+  if (!tmpCtx) return null
+  tmpCtx.putImageData(new ImageData(filledAlpha, sw, sh), 0, 0)
+
+  const softBlur = Math.max(1.5, blurPx * 0.35)
+  outCtx.filter = `blur(${softBlur.toFixed(1)}px)`
+  outCtx.drawImage(tmpCanvas, 0, 0)
+  outCtx.filter = "none"
+
+  tmpCanvas.width = 0
+  tmpCanvas.height = 0
+  return outCanvas
+}
+
+type CastGeom = {
+  sw: number
+  sh: number
+  minY: number
+  maxY: number
+  footY: number
+  centerX: number
+  subjH: number
+}
+
+/**
+ * Single source of truth for the cast-shadow projection: floor projection that bends onto a wall
+ * (when wallReach > 0) once the shadow travels past the wall distance. Used for both the final
+ * render and the auto-fit search so the fitted parameters reproduce exactly.
+ */
+function drawCastProjection(
+  ctx: OffscreenCanvasRenderingContext2D,
+  sil: OffscreenCanvas,
+  g: CastGeom,
+  directionDeg: number,
+  wallReach: number,
+  depthScaleY: number,
+  blurPx: number,
+  alpha: number
+): void {
+  const skewX = Math.tan((directionDeg * Math.PI) / 180) * 0.88
+  const offset = 0
+
+  const drawUnblurred = (target: OffscreenCanvasRenderingContext2D) => {
+    if (wallReach <= 0 || Math.abs(skewX) < 1e-4) {
+      target.save()
+      target.setTransform(
+        1,
+        0,
+        skewX,
+        depthScaleY,
+        -skewX * g.footY,
+        g.footY * (1 - depthScaleY) - offset
+      )
+      target.drawImage(sil, 0, 0)
+      target.restore()
+      return
+    }
+
+    // Exact 2-plane projective bend clipped at the vertical wall line `wallX`:
+    // Floor shadow stays 100% flat until it physically hits `wallX`, then bends seamlessly
+    // upward onto the wall/pillar right at `x = wallX` (never bending early in the middle of the floor).
+    const absSkew = Math.abs(skewX)
+    const side = -skewX < 0 ? -1 : 1
+    const wallX = g.centerX + side * (wallReach / 100) * (g.sw * 0.55)
+    const lift = 1.15
+    const wallScaleX = 0.65
+    const m = -side * lift
+
+    // 1. Floor plane (strictly clipped to the floor side of wallX)
+    target.save()
+    target.beginPath()
+    if (side > 0) {
+      target.rect(0, 0, Math.max(0, wallX), g.sh)
+    } else {
+      target.rect(Math.max(0, wallX), 0, g.sw - Math.max(0, wallX), g.sh)
+    }
+    target.clip()
+    target.setTransform(
+      1,
+      0,
+      skewX,
+      depthScaleY,
+      -skewX * g.footY,
+      g.footY * (1 - depthScaleY) - offset
+    )
+    target.drawImage(sil, 0, 0)
+    target.restore()
+
+    // 2. Wall plane (strictly clipped to the wall side of wallX, C0-continuous at fx === wallX)
+    if (absSkew >= 1e-4) {
+      target.save()
+      target.beginPath()
+      if (side > 0) {
+        target.rect(Math.max(0, wallX), 0, g.sw - Math.max(0, wallX), g.sh)
+      } else {
+        target.rect(0, 0, Math.max(0, wallX), g.sh)
+      }
+      target.clip()
+      target.setTransform(
+        wallScaleX,
+        m,
+        wallScaleX * skewX,
+        depthScaleY + m * skewX,
+        (1 - wallScaleX) * wallX - wallScaleX * skewX * g.footY,
+        g.footY * (1 - depthScaleY) - offset - m * skewX * g.footY - m * wallX
+      )
+      target.drawImage(sil, 0, 0)
+      target.restore()
+    }
+  }
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  if (blurPx > 0) {
+    // Draw both planes unblurred once, then apply Gaussian blur ONCE.
+    const scratch = new OffscreenCanvas(g.sw, g.sh)
+    const sCtx = scratch.getContext("2d")
+    if (sCtx) {
+      drawUnblurred(sCtx)
+      ctx.filter = `blur(${blurPx.toFixed(1)}px)`
+      ctx.drawImage(scratch, 0, 0)
+    }
+    scratch.width = 0
+    scratch.height = 0
+  } else {
+    drawUnblurred(ctx)
+  }
+  ctx.restore()
+}
+
+/**
+ * Grid-searches direction / wall reach / depth so the synthetic cast shadow best overlaps
+ * (IoU) the real shadow extracted from the original photo. Runs at ~200px, so it is instant.
+ */
+function fitCastToOriginal(
+  target: OffscreenCanvas,
+  sil: OffscreenCanvas,
+  g: CastGeom
+): { dir: number; wall: number; depth: number } | null {
+  const f = 200 / Math.max(g.sw, g.sh)
+  const w = Math.max(16, Math.round(g.sw * f))
+  const h = Math.max(16, Math.round(g.sh * f))
+  const small: CastGeom = {
+    sw: w,
+    sh: h,
+    minY: Math.floor(g.minY * f),
+    maxY: Math.min(h - 1, Math.ceil(g.maxY * f)),
+    footY: g.footY * f,
+    centerX: g.centerX * f,
+    subjH: g.subjH * f,
+  }
+  const tCanvas = new OffscreenCanvas(w, h)
+  const sCanvas = new OffscreenCanvas(w, h)
+  const cCanvas = new OffscreenCanvas(w, h)
+  const tCtx = tCanvas.getContext("2d", { willReadFrequently: true })
+  const sCtx2 = sCanvas.getContext("2d")
+  const cCtx2 = cCanvas.getContext("2d", { willReadFrequently: true })
+  if (!tCtx || !sCtx2 || !cCtx2) return null
+  tCtx.drawImage(target, 0, 0, w, h)
+  sCtx2.drawImage(sil, 0, 0, w, h)
+  const tA = tCtx.getImageData(0, 0, w, h).data
+  const sA = sCtx2.getImageData(0, 0, w, h).data
+  let targetMass = 0
+  for (let i = 3; i < tA.length; i += 4) {
+    if (sA[i] < 40) targetMass += tA[i]
+  }
+  if (targetMass < 255 * 25) return null
+
+  // Only score VISIBLE pixels outside the subject silhouette (sA < 40) so hidden interior
+  // overlap never biases direction or wall-reach fitting.
+  let bestFloor: { dir: number; wall: number; depth: number; score: number } | null = null
+  let bestWall: { dir: number; wall: number; depth: number; score: number } | null = null
+  // Include tight wall distances (4..14%) for subjects leaning directly against a railing/wall,
+  // as well as mid/far pillar distances (22..60%) and floor-only (0%).
+  const wallCandidates = [0, 4, 8, 14, 22, 32, 44, 60]
+
+  for (const depth of [0.28, 0.38, 0.52, 0.66]) {
+    for (let dir = -44; dir <= 44; dir += 4) {
+      for (const wall of wallCandidates) {
+        cCtx2.clearRect(0, 0, w, h)
+        drawCastProjection(cCtx2, sCanvas, small, dir, wall, depth, 0, 1)
+        const cA = cCtx2.getImageData(0, 0, w, h).data
+        let tp = 0
+        let fp = 0
+        let fn = 0
+        const anchorY = small.minY + small.subjH * 0.4
+        for (let y = 0; y < h; y += 1) {
+          const wt = y >= anchorY ? 2 : 1
+          const rowOff = y * w
+          for (let x = 0; x < w; x += 1) {
+            const idx = (rowOff + x) * 4 + 3
+            if (sA[idx] >= 40) continue
+            const a = cA[idx]
+            const b = tA[idx]
+            if (a < b) {
+              tp += a * wt
+              fn += (b - a) * wt
+            } else {
+              tp += b * wt
+              fp += (a - b) * wt
+            }
+          }
+        }
+        // Tversky score penalizes shadow spilling onto lit bricks/walls (1.45 * fp),
+        // keeping Auto-match tight and flush to the real shadow boundary.
+        const denom = tp + 1.35 * fp + 0.85 * fn
+        const score = denom > 0 ? tp / denom : 0
+        if (wall === 0) {
+          if (!bestFloor || score > bestFloor.score) {
+            bestFloor = { dir, wall: 0, depth, score }
+          }
+        } else if (!bestWall || score > bestWall.score) {
+          bestWall = { dir, wall, depth, score }
+        }
+      }
+    }
+  }
+  for (const c of [tCanvas, sCanvas, cCanvas]) {
+    c.width = 0
+    c.height = 0
+  }
+  // Enable Wall reach when it improves visible shadow overlap over floor-only.
+  const best =
+    bestWall && (!bestFloor || bestWall.score > bestFloor.score + 0.015)
+      ? bestWall
+      : bestFloor
+  if (!best || best.score < 0.05) return null
+  return { dir: best.dir, wall: best.wall, depth: best.depth }
+}
+
+const castCache = new Map<
+  string,
+  {
+    sil: OffscreenCanvas
+    geom: CastGeom
+    contactSil: OffscreenCanvas
+    previewSil: OffscreenCanvas
+    previewGeom: CastGeom
+    previewContactSil: OffscreenCanvas
+    shadowRgb: [number, number, number]
+  }
+>()
+const MAX_CAST_CACHE = 4
+
+/**
+ * Builds a per-column ground contact AO map hugging the true bottom contour of BOTH shoes & heels
+ * (handles staggered stance, heels, and perspective height differences without floating blobs).
+ */
+function buildContactShadowMask(
+  sil: OffscreenCanvas,
+  g: CastGeom,
+  shadowRgb: [number, number, number]
+): OffscreenCanvas {
+  const out = new OffscreenCanvas(g.sw, g.sh)
+  const oCtx = out.getContext("2d")
+  const sCtx = sil.getContext("2d", { willReadFrequently: true })
+  if (!oCtx || !sCtx) return out
+
+  const data = sCtx.getImageData(0, 0, g.sw, g.sh).data
+  const img = new Uint8ClampedArray(g.sw * g.sh * 4)
+  const [sr, sg, sb] = shadowRgb
+  const footBandTop = Math.max(g.minY, Math.floor(g.maxY - g.subjH * 0.12))
+  const coreThick = Math.max(2, Math.round(g.sh * 0.005))
+  const softThick = Math.max(6, Math.round(g.sh * 0.016))
+
+  for (let x = 0; x < g.sw; x += 1) {
+    // Detect every bottom-facing shoe/heel edge in the lower 12% band (not just the single lowest pixel)
+    // so the recessed pocket under shoe arches & between staggered boots gets natural ambient occlusion.
+    for (let y = g.maxY; y >= footBandTop; y -= 1) {
+      const aHere = data[(y * g.sw + x) * 4 + 3]
+      const aBelow = y + 1 < g.sh ? data[((y + 1) * g.sw + x) * 4 + 3] : 0
+      if (aHere < 80 || aBelow >= 80) continue
+
+      const yEnd = Math.min(g.sh - 1, y + softThick)
+      const yStart = Math.max(0, y - 1)
+      for (let sy = yStart; sy <= yEnd; sy += 1) {
+        const d = sy - y
+        const a =
+          d <= coreThick
+            ? 215
+            : Math.round(
+                215 * Math.max(0, 1 - (d - coreThick) / Math.max(1, softThick - coreThick)) * 0.65
+              )
+        if (a <= 4) continue
+        const p = (sy * g.sw + x) * 4
+        if (a > img[p + 3]) {
+          img[p] = sr
+          img[p + 1] = sg
+          img[p + 2] = sb
+          img[p + 3] = a
+        }
+      }
+    }
+  }
+  oCtx.putImageData(new ImageData(img, g.sw, g.sh), 0, 0)
+  return out
+}
+
+function rememberCastCache(
+  key: string,
+  sil: OffscreenCanvas,
+  geom: CastGeom,
+  shadowRgb: [number, number, number]
+): void {
+  const copy = new OffscreenCanvas(sil.width, sil.height)
+  const ctx = copy.getContext("2d")
+  if (!ctx) return
+  ctx.drawImage(sil, 0, 0)
+  const contactSil = buildContactShadowMask(copy, geom, shadowRgb)
+
+  const pScale = Math.min(1, 256 / Math.max(geom.sw, geom.sh))
+  const pw = Math.max(32, Math.round(geom.sw * pScale))
+  const ph = Math.max(32, Math.round(geom.sh * pScale))
+  const previewSil = new OffscreenCanvas(pw, ph)
+  const pCtx = previewSil.getContext("2d")
+  if (pCtx) {
+    pCtx.drawImage(sil, 0, 0, pw, ph)
+  }
+  const previewGeom: CastGeom = {
+    sw: pw,
+    sh: ph,
+    minY: Math.floor(geom.minY * pScale),
+    maxY: Math.min(ph - 1, Math.ceil(geom.maxY * pScale)),
+    footY: geom.footY * pScale,
+    centerX: geom.centerX * pScale,
+    subjH: geom.subjH * pScale,
+  }
+  const previewContactSil = new OffscreenCanvas(pw, ph)
+  const pcCtx = previewContactSil.getContext("2d")
+  if (pcCtx) {
+    pcCtx.drawImage(contactSil, 0, 0, pw, ph)
+  }
+
+  const old = castCache.get(key)
+  if (old) {
+    old.sil.width = 0
+    old.sil.height = 0
+    old.contactSil.width = 0
+    old.contactSil.height = 0
+    old.previewSil.width = 0
+    old.previewSil.height = 0
+    old.previewContactSil.width = 0
+    old.previewContactSil.height = 0
+    castCache.delete(key)
+  }
+  if (castCache.size >= MAX_CAST_CACHE) {
+    const oldestKey = castCache.keys().next().value
+    if (oldestKey !== undefined) {
+      const oldest = castCache.get(oldestKey)
+      if (oldest) {
+        oldest.sil.width = 0
+        oldest.sil.height = 0
+        oldest.contactSil.width = 0
+        oldest.contactSil.height = 0
+        oldest.previewSil.width = 0
+        oldest.previewSil.height = 0
+        oldest.previewContactSil.width = 0
+        oldest.previewContactSil.height = 0
+      }
+      castCache.delete(oldestKey)
+    }
+  }
+  castCache.set(key, {
+    sil: copy,
+    geom,
+    contactSil,
+    previewSil,
+    previewGeom,
+    previewContactSil,
+    shadowRgb,
+  })
+}
+
+export function hasCastShadowCache(subjectSrc: string): boolean {
+  return castCache.has(subjectSrc)
+}
+
+/** Cast projection + vertical distance fade (no contact shadow). */
+function buildCastShadowCanvas(
+  sil: OffscreenCanvas,
+  g: CastGeom,
+  directionDeg: number,
+  wallReach: number,
+  depth: number,
+  blurPx: number
+): OffscreenCanvas {
+  const out = new OffscreenCanvas(g.sw, g.sh)
+  const ctx = out.getContext("2d")
+  if (!ctx) return out
+  drawCastProjection(ctx, sil, g, directionDeg, wallReach, depth, blurPx, 0.92)
+  ctx.globalCompositeOperation = "destination-in"
+  const topY = Math.max(
+    0,
+    g.footY - g.subjH * Math.max(depth * 1.15, wallReach > 0 ? 1.35 : 0.78)
+  )
+  const fadeGrad = ctx.createLinearGradient(0, g.footY + 4, 0, topY)
+  fadeGrad.addColorStop(0, "rgba(0,0,0,0.0)")
+  fadeGrad.addColorStop(0.02, "rgba(0,0,0,0.96)")
+  if (wallReach > 0) {
+    // Keep wall-climbing shadow clearly visible all the way up to shoulders/head.
+    fadeGrad.addColorStop(0.5, "rgba(0,0,0,0.88)")
+    fadeGrad.addColorStop(1, "rgba(0,0,0,0.74)")
+  } else {
+    fadeGrad.addColorStop(0.55, "rgba(0,0,0,0.72)")
+    fadeGrad.addColorStop(1, "rgba(0,0,0,0.25)")
+  }
+  ctx.fillStyle = fadeGrad
+  ctx.fillRect(0, 0, g.sw, g.sh)
+  ctx.globalCompositeOperation = "source-over"
+  return out
+}
+
+/** Tight per-sole contact shadow hugging both shoes & heels. */
+function drawContactShadow(
+  ctx: OffscreenCanvasRenderingContext2D,
+  contactSil: OffscreenCanvas,
+  blurPx: number
+): void {
+  ctx.save()
+  ctx.filter = `blur(${Math.max(1.2, blurPx * 0.28).toFixed(1)}px)`
+  ctx.globalAlpha = 0.96
+  ctx.drawImage(contactSil, 0, 0)
+  ctx.restore()
+}
+
+/**
+ * Realtime re-render of the cast shadow from cached silhouette geometry (no bitmap decoding,
+ * no auto-fit). Typically a few milliseconds, so sliders can update live while dragging.
+ */
+export async function renderCastShadowFast(
+  subjectSrc: string,
+  s: { directionDeg: number; wallReach?: number; depth?: number; blur: number },
+  quality: "preview" | "full" = "preview"
+): Promise<string | null> {
+  const c = castCache.get(subjectSrc)
+  if (!c) return null
+  const sil = quality === "preview" ? c.previewSil : c.sil
+  const geom = quality === "preview" ? c.previewGeom : c.geom
+  const contactSil = quality === "preview" ? c.previewContactSil : c.contactSil
+  const blurPx = Math.max(0.5, (s.blur / 1024) * geom.sh)
+  const out = new OffscreenCanvas(geom.sw, geom.sh)
+  const ctx = out.getContext("2d")
+  if (!ctx) return null
+  const cast = buildCastShadowCanvas(
+    sil,
+    geom,
+    s.directionDeg,
+    s.wallReach ?? 0,
+    s.depth ?? 0.36,
+    blurPx
+  )
+  ctx.drawImage(cast, 0, 0)
+  cast.width = 0
+  cast.height = 0
+  drawContactShadow(ctx, contactSil, blurPx)
+  const blob = await out.convertToBlob(
+    quality === "preview"
+      ? { type: "image/webp", quality: 0.78 }
+      : { type: "image/png" }
+  )
+  out.width = 0
+  out.height = 0
+  return blobToDataUrl(blob)
+}
+
+/**
+ * Generates a separate transparent PNG shadow layer ("original" differential 3D shadow
+ * or "cast" directional floor + contact shadow).
+ */
+export async function generateSubjectShadowLayer(
+  subjectSrc: string,
+  backgroundSrc: string,
+  overrideSettings?: Partial<ShadowSettings>,
+  originalSrc?: string
+): Promise<{
+  shadowLayerSrc: string
+  shadowSettings: ShadowSettings
+}> {
+  const [fgBitmap, bgBitmap, origBitmap] = await Promise.all([
+    loadImageBitmap(subjectSrc),
+    loadImageBitmap(backgroundSrc),
+    originalSrc ? loadImageBitmap(originalSrc).catch(() => null) : Promise.resolve(null),
+  ])
+
+  let silCanvas: OffscreenCanvas | null = null
+  let shadowCanvas: OffscreenCanvas | null = null
+  let castCanvas: OffscreenCanvas | null = null
+
+  try {
+    const w = fgBitmap.width
+    const h = fgBitmap.height
+
+    const maxSide = 768
+    const scale = Math.min(1, maxSide / Math.max(w, h))
+    const sw = Math.max(64, Math.round(w * scale))
+    const sh = Math.max(64, Math.round(h * scale))
+
+    silCanvas = new OffscreenCanvas(sw, sh)
+    const silCtx = silCanvas.getContext("2d")
+    if (!silCtx) throw new Error("Canvas 2D context unavailable.")
+    silCtx.drawImage(fgBitmap, 0, 0, sw, sh)
+    const silData = silCtx.getImageData(0, 0, sw, sh).data
+
+    let minX = sw
+    let maxX = -1
+    let minY = sh
+    let maxY = -1
+    for (let y = 0; y < sh; y += 1) {
+      const row = y * sw
+      for (let x = 0; x < sw; x += 1) {
+        if (silData[(row + x) * 4 + 3] >= 80) {
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+
+    if (maxX <= minX || maxY <= minY) {
+      const emptyCanvas = new OffscreenCanvas(64, 64)
+      const emptyBlob = await emptyCanvas.convertToBlob({ type: "image/png" })
+      return {
+        shadowLayerSrc: await blobToDataUrl(emptyBlob),
+        shadowSettings: { ...DEFAULT_SHADOW_SETTINGS, ...overrideSettings },
+      }
+    }
+
+    const footYRatio = (maxY + 1) / sh
+    const lighting = analyzeBackgroundLighting(bgBitmap, footYRatio)
+
+    const requestedMode: ShadowMode =
+      overrideSettings?.mode ?? "cast"
+
+    const blurVal = overrideSettings?.blur ?? 2
+    const blurPx = Math.max(0.5, (blurVal / 1024) * sh)
+    const [sr, sg, sb] = lighting.shadowRgb
+
+    shadowCanvas = new OffscreenCanvas(sw, sh)
+    const sCtx = shadowCanvas.getContext("2d")
+    if (!sCtx) throw new Error("Shadow canvas context unavailable.")
+
+    const resolvedMode: ShadowMode = requestedMode
+
+    const subjH = maxY - minY + 1
+    const footY = maxY + 1
+    const centerX = (minX + maxX) / 2
+
+    // Tint silhouette for cast/contact shadows.
+    silCtx.globalCompositeOperation = "source-in"
+    silCtx.fillStyle = `rgb(${sr}, ${sg}, ${sb})`
+    silCtx.fillRect(0, 0, sw, sh)
+    silCtx.globalCompositeOperation = "source-over"
+
+    const directionDeg = overrideSettings?.directionDeg ?? lighting.recommendedDirectionDeg
+
+    let fitted: { dir: number; wall: number; depth: number } | null = null
+
+    if (resolvedMode === "cast") {
+      castCanvas = new OffscreenCanvas(sw, sh)
+      const cCtx = castCanvas.getContext("2d")
+      if (cCtx) {
+        const geom: CastGeom = { sw, sh, minY, maxY, footY, centerX, subjH }
+        let castDir = directionDeg
+        let castWall = overrideSettings?.wallReach ?? 0
+        let castDepth = overrideSettings?.depth ?? 0.36
+
+        // Auto-fit to the REAL shadow in the original photo (direction + wall reach + depth).
+        if (overrideSettings?.autoFit !== false && origBitmap) {
+          const oc = new OffscreenCanvas(sw, sh)
+          const bc = new OffscreenCanvas(sw, sh)
+          const ocCtx = oc.getContext("2d", { willReadFrequently: true })
+          const bcCtx = bc.getContext("2d", { willReadFrequently: true })
+          if (ocCtx && bcCtx) {
+            ocCtx.drawImage(origBitmap, 0, 0, sw, sh)
+            bcCtx.drawImage(bgBitmap, 0, 0, sw, sh)
+            const targetCanvas = extractDifferentialOriginalShadow(
+              ocCtx.getImageData(0, 0, sw, sh).data,
+              bcCtx.getImageData(0, 0, sw, sh).data,
+              silData,
+              sw,
+              sh,
+              minX,
+              maxX,
+              minY,
+              maxY,
+              lighting.shadowRgb,
+              blurPx
+            )
+            if (targetCanvas) {
+              const fit = fitCastToOriginal(targetCanvas, silCanvas, geom)
+              if (fit) {
+                castDir = fit.dir
+                castWall = fit.wall
+                castDepth = fit.depth
+              }
+              targetCanvas.width = 0
+              targetCanvas.height = 0
+            }
+          }
+          oc.width = 0
+          oc.height = 0
+          bc.width = 0
+          bc.height = 0
+        }
+        fitted = { dir: castDir, wall: castWall, depth: castDepth }
+        rememberCastCache(subjectSrc, silCanvas, geom, lighting.shadowRgb)
+
+        const builtCast = buildCastShadowCanvas(silCanvas, geom, castDir, castWall, castDepth, blurPx)
+        sCtx.drawImage(builtCast, 0, 0)
+        builtCast.width = 0
+        builtCast.height = 0
+      }
+    }
+
+    const cachedEntry = castCache.get(subjectSrc)
+    if (cachedEntry) {
+      drawContactShadow(sCtx, cachedEntry.contactSil, blurPx)
+    }
+
+    const shadowSettings: ShadowSettings = {
+      enabled: overrideSettings?.enabled ?? true,
+      mode: resolvedMode,
+      opacity:
+        overrideSettings?.opacity ?? 100,
+      directionDeg: fitted?.dir ?? directionDeg,
+      blur: blurVal,
+      wallReach: fitted?.wall ?? overrideSettings?.wallReach ?? 0,
+      depth: fitted?.depth ?? overrideSettings?.depth ?? 0.36,
+      autoFit: overrideSettings?.autoFit !== false,
+    }
+
+    const shadowBlob = await shadowCanvas.convertToBlob({ type: "image/png" })
+    const shadowLayerSrc = await blobToDataUrl(shadowBlob)
+
+    return { shadowLayerSrc, shadowSettings }
+  } finally {
+    fgBitmap.close()
+    bgBitmap.close()
+    if (origBitmap) origBitmap.close()
+    if (silCanvas) {
+      silCanvas.width = 0
+      silCanvas.height = 0
+    }
+    if (shadowCanvas) {
+      shadowCanvas.width = 0
+      shadowCanvas.height = 0
+    }
+    if (castCanvas) {
+      castCanvas.width = 0
+      castCanvas.height = 0
+    }
+  }
+}
+
+/**
+ * Composites Background -> Shadow (optical multiply) -> Subject into a single JPEG data URL.
+ */
+export async function compositeLayeredResult({
+  backgroundSrc,
+  subjectSrc,
+  shadowSrc,
+  shadowOpacity = 68,
+  shadowEnabled = true,
+}: {
+  backgroundSrc: string
+  subjectSrc: string
+  shadowSrc?: string
+  shadowOpacity?: number
+  shadowEnabled?: boolean
+}): Promise<string> {
+  const [bgBitmap, fgBitmap, shBitmap] = await Promise.all([
+    loadImageBitmap(backgroundSrc),
+    loadImageBitmap(subjectSrc),
+    shadowEnabled && shadowSrc ? loadImageBitmap(shadowSrc) : Promise.resolve(null),
+  ])
+
+  let canvas: OffscreenCanvas | null = null
+  try {
+    const w = fgBitmap.width
+    const h = fgBitmap.height
+    canvas = new OffscreenCanvas(w, h)
+    const ctx = canvas.getContext("2d")
+    if (!ctx) throw new Error("Canvas 2D context unavailable.")
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = "high"
+
+    ctx.drawImage(bgBitmap, 0, 0, w, h)
+    if (shBitmap && shadowEnabled && shadowOpacity > 0) {
+      ctx.save()
+      ctx.globalCompositeOperation = "multiply"
+      ctx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
+      ctx.drawImage(shBitmap, 0, 0, w, h)
+      ctx.restore()
+    }
+    ctx.drawImage(fgBitmap, 0, 0, w, h)
+
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
+    return await blobToDataUrl(blob)
+  } finally {
+    bgBitmap.close()
+    fgBitmap.close()
+    if (shBitmap) shBitmap.close()
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
+  }
+}

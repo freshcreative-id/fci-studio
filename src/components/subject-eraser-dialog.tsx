@@ -4,10 +4,13 @@ import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
+import type { ForegroundFit } from "@/lib/color-harmonize"
 import {
   BlendIcon,
   CheckIcon,
   EraserIcon,
+  EyeIcon,
+  EyeOffIcon,
   HandIcon,
   LoaderCircleIcon,
   PaintbrushIcon,
@@ -40,8 +43,132 @@ type SubjectEraserDialogProps = {
   open: boolean
   backgroundSrc: string
   subjectSrc: string
+  originalSrc?: string
+  subjectFit?: ForegroundFit | null
   onApply: (result: { subjectLayerSrc: string; compositedSrc: string }) => void
   onClose: () => void
+}
+
+/**
+ * Estimates uniform scale + shift of `fgBitmap` relative to `fullOrigBitmap` when `subjectFit`
+ * metadata wasn't saved (e.g., cached results generated before this update).
+ */
+function estimateOriginalToSubjectFit(
+  fgBitmap: ImageBitmap,
+  fullOrigBitmap: ImageBitmap
+): ForegroundFit | null {
+  const maxSize = 220
+  const scale = Math.min(1, maxSize / Math.max(fgBitmap.width, fgBitmap.height))
+  const sw = Math.max(32, Math.round(fgBitmap.width * scale))
+  const sh = Math.max(32, Math.round(fgBitmap.height * scale))
+  const c = new OffscreenCanvas(sw, sh)
+  const ctx = c.getContext("2d")
+  if (!ctx) return null
+
+  ctx.drawImage(fgBitmap, 0, 0, sw, sh)
+  const fgData = ctx.getImageData(0, 0, sw, sh).data
+  ctx.clearRect(0, 0, sw, sh)
+  ctx.drawImage(fullOrigBitmap, 0, 0, sw, sh)
+  const origData = ctx.getImageData(0, 0, sw, sh).data
+  c.width = 0
+  c.height = 0
+
+  const fgLum = new Float32Array(sw * sh)
+  const origLum = new Float32Array(sw * sh)
+  for (let i = 0, p = 0; i < sw * sh; i += 1, p += 4) {
+    fgLum[i] = fgData[p] * 0.3 + fgData[p + 1] * 0.59 + fgData[p + 2] * 0.11
+    origLum[i] = origData[p] * 0.3 + origData[p + 1] * 0.59 + origData[p + 2] * 0.11
+  }
+
+  const origEdge = new Float32Array(sw * sh)
+  for (let y = 1; y < sh - 1; y += 1) {
+    const row = y * sw
+    for (let x = 1; x < sw - 1; x += 1) {
+      const i = row + x
+      origEdge[i] =
+        Math.abs(origLum[i + 1] - origLum[i - 1]) + Math.abs(origLum[i + sw] - origLum[i - sw])
+    }
+  }
+
+  const pts: number[] = []
+  let sumX = 0
+  let sumY = 0
+  for (let y = 2; y < sh - 2; y += 2) {
+    const row = y * sw
+    for (let x = 2; x < sw - 2; x += 2) {
+      const i = row + x
+      if (fgData[i * 4 + 3] >= 200) {
+        const edge =
+          Math.abs(fgLum[i + 1] - fgLum[i - 1]) + Math.abs(fgLum[i + sw] - fgLum[i - sw])
+        pts.push(x, y, edge)
+        sumX += x
+        sumY += y
+      }
+    }
+  }
+  const count = pts.length / 3
+  if (count < 100) return null
+  const cx = sumX / count
+  const cy = sumY / count
+
+  const evalFit = (s: number, dx: number, dy: number, cutoff: number): number => {
+    const invS = 1 / s
+    let err = 0
+    for (let p = 0; p < pts.length; p += 3) {
+      const ox = Math.round(cx + (pts[p] - cx - dx) * invS)
+      const oy = Math.round(cy + (pts[p + 1] - cy - dy) * invS)
+      const ux = ox < 1 ? 1 : ox >= sw - 1 ? sw - 2 : ox
+      const uy = oy < 1 ? 1 : oy >= sh - 1 ? sh - 2 : oy
+      err += Math.abs(pts[p + 2] - origEdge[uy * sw + ux])
+      if (err >= cutoff) return err
+    }
+    return err
+  }
+
+  const zeroErr = evalFit(1, 0, 0, Number.POSITIVE_INFINITY)
+  let bestS = 1
+  let bestDx = 0
+  let bestDy = 0
+  let bestErr = zeroErr
+  const maxShift = 28
+  for (const s of [0.9, 0.92, 0.94, 0.96, 0.98, 1, 1.02, 1.04, 1.06, 1.08, 1.1, 1.12]) {
+    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+      for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+        const err = evalFit(s, dx, dy, bestErr)
+        if (err < bestErr) {
+          bestErr = err
+          bestS = s
+          bestDx = dx
+          bestDy = dy
+        }
+      }
+    }
+  }
+  const baseS = bestS
+  const baseDx = bestDx
+  const baseDy = bestDy
+  for (const s of [baseS - 0.005, baseS, baseS + 0.005]) {
+    for (let dy = baseDy - 1; dy <= baseDy + 1; dy += 1) {
+      for (let dx = baseDx - 1; dx <= baseDx + 1; dx += 1) {
+        const err = evalFit(s, dx, dy, bestErr)
+        if (err < bestErr) {
+          bestErr = err
+          bestS = s
+          bestDx = dx
+          bestDy = dy
+        }
+      }
+    }
+  }
+
+  if (bestErr >= zeroErr * 0.98) return null
+  return {
+    scale: bestS,
+    shiftXRatio: bestDx / sw,
+    shiftYRatio: bestDy / sh,
+    anchorXRatio: cx / sw,
+    anchorYRatio: cy / sh,
+  }
 }
 
 function paintStroke(
@@ -122,6 +249,8 @@ export function SubjectEraserDialog({
   open,
   backgroundSrc,
   subjectSrc,
+  originalSrc,
+  subjectFit,
   onApply,
   onClose,
 }: SubjectEraserDialogProps) {
@@ -129,6 +258,7 @@ export function SubjectEraserDialog({
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const panStateRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
   const origSubjectRef = useRef<HTMLCanvasElement | null>(null)
+  const restoreSourceRef = useRef<HTMLCanvasElement | null>(null)
   const bgBitmapRef = useRef<ImageBitmap | null>(null)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
   const strokesRef = useRef<BrushStroke[]>([])
@@ -146,6 +276,8 @@ export function SubjectEraserDialog({
   const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [strokeCount, setStrokeCount] = useState(0)
   const [redoCount, setRedoCount] = useState(0)
+  const [showSubject, setShowSubject] = useState(true)
+  const [showBg, setShowBg] = useState(true)
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null)
 
   const redrawAll = useCallback(() => {
@@ -154,10 +286,11 @@ export function SubjectEraserDialog({
     if (!canvas || !orig) return
     const ctx = canvas.getContext("2d")
     if (!ctx) return
+    const restoreSrc = restoreSourceRef.current ?? orig
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(orig, 0, 0)
     for (const stroke of strokesRef.current) {
-      paintStroke(ctx, orig, stroke)
+      paintStroke(ctx, restoreSrc, stroke)
     }
   }, [])
 
@@ -168,11 +301,16 @@ export function SubjectEraserDialog({
     strokesRef.current = []
     redoStackRef.current = []
 
-    Promise.all([loadBitmap(backgroundSrc), loadBitmap(subjectSrc)])
-      .then(([bgBitmap, fgBitmap]) => {
+    Promise.all([
+      loadBitmap(backgroundSrc),
+      loadBitmap(subjectSrc),
+      originalSrc ? loadBitmap(originalSrc).catch(() => null) : Promise.resolve(null),
+    ])
+      .then(([bgBitmap, fgBitmap, fullOrigBitmap]) => {
         if (cancelled) {
           bgBitmap.close()
           fgBitmap.close()
+          fullOrigBitmap?.close()
           return
         }
         bgBitmapRef.current?.close()
@@ -187,6 +325,37 @@ export function SubjectEraserDialog({
         const origCtx = origCanvas.getContext("2d")
         if (origCtx) {
           origCtx.drawImage(fgBitmap, 0, 0, w, h)
+        }
+        if (fullOrigBitmap) {
+          const resolvedFit = subjectFit ?? estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap)
+          const restoreCanvas = document.createElement("canvas")
+          restoreCanvas.width = w
+          restoreCanvas.height = h
+          const restoreCtx = restoreCanvas.getContext("2d")
+          if (restoreCtx) {
+            restoreCtx.imageSmoothingEnabled = true
+            restoreCtx.imageSmoothingQuality = "high"
+            if (resolvedFit) {
+              const anchorX = resolvedFit.anchorXRatio * w
+              const anchorY = resolvedFit.anchorYRatio * h
+              const shiftX = resolvedFit.shiftXRatio * w
+              const shiftY = resolvedFit.shiftYRatio * h
+              restoreCtx.save()
+              restoreCtx.translate(anchorX + shiftX, anchorY + shiftY)
+              restoreCtx.scale(resolvedFit.scale, resolvedFit.scale)
+              restoreCtx.translate(-anchorX, -anchorY)
+              restoreCtx.drawImage(fullOrigBitmap, 0, 0, w, h)
+              restoreCtx.restore()
+            } else {
+              restoreCtx.drawImage(fullOrigBitmap, 0, 0, w, h)
+            }
+            // Overlay harmonized subject inside the cutout so restored interior pixels stay color-matched.
+            restoreCtx.drawImage(origCanvas, 0, 0, w, h)
+          }
+          fullOrigBitmap.close()
+          restoreSourceRef.current = restoreCanvas
+        } else {
+          restoreSourceRef.current = null
         }
         fgBitmap.close()
         origSubjectRef.current = origCanvas
@@ -210,12 +379,17 @@ export function SubjectEraserDialog({
         origSubjectRef.current.height = 0
         origSubjectRef.current = null
       }
+      if (restoreSourceRef.current) {
+        restoreSourceRef.current.width = 0
+        restoreSourceRef.current.height = 0
+        restoreSourceRef.current = null
+      }
       if (canvasEl) {
         canvasEl.width = 0
         canvasEl.height = 0
       }
     }
-  }, [open, backgroundSrc, subjectSrc])
+  }, [open, backgroundSrc, subjectSrc, originalSrc, subjectFit])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -248,13 +422,14 @@ export function SubjectEraserDialog({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.code === "Space" && !event.repeat) {
+      if (event.code === "Space") {
         event.preventDefault()
-        setIsSpaceDown(true)
+        if (!event.repeat) setIsSpaceDown(true)
       }
     }
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.code === "Space") {
+        event.preventDefault()
         setIsSpaceDown(false)
       }
     }
@@ -315,7 +490,7 @@ export function SubjectEraserDialog({
     activeStrokeRef.current = stroke
     const ctx = canvas.getContext("2d")
     if (ctx) {
-      paintStroke(ctx, orig, stroke)
+      paintStroke(ctx, restoreSourceRef.current ?? orig, stroke)
     }
   }
 
@@ -340,7 +515,7 @@ export function SubjectEraserDialog({
     active.points.push(pt)
     const ctx = canvas.getContext("2d")
     if (ctx) {
-      paintStroke(ctx, orig, {
+      paintStroke(ctx, restoreSourceRef.current ?? orig, {
         mode: active.mode,
         size: active.size,
         points: [prev, pt],
@@ -554,6 +729,43 @@ export function SubjectEraserDialog({
             </Button>
           </div>
 
+          <div className="inline-flex items-center gap-1 rounded-md border bg-muted/30 p-0.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur()
+                setShowSubject((v) => !v)
+              }}
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition",
+                showSubject
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              title={showSubject ? "Hide Subject layer" : "Show Subject layer"}
+            >
+              {showSubject ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
+              Subj
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur()
+                setShowBg((v) => !v)
+              }}
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition",
+                showBg
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              title={showBg ? "Hide Background layer" : "Show Background layer"}
+            >
+              {showBg ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
+              BG
+            </button>
+          </div>
+
           <Button
             type="button"
             variant="outline"
@@ -654,6 +866,15 @@ export function SubjectEraserDialog({
               aspectRatio: `${dimensions.width} / ${dimensions.height}`,
               transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoom})`,
               transformOrigin: "center center",
+              ...(!showBg
+                ? {
+                    backgroundImage:
+                      "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
+                    backgroundSize: "16px 16px",
+                    backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
+                    backgroundColor: "#18181b",
+                  }
+                : {}),
             }}
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -661,6 +882,7 @@ export function SubjectEraserDialog({
               src={backgroundSrc}
               alt="Background layer"
               draggable={false}
+              style={{ opacity: showBg ? 1 : 0 }}
               className="pointer-events-none h-full w-full select-none object-contain"
             />
             <canvas
@@ -677,6 +899,7 @@ export function SubjectEraserDialog({
               }}
               style={{
                 cursor: isPanTool ? (isPanning ? "grabbing" : "grab") : "none",
+                opacity: showSubject ? 1 : 0,
               }}
               className="absolute inset-0 h-full w-full touch-none"
             />

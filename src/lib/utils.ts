@@ -22,3 +22,34 @@ export async function loadImageBitmap(src: string): Promise<ImageBitmap> {
   const blob = await res.blob()
   return createImageBitmap(blob, { imageOrientation: "from-image" })
 }
+
+/**
+ * Downscales a style attachment reference to a compact JPEG (default max 384px)
+ * so OpenAI bills minimal input image tokens while preserving fixtures, lighting, and palette.
+ */
+export async function compressStyleReferenceFile(file: File, maxSide = 384): Promise<File> {
+  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" })
+  let canvas: OffscreenCanvas | null = null
+  try {
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))
+    const w = Math.max(64, Math.round(bitmap.width * scale))
+    const h = Math.max(64, Math.round(bitmap.height * scale))
+    canvas = new OffscreenCanvas(w, h)
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return file
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = "high"
+    ctx.drawImage(bitmap, 0, 0, w, h)
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.8 })
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "style-ref"
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" })
+  } catch {
+    return file
+  } finally {
+    bitmap.close()
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
+  }
+}

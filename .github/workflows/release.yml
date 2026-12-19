@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -39,7 +41,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (-not (gh release view "${{ github.ref_name }}" 2>$null)) {
-            gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes
+            $prevTag = git describe --tags --abbrev=0 HEAD^ 2>$null
+            if ($prevTag) {
+              $commits = git log "$prevTag..HEAD" --no-merges --pretty=format:"- %s"
+            } else {
+              $commits = git log -n 10 --no-merges --pretty=format:"- %s"
+            }
+            $body = "## What's Changed`n`n" + ($commits -join "`n")
+            Set-Content -Path release-notes.md -Value $body -Encoding utf8
+            gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file release-notes.md
+            Remove-Item -Force release-notes.md -ErrorAction SilentlyContinue
           }
 
       - name: Build and publish release

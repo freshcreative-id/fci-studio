@@ -10,7 +10,6 @@ import {
   normalizeImageEndpoint,
   normalizeOpenAIBaseURL,
 } from "@/lib/image-request"
-import { describeStyleImages } from "@/lib/style-vision"
 
 export const runtime = "nodejs"
 export const maxDuration = 120
@@ -236,28 +235,18 @@ export async function POST(request: Request) {
     let effectivePrompt = prompt
     let editImages = images
     if (styleImages.length > 0) {
-      // Always pass both the target image (Image 1) and reference image(s) (Image 2+)
-      // so the image model sees the exact fixture/lamp pixels like ChatGPT/Codex app.
+      // Pass the compact target (Image 1) + compressed style reference (Image 2+) directly
+      // to the image model without an extra Vision API call or bloated blueprint text.
       editImages = [...images, ...styleImages]
 
-      let styleDescription = ""
-      try {
-        const described = await describeStyleImages({ client, files: styleImages })
-        styleDescription = described.description ?? ""
-      } catch {
-        // Vision analysis is optional; the role rules below always apply.
-      }
-
       const roles =
-        "IMAGE ROLES: Image 1 is the target photo and the ONLY source of composition. Keep its exact canvas framing, crop, camera distance, camera angle, and the people's position, pose, outfit, proportions, and size in the frame. " +
-        "Image 2 is strictly a visual reference for fixtures, lighting, wall/floor materials, and surface style. Ignore Image 2's framing, crop, scale, zoom, and any people in it."
-      effectivePrompt = styleDescription
-        ? `${roles}\n\n${prompt}\n\nEXACT FIXTURE & ENVIRONMENT BLUEPRINT: ${styleDescription}`
-        : `${roles}\n\n${prompt}`
+        "IMAGE ROLES: Image 1 is the target photo and the ONLY source of composition—keep its exact framing, crop, camera distance, and background architecture. " +
+        "Image 2 is strictly a visual reference for the scene's decor, furniture, props, lighting warmth, and wall/floor styling—reproduce the exact same decor items, props, lighting, and atmosphere seen in Image 2 in Image 1's open space. Ignore Image 2's framing, zoom, and any people in it."
+      effectivePrompt = `${roles}\n\n${prompt}`
     }
 
     if (preserveSubject && editImages.length > 0) {
-      effectivePrompt = `${effectivePrompt}\n\nSTRICT 1:1 SUBJECT & WARDROBE LOCK: Keep the entire person from Image 1 and EVERYTHING they are wearing (face, hair/hijab, shirt, vest, sleeves, buttons, skirt width/drape/folds/hem, shoes, hands, accessories) locked 1:1 at the exact same pixel coordinates, silhouette outline, width, and height as Image 1. Do NOT zoom in or out, do NOT shift framing, do NOT widen or flare the skirt or sleeves, do NOT lengthen legs or shoes, and do NOT modify any clothing shape or silhouette. Only change the surrounding background, fixtures, and matching ambient lighting.`
+      effectivePrompt = `${effectivePrompt}\n\nCLEAN EMPTY PLATE (BACKGROUND ONLY): Keep Image 1's exact background architecture, walls, pillars, floor tiles/perspective, horizon line, camera distance, camera angle, and canvas framing 100% identical—do NOT zoom, pan, or shift perspective. COMPLETELY REMOVE all people from the scene and seamlessly reconstruct the empty wall, floor, and background behind where they stood. Output an empty background plate with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows (the original subject and shadow will be composited separately).`
     }
 
     let payload: unknown
@@ -323,6 +312,7 @@ export async function POST(request: Request) {
     })
   } catch (error) {
     if (error instanceof OpenAI.APIError) {
+      console.error("[/api/images] APIError:", error.status, error.message, error.error)
       return NextResponse.json(
         {
           endpoint,

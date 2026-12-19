@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 type UpdaterStatus =
   | "idle"
   | "checking"
+  | "available"
   | "downloading"
   | "downloaded"
   | "up-to-date"
@@ -24,6 +25,7 @@ interface UpdaterState {
 interface FciUpdaterBridge {
   getState: () => Promise<UpdaterState>
   check: () => Promise<UpdaterState>
+  download: () => Promise<UpdaterState>
   install: () => Promise<void>
   onStateChange: (callback: (state: UpdaterState) => void) => () => void
 }
@@ -75,25 +77,39 @@ export function UpdateButton() {
 
   if (!bridge) return null
 
+  const isAvailable = state.status === "available"
   const isDownloaded = state.status === "downloaded"
+  const isActionReady = isAvailable || isDownloaded
   const isBusy = state.status === "checking" || state.status === "downloading"
 
   const label = isDownloaded
     ? state.version
-      ? `Update (${state.version})`
-      : "Update"
-    : state.status === "checking"
-      ? "Checking..."
-      : state.status === "downloading"
-        ? `Downloading ${Math.round(state.percent)}%`
-        : state.status === "up-to-date"
-          ? "Up to date"
-          : "Check for Update"
+      ? `Install (${state.version})`
+      : "Install"
+    : isAvailable
+      ? state.version
+        ? `Update (${state.version})`
+        : "Update"
+      : state.status === "checking"
+        ? "Checking..."
+        : state.status === "downloading"
+          ? `Downloading ${Math.round(state.percent)}%`
+          : state.status === "up-to-date"
+            ? "Up to date"
+            : "Check for Update"
 
   async function handleClick() {
     if (!bridge || isBusy) return
     if (isDownloaded) {
       await bridge.install()
+      return
+    }
+    if (isAvailable) {
+      const next = await bridge.download()
+      setState(next)
+      if (next.status === "error") {
+        toast.error(next.message || "Failed to download update.")
+      }
       return
     }
     const next = await bridge.check()
@@ -108,17 +124,23 @@ export function UpdateButton() {
   return (
     <Button
       type="button"
-      variant={isDownloaded ? "default" : "outline"}
+      variant={isActionReady ? "default" : "outline"}
       disabled={isBusy}
       onClick={handleClick}
       className={
-        isDownloaded
+        isActionReady
           ? "h-8 w-[132px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-600 px-3 text-[11px] font-semibold text-white shadow-sm hover:bg-emerald-500"
           : "h-8 w-[132px] justify-center gap-1.5 whitespace-nowrap rounded-full bg-muted/40 px-3 text-[11px] font-semibold shadow-sm"
       }
-      title={isDownloaded ? "Click to restart and apply update" : "Check for FCI Studio updates"}
+      title={
+        isDownloaded
+          ? "Click to restart and install update"
+          : isAvailable
+            ? `Click to download version ${state.version ?? ""}`
+            : "Check for FCI Studio updates"
+      }
     >
-      {isDownloaded ? (
+      {isActionReady ? (
         <ArrowDownToLine className="h-3 w-3" />
       ) : (
         <RefreshCw className={`h-3 w-3 ${state.status === "checking" ? "animate-spin" : ""}`} />
