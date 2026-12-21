@@ -160,6 +160,26 @@ function setUpdaterState(patch) {
   }
 }
 
+function handleUpdaterError(err) {
+  const raw = err instanceof Error ? err.message : String(err)
+  // If a release is still being uploaded (latest.yml not yet published -> 404),
+  // treat it cleanly as up-to-date instead of showing a raw HTTP stack trace.
+  if (/Cannot find latest\.yml|HttpError:\s*404|statusCode.*404/i.test(raw)) {
+    setUpdaterState({ status: "up-to-date", percent: 0, message: null })
+    return
+  }
+  const cleanLine = raw
+    .split(/\r?\n/)[0]
+    .replace(/\s+Headers:\s*\{[\s\S]*$/, "")
+    .slice(0, 160)
+    .trim()
+  setUpdaterState({
+    status: "error",
+    percent: 0,
+    message: cleanLine || "Gagal memeriksa update. Coba lagi nanti.",
+  })
+}
+
 function getAutoUpdaterIfConfigured() {
   if (!app.isPackaged) return null
   const updateConfigPath = path.join(process.resourcesPath, "app-update.yml")
@@ -201,11 +221,7 @@ function getAutoUpdaterIfConfigured() {
       setUpdaterState({ status: "up-to-date", percent: 0, message: null })
     })
     autoUpdater.on("error", (err) => {
-      setUpdaterState({
-        status: "error",
-        percent: 0,
-        message: err instanceof Error ? err.message : String(err),
-      })
+      handleUpdaterError(err)
     })
   }
   return autoUpdater
@@ -228,11 +244,7 @@ function registerUpdaterIpc() {
       setUpdaterState({ status: "checking", percent: 0, message: null })
       await autoUpdater.checkForUpdates()
     } catch (err) {
-      setUpdaterState({
-        status: "error",
-        percent: 0,
-        message: err instanceof Error ? err.message : String(err),
-      })
+      handleUpdaterError(err)
     }
     return updaterState
   })
@@ -245,11 +257,7 @@ function registerUpdaterIpc() {
       setUpdaterState({ status: "downloading", percent: 0, message: null })
       await autoUpdater.downloadUpdate()
     } catch (err) {
-      setUpdaterState({
-        status: "error",
-        percent: 0,
-        message: err instanceof Error ? err.message : String(err),
-      })
+      handleUpdaterError(err)
     }
     return updaterState
   })

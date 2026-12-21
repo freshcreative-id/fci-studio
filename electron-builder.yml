@@ -37,4 +37,4 @@ publish:
   - provider: github
     owner: freshcreative-id
     repo: fci-studio
-    releaseType: release
+    releaseType: draft

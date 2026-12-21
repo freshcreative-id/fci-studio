@@ -63,6 +63,8 @@ const SubjectEraserDialog = dynamic(
   { ssr: false }
 )
 import { UpdateButton } from "@/components/update-button"
+import { LogButton } from "@/components/log-button"
+import { logAppEvent, maskApiKey } from "@/lib/app-logger"
 import {
   Select,
   SelectContent,
@@ -1771,11 +1773,19 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       formData.append("styleImages", compactStyle, compactStyle.name)
     }
 
+    const reqMeta = `model=${model} | quality=${quality} | size=${size} | endpoint=${endpoint.trim() || "default"} | apiKey=${maskApiKey(apiKey)} | images=${targetUploads.length} | attachments=${styleUploads.length}`
+    logAppEvent({
+      level: "info",
+      source: "Generate",
+      message: "Sending /api/images request",
+      details: reqMeta,
+    })
+
     const response = await fetch("/api/images", {
       method: "POST",
       body: formData,
     })
-    const payload = (await response.json()) as {
+    const payload = (await response.json().catch(() => ({}))) as {
       endpoint?: string
       error?: string
       images?: GeneratedImage[]
@@ -1783,12 +1793,36 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
 
     if (!response.ok) {
-      throw new Error(payload.error || t(locale, "requestFailedStatus", { status: response.status }))
+      const errMsg =
+        payload.error || t(locale, "requestFailedStatus", { status: response.status })
+      logAppEvent({
+        level: "error",
+        source: "API /api/images",
+        message: `HTTP ${response.status}: ${errMsg}`,
+        details: `${reqMeta}${payload.endpoint ? `\nresolvedEndpoint=${payload.endpoint}` : ""}`,
+      })
+      throw new Error(errMsg)
     }
 
     if (!payload.images?.length) {
-      throw new Error(t(locale, "noImageInPayload"))
+      const errMsg = t(locale, "noImageInPayload")
+      logAppEvent({
+        level: "error",
+        source: "API /api/images",
+        message: errMsg,
+        details: reqMeta,
+      })
+      throw new Error(errMsg)
     }
+
+    logAppEvent({
+      level: "info",
+      source: "Generate",
+      message: `Received ${payload.images.length} image(s)`,
+      details: payload.usage
+        ? `tokens=${payload.usage.total_tokens ?? "-"} | cost=${formatGenerationCost(payload.usage)}`
+        : undefined,
+    })
 
     return {
       endpoint: payload.endpoint || endpoint,
@@ -2206,13 +2240,13 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setProgress(100)
 
       if (completedCount < total && firstError) {
-        toast.warning(
-          t(locale, "generatedPartialWarning", {
-            count: completedCount,
-            total,
-            error: getGenerationErrorMessage(firstError, String(firstError)),
-          })
-        )
+        const partialMsg = t(locale, "generatedPartialWarning", {
+          count: completedCount,
+          total,
+          error: getGenerationErrorMessage(firstError, String(firstError)),
+        })
+        logAppEvent({ level: "warn", source: "Batch", message: partialMsg })
+        toast.warning(partialMsg, { duration: 8000 })
       } else {
         toast.success(
           t(locale, "generatedSuccess", {
@@ -2233,7 +2267,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         progressResetTimeoutRef.current = null
       }, 900)
     } catch (error) {
-      toast.error(getGenerationErrorMessage(error, text.generationFailed), { id: statusToastId })
+      const errMsg = getGenerationErrorMessage(error, text.generationFailed)
+      logAppEvent({ level: "error", source: "Generate", message: errMsg })
+      toast.dismiss(statusToastId)
+      toast.error(errMsg, { duration: 8000 })
       setProgress(0)
       setGenerationStatus("")
     } finally {
@@ -3234,6 +3271,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
             <UpdateButton />
+            <LogButton />
             <Select
               items={LOCALE_OPTIONS}
               value={locale}
