@@ -43,9 +43,21 @@ type SubjectEraserDialogProps = {
   open: boolean
   backgroundSrc: string
   subjectSrc: string
+  shadowSrc?: string
+  shadowOpacity?: number
+  shadowEnabled?: boolean
+  shadowOffsetX?: number
+  shadowOffsetY?: number
+  subjectOffsetX?: number
+  subjectOffsetY?: number
   originalSrc?: string
   subjectFit?: ForegroundFit | null
-  onApply: (result: { subjectLayerSrc: string; compositedSrc: string }) => void
+  cutoutOnly?: boolean
+  onApply: (result: {
+    subjectLayerSrc: string
+    shadowLayerSrc?: string
+    compositedSrc: string
+  }) => void
   onClose: () => void
 }
 
@@ -249,25 +261,38 @@ export function SubjectEraserDialog({
   open,
   backgroundSrc,
   subjectSrc,
+  shadowSrc,
+  shadowOpacity = 100,
+  shadowEnabled = true,
+  shadowOffsetX = 0,
+  shadowOffsetY = 0,
+  subjectOffsetX = 0,
+  subjectOffsetY = 0,
   originalSrc,
   subjectFit,
+  cutoutOnly = false,
   onApply,
   onClose,
 }: SubjectEraserDialogProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const shadowCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const panStateRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
   const origSubjectRef = useRef<HTMLCanvasElement | null>(null)
+  const origShadowRef = useRef<HTMLCanvasElement | null>(null)
   const restoreSourceRef = useRef<HTMLCanvasElement | null>(null)
   const bgBitmapRef = useRef<ImageBitmap | null>(null)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
   const strokesRef = useRef<BrushStroke[]>([])
   const redoStackRef = useRef<BrushStroke[]>([])
+  const shadowStrokesRef = useRef<BrushStroke[]>([])
+  const shadowRedoStackRef = useRef<BrushStroke[]>([])
 
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [isApplying, setIsApplying] = useState(false)
+  const [editTarget, setEditTarget] = useState<"subject" | "shadow">("subject")
   const [mode, setMode] = useState<BrushMode>("erase")
   const [isSpaceDown, setIsSpaceDown] = useState(false)
   const [isPanning, setIsPanning] = useState(false)
@@ -277,39 +302,53 @@ export function SubjectEraserDialog({
   const [strokeCount, setStrokeCount] = useState(0)
   const [redoCount, setRedoCount] = useState(0)
   const [showSubject, setShowSubject] = useState(true)
-  const [showBg, setShowBg] = useState(true)
+  const [showShadow, setShowShadow] = useState(shadowEnabled)
+  const [showBg, setShowBg] = useState(!cutoutOnly)
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null)
 
-  const redrawAll = useCallback(() => {
-    const canvas = canvasRef.current
-    const orig = origSubjectRef.current
+  const redrawLayer = useCallback((layer: "subject" | "shadow") => {
+    const canvas = layer === "shadow" ? shadowCanvasRef.current : canvasRef.current
+    const orig = layer === "shadow" ? origShadowRef.current : origSubjectRef.current
     if (!canvas || !orig) return
     const ctx = canvas.getContext("2d")
     if (!ctx) return
-    const restoreSrc = restoreSourceRef.current ?? orig
+    const restoreSrc = layer === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+    const strokes = layer === "shadow" ? shadowStrokesRef.current : strokesRef.current
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(orig, 0, 0)
-    for (const stroke of strokesRef.current) {
+    for (const stroke of strokes) {
       paintStroke(ctx, restoreSrc, stroke)
     }
+  }, [])
+
+  const syncCounts = useCallback((target: "subject" | "shadow") => {
+    const strokes = target === "shadow" ? shadowStrokesRef.current : strokesRef.current
+    const redos = target === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
+    setStrokeCount(strokes.length)
+    setRedoCount(redos.length)
   }, [])
 
   useEffect(() => {
     if (!open) return
     let cancelled = false
     const canvasEl = canvasRef.current
+    const shadowCanvasEl = shadowCanvasRef.current
     strokesRef.current = []
     redoStackRef.current = []
+    shadowStrokesRef.current = []
+    shadowRedoStackRef.current = []
 
     Promise.all([
       loadBitmap(backgroundSrc),
       loadBitmap(subjectSrc),
+      shadowSrc && !cutoutOnly ? loadBitmap(shadowSrc).catch(() => null) : Promise.resolve(null),
       originalSrc ? loadBitmap(originalSrc).catch(() => null) : Promise.resolve(null),
     ])
-      .then(([bgBitmap, fgBitmap, fullOrigBitmap]) => {
+      .then(([bgBitmap, fgBitmap, shBitmap, fullOrigBitmap]) => {
         if (cancelled) {
           bgBitmap.close()
           fgBitmap.close()
+          shBitmap?.close()
           fullOrigBitmap?.close()
           return
         }
@@ -323,8 +362,10 @@ export function SubjectEraserDialog({
         origCanvas.width = w
         origCanvas.height = h
         const origCtx = origCanvas.getContext("2d")
+        const fgDx = Math.round((subjectOffsetX / 100) * w)
+        const fgDy = Math.round((subjectOffsetY / 100) * h)
         if (origCtx) {
-          origCtx.drawImage(fgBitmap, 0, 0, w, h)
+          origCtx.drawImage(fgBitmap, fgDx, fgDy, w, h)
         }
         if (fullOrigBitmap) {
           const resolvedFit = subjectFit ?? estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap)
@@ -360,6 +401,22 @@ export function SubjectEraserDialog({
         fgBitmap.close()
         origSubjectRef.current = origCanvas
 
+        if (shBitmap) {
+          const shOrigCanvas = document.createElement("canvas")
+          shOrigCanvas.width = w
+          shOrigCanvas.height = h
+          const shCtx = shOrigCanvas.getContext("2d")
+          const shDx = Math.round((shadowOffsetX / 100) * w)
+          const shDy = Math.round((shadowOffsetY / 100) * h)
+          if (shCtx) {
+            shCtx.drawImage(shBitmap, shDx, shDy, w, h)
+          }
+          shBitmap.close()
+          origShadowRef.current = shOrigCanvas
+        } else {
+          origShadowRef.current = null
+        }
+
         setDimensions({ width: w, height: h })
         setIsLoading(false)
       })
@@ -379,6 +436,11 @@ export function SubjectEraserDialog({
         origSubjectRef.current.height = 0
         origSubjectRef.current = null
       }
+      if (origShadowRef.current) {
+        origShadowRef.current.width = 0
+        origShadowRef.current.height = 0
+        origShadowRef.current = null
+      }
       if (restoreSourceRef.current) {
         restoreSourceRef.current.width = 0
         restoreSourceRef.current.height = 0
@@ -388,20 +450,36 @@ export function SubjectEraserDialog({
         canvasEl.width = 0
         canvasEl.height = 0
       }
+      if (shadowCanvasEl) {
+        shadowCanvasEl.width = 0
+        shadowCanvasEl.height = 0
+      }
     }
-  }, [open, backgroundSrc, subjectSrc, originalSrc, subjectFit])
+  }, [
+    open,
+    backgroundSrc,
+    subjectSrc,
+    shadowSrc,
+    shadowOffsetX,
+    shadowOffsetY,
+    subjectOffsetX,
+    subjectOffsetY,
+    cutoutOnly,
+    originalSrc,
+    subjectFit,
+  ])
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    const orig = origSubjectRef.current
-    if (!dimensions || !canvas || !orig) return
-    canvas.width = dimensions.width
-    canvas.height = dimensions.height
-    const ctx = canvas.getContext("2d")
-    if (!ctx) return
-    ctx.clearRect(0, 0, dimensions.width, dimensions.height)
-    ctx.drawImage(orig, 0, 0)
-  }, [dimensions])
+    if (!dimensions || !canvasRef.current || !origSubjectRef.current) return
+    canvasRef.current.width = dimensions.width
+    canvasRef.current.height = dimensions.height
+    redrawLayer("subject")
+    if (shadowCanvasRef.current && origShadowRef.current) {
+      shadowCanvasRef.current.width = dimensions.width
+      shadowCanvasRef.current.height = dimensions.height
+      redrawLayer("shadow")
+    }
+  }, [dimensions, redrawLayer])
 
   useEffect(() => {
     const container = viewportRef.current
@@ -476,9 +554,10 @@ export function SubjectEraserDialog({
     }
     if (event.button !== 0 || isLoading || isApplying) return
     const pt = getScaledPoint(event)
-    const canvas = canvasRef.current
-    const orig = origSubjectRef.current
-    if (!pt || !canvas || !orig) return
+    const targetCanvas =
+      editTarget === "shadow" ? shadowCanvasRef.current : canvasRef.current
+    const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
+    if (!pt || !targetCanvas || !orig) return
 
     event.currentTarget.setPointerCapture(event.pointerId)
 
@@ -488,9 +567,10 @@ export function SubjectEraserDialog({
       points: [pt],
     }
     activeStrokeRef.current = stroke
-    const ctx = canvas.getContext("2d")
+    const ctx = targetCanvas.getContext("2d")
     if (ctx) {
-      paintStroke(ctx, restoreSourceRef.current ?? orig, stroke)
+      const restoreSrc = editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+      paintStroke(ctx, restoreSrc, stroke)
     }
   }
 
@@ -507,15 +587,17 @@ export function SubjectEraserDialog({
     const active = activeStrokeRef.current
     if (!active) return
     const pt = getScaledPoint(event)
-    const canvas = canvasRef.current
-    const orig = origSubjectRef.current
-    if (!pt || !canvas || !orig) return
+    const targetCanvas =
+      editTarget === "shadow" ? shadowCanvasRef.current : canvasRef.current
+    const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
+    if (!pt || !targetCanvas || !orig) return
 
     const prev = active.points[active.points.length - 1]
     active.points.push(pt)
-    const ctx = canvas.getContext("2d")
+    const ctx = targetCanvas.getContext("2d")
     if (ctx) {
-      paintStroke(ctx, restoreSourceRef.current ?? orig, {
+      const restoreSrc = editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+      paintStroke(ctx, restoreSrc, {
         mode: active.mode,
         size: active.size,
         points: [prev, pt],
@@ -531,38 +613,45 @@ export function SubjectEraserDialog({
     const active = activeStrokeRef.current
     if (!active) return
     activeStrokeRef.current = null
-    strokesRef.current.push(active)
-    redoStackRef.current = []
-    setStrokeCount(strokesRef.current.length)
-    setRedoCount(0)
+    if (editTarget === "shadow") {
+      shadowStrokesRef.current.push(active)
+      shadowRedoStackRef.current = []
+    } else {
+      strokesRef.current.push(active)
+      redoStackRef.current = []
+    }
+    syncCounts(editTarget)
   }
 
   const handleUndo = useCallback(() => {
-    const popped = strokesRef.current.pop()
+    const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
+    const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
+    const popped = strokes.pop()
     if (!popped) return
-    redoStackRef.current.push(popped)
-    setStrokeCount(strokesRef.current.length)
-    setRedoCount(redoStackRef.current.length)
-    redrawAll()
-  }, [redrawAll])
+    redos.push(popped)
+    syncCounts(editTarget)
+    redrawLayer(editTarget)
+  }, [editTarget, redrawLayer, syncCounts])
 
   const handleRedo = useCallback(() => {
-    const restored = redoStackRef.current.pop()
+    const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
+    const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
+    const restored = redos.pop()
     if (!restored) return
-    strokesRef.current.push(restored)
-    setStrokeCount(strokesRef.current.length)
-    setRedoCount(redoStackRef.current.length)
-    redrawAll()
-  }, [redrawAll])
+    strokes.push(restored)
+    syncCounts(editTarget)
+    redrawLayer(editTarget)
+  }, [editTarget, redrawLayer, syncCounts])
 
   const handleReset = useCallback(() => {
-    if (strokesRef.current.length === 0 && redoStackRef.current.length === 0) return
-    strokesRef.current = []
-    redoStackRef.current = []
-    setStrokeCount(0)
-    setRedoCount(0)
-    redrawAll()
-  }, [redrawAll])
+    const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
+    const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
+    if (strokes.length === 0 && redos.length === 0) return
+    strokes.length = 0
+    redos.length = 0
+    syncCounts(editTarget)
+    redrawLayer(editTarget)
+  }, [editTarget, redrawLayer, syncCounts])
 
   const handleApply = async () => {
     const canvas = canvasRef.current
@@ -578,12 +667,37 @@ export function SubjectEraserDialog({
         )
       })
 
+      const subjectLayerSrc = await blobToDataUrl(subjectBlob)
+      if (cutoutOnly) {
+        onApply({ subjectLayerSrc, compositedSrc: subjectLayerSrc })
+        return
+      }
+
+      let nextShadowLayerSrc: string | undefined
+      const shadowCanvas = shadowCanvasRef.current
+      if (shadowCanvas && origShadowRef.current) {
+        const shadowBlob = await new Promise<Blob>((resolve, reject) => {
+          shadowCanvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("Failed to export shadow layer."))),
+            "image/png"
+          )
+        })
+        nextShadowLayerSrc = await blobToDataUrl(shadowBlob)
+      }
+
       const compCanvas = document.createElement("canvas")
       compCanvas.width = bgBitmap.width
       compCanvas.height = bgBitmap.height
       const compCtx = compCanvas.getContext("2d")
       if (!compCtx) throw new Error("Canvas context unavailable.")
       compCtx.drawImage(bgBitmap, 0, 0, compCanvas.width, compCanvas.height)
+      if (shadowCanvas && origShadowRef.current && showShadow && shadowOpacity > 0) {
+        compCtx.save()
+        compCtx.globalCompositeOperation = "multiply"
+        compCtx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
+        compCtx.drawImage(shadowCanvas, 0, 0, compCanvas.width, compCanvas.height)
+        compCtx.restore()
+      }
       compCtx.drawImage(canvas, 0, 0, compCanvas.width, compCanvas.height)
 
       const compBlob = await new Promise<Blob>((resolve, reject) => {
@@ -594,12 +708,12 @@ export function SubjectEraserDialog({
         )
       })
 
-      const [subjectLayerSrc, compositedSrc] = await Promise.all([
-        blobToDataUrl(subjectBlob),
-        blobToDataUrl(compBlob),
-      ])
-
-      onApply({ subjectLayerSrc, compositedSrc })
+      const compositedSrc = await blobToDataUrl(compBlob)
+      onApply({
+        subjectLayerSrc,
+        shadowLayerSrc: nextShadowLayerSrc,
+        compositedSrc,
+      })
     } finally {
       setIsApplying(false)
     }
@@ -619,6 +733,34 @@ export function SubjectEraserDialog({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {shadowSrc && !cutoutOnly && (
+            <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+              {(
+                [
+                  { id: "subject", label: "Subject" },
+                  { id: "shadow", label: "Shadow" },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    setEditTarget(t.id)
+                    syncCounts(t.id)
+                  }}
+                  className={cn(
+                    "rounded px-2.5 py-1 text-xs font-medium transition",
+                    editTarget === t.id
+                      ? "bg-primary text-primary-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
             <button
               type="button"
@@ -747,6 +889,25 @@ export function SubjectEraserDialog({
               {showSubject ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
               Subj
             </button>
+            {shadowSrc && !cutoutOnly && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur()
+                  setShowShadow((v) => !v)
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition",
+                  showShadow
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                title={showShadow ? "Hide Shadow layer" : "Show Shadow layer"}
+              >
+                {showShadow ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
+                Shad
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
@@ -885,6 +1046,16 @@ export function SubjectEraserDialog({
               style={{ opacity: showBg ? 1 : 0 }}
               className="pointer-events-none h-full w-full select-none object-contain"
             />
+            {shadowSrc && !cutoutOnly && (
+              <canvas
+                ref={shadowCanvasRef}
+                style={{
+                  opacity: showShadow ? shadowOpacity / 100 : 0,
+                  mixBlendMode: "multiply",
+                }}
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              />
+            )}
             <canvas
               ref={canvasRef}
               onContextMenu={(e) => e.preventDefault()}

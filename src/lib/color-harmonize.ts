@@ -320,6 +320,117 @@ function samplePairImageData(
 }
 
 /**
+ * Aligns a Clean Empty Plate BG back to the Original photo's architecture (stairs, doors, walls)
+ * using illumination-invariant edge-gradient correlation outside the subject mask,
+ * eliminating AI zoom/shift drift so standing/sitting subjects stay planted on steps & floors.
+ */
+function alignCleanPlateToOriginal(
+  origBitmap: ImageBitmap,
+  bgBitmap: ImageBitmap,
+  fgData: Uint8ClampedArray,
+  sw: number,
+  sh: number
+): ForegroundFit | null {
+  const w = Math.min(160, sw)
+  const h = Math.max(32, Math.round((sh / sw) * w))
+  const c = new OffscreenCanvas(w, h)
+  const ctx = c.getContext("2d")
+  if (!ctx) return null
+
+  ctx.drawImage(origBitmap, 0, 0, w, h)
+  const oPx = ctx.getImageData(0, 0, w, h).data
+  ctx.clearRect(0, 0, w, h)
+  ctx.drawImage(bgBitmap, 0, 0, w, h)
+  const bPx = ctx.getImageData(0, 0, w, h).data
+  c.width = 0
+  c.height = 0
+
+  const n = w * h
+  const oEdge = new Float32Array(n)
+  const bEdge = new Float32Array(n)
+  const mask = new Uint8Array(n)
+
+  for (let y = 1; y < h - 1; y += 1) {
+    const sy = Math.min(sh - 1, Math.floor((y / h) * sh))
+    for (let x = 1; x < w - 1; x += 1) {
+      const sx = Math.min(sw - 1, Math.floor((x / w) * sw))
+      const i = y * w + x
+      if (fgData[(sy * sw + sx) * 4 + 3] >= 30) {
+        mask[i] = 1
+        continue
+      }
+      const l = (px: Uint8ClampedArray, k: number) =>
+        0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2]
+      const idx = i * 4
+      const ogx = l(oPx, idx + 4) - l(oPx, idx - 4)
+      const ogy = l(oPx, idx + w * 4) - l(oPx, idx - w * 4)
+      const bgx = l(bPx, idx + 4) - l(bPx, idx - 4)
+      const bgy = l(bPx, idx + w * 4) - l(bPx, idx - w * 4)
+      oEdge[i] = Math.min(80, Math.hypot(ogx, ogy))
+      bEdge[i] = Math.min(80, Math.hypot(bgx, bgy))
+    }
+  }
+
+  const cx = w / 2
+  const cy = h / 2
+  const score = (s: number, dx: number, dy: number): number => {
+    let dot = 0
+    let normO = 0
+    let normB = 0
+    for (let y = 6; y < h - 6; y += 2) {
+      for (let x = 6; x < w - 6; x += 2) {
+        const i = y * w + x
+        if (mask[i] === 1) continue
+        const bx = Math.round(cx + (x - cx - dx) / s)
+        const by = Math.round(cy + (y - cy - dy) / s)
+        if (bx < 1 || bx >= w - 1 || by < 1 || by >= h - 1) continue
+        const bi = by * w + bx
+        if (mask[bi] === 1) continue
+        const ov = oEdge[i]
+        const bv = bEdge[bi]
+        dot += ov * bv
+        normO += ov * ov
+        normB += bv * bv
+      }
+    }
+    const denom = Math.sqrt(normO * normB)
+    return denom > 1 ? dot / denom : 0
+  }
+
+  const baseScore = score(1, 0, 0)
+  let best = { s: 1, dx: 0, dy: 0, val: baseScore }
+  const maxShift = Math.max(6, Math.round(w * 0.06))
+  for (const s of [0.94, 0.96, 0.98, 1, 1.02, 1.04, 1.06, 1.08]) {
+    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+      for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+        const v = score(s, dx, dy)
+        if (v > best.val) best = { s, dx, dy, val: v }
+      }
+    }
+  }
+  const bs = best.s
+  const bdx = best.dx
+  const bdy = best.dy
+  for (const s of [bs - 0.01, bs, bs + 0.01]) {
+    for (let dy = bdy - 1; dy <= bdy + 1; dy += 1) {
+      for (let dx = bdx - 1; dx <= bdx + 1; dx += 1) {
+        const v = score(s, dx, dy)
+        if (v > best.val) best = { s, dx, dy, val: v }
+      }
+    }
+  }
+
+  if (best.val < baseScore + 0.025) return null
+  return {
+    scale: best.s,
+    shiftXRatio: best.dx / w,
+    shiftYRatio: best.dy / h,
+    anchorXRatio: 0.5,
+    anchorYRatio: 0.5,
+  }
+}
+
+/**
  * Harmonizes a transparent subject cutout to match the color & luminance
  * distribution of the background image, applies subtle edge light-wrap,
  * and returns updated subject & composited data URLs.
@@ -328,16 +439,17 @@ export async function harmonizeSubjectWithBackground(
   subjectSrc: string,
   backgroundSrc: string,
   strength = 0.55,
-  options?: { cleanPlate?: boolean }
+  options?: { cleanPlate?: boolean; originalSrc?: string }
 ): Promise<{
   subjectLayerSrc: string
   compositedSrc: string
   backgroundLayerSrc: string
   subjectFit: ForegroundFit | null
 }> {
-  const [fgBitmap, bgBitmap] = await Promise.all([
+  const [fgBitmap, bgBitmap, origBitmap] = await Promise.all([
     loadImageBitmap(subjectSrc),
     loadImageBitmap(backgroundSrc),
+    options?.originalSrc ? loadImageBitmap(options.originalSrc).catch(() => null) : Promise.resolve(null),
   ])
 
   let fgCanvas: OffscreenCanvas | null = null
@@ -349,7 +461,9 @@ export async function harmonizeSubjectWithBackground(
     const { fgData, bgData, sw, sh } = samplePairImageData(fgBitmap, bgBitmap)
     const { fgStats, targetStats } = computeRegionLabStats(fgData, bgData)
     let bgFit: ForegroundFit | null = null
-    if (!options?.cleanPlate) {
+    if (options?.cleanPlate && origBitmap) {
+      bgFit = alignCleanPlateToOriginal(origBitmap, bgBitmap, fgData, sw, sh)
+    } else if (!options?.cleanPlate) {
       try {
         const bgBlobForMask = await (await fetch(backgroundSrc)).blob()
         const aiMask = await computeSubjectSilhouette(bgBlobForMask)
@@ -358,6 +472,7 @@ export async function harmonizeSubjectWithBackground(
         // If silhouette model is unavailable, draw AI background at 1:1.
       }
     }
+    if (origBitmap) origBitmap.close()
 
     const w = fgBitmap.width
     const h = fgBitmap.height

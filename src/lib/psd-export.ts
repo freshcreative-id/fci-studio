@@ -4,7 +4,9 @@ import { loadImageBitmap } from "@/lib/utils"
 async function loadImageToCanvas(
   src: string,
   width?: number,
-  height?: number
+  height?: number,
+  offsetX = 0,
+  offsetY = 0
 ): Promise<HTMLCanvasElement> {
   const bitmap = await loadImageBitmap(src)
   try {
@@ -15,7 +17,7 @@ async function loadImageToCanvas(
     canvas.height = h
     const ctx = canvas.getContext("2d")
     if (!ctx) throw new Error("Canvas 2D context unavailable.")
-    ctx.drawImage(bitmap, 0, 0, w, h)
+    ctx.drawImage(bitmap, offsetX, offsetY, w, h)
     return canvas
   } finally {
     bitmap.close()
@@ -30,6 +32,10 @@ export async function exportResultAsPsd({
   shadowLayerSrc,
   shadowOpacity = 100,
   shadowEnabled = true,
+  shadowOffsetX = 0,
+  shadowOffsetY = 0,
+  subjectOffsetX = 0,
+  subjectOffsetY = 0,
   fileName,
   onSaveBlob,
 }: {
@@ -40,12 +46,20 @@ export async function exportResultAsPsd({
   shadowLayerSrc?: string
   shadowOpacity?: number
   shadowEnabled?: boolean
+  shadowOffsetX?: number
+  shadowOffsetY?: number
+  subjectOffsetX?: number
+  subjectOffsetY?: number
   fileName: string
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
   const hasLayers = Boolean(backgroundLayerSrc && subjectLayerSrc)
   const bgCanvas = await loadImageToCanvas(hasLayers ? backgroundLayerSrc! : src)
   const { width, height } = bgCanvas
+  const shDx = Math.round((shadowOffsetX / 100) * width)
+  const shDy = Math.round((shadowOffsetY / 100) * height)
+  const fgDx = Math.round((subjectOffsetX / 100) * width)
+  const fgDy = Math.round((subjectOffsetY / 100) * height)
 
   const originalLayer = originalLayerSrc
     ? [
@@ -64,7 +78,7 @@ export async function exportResultAsPsd({
           ? [
               {
                 name: "Shadow",
-                canvas: await loadImageToCanvas(shadowLayerSrc, width, height),
+                canvas: await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy),
                 blendMode: "multiply" as const,
                 opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
                 hidden: !shadowEnabled,
@@ -73,7 +87,7 @@ export async function exportResultAsPsd({
           : []),
         {
           name: "Subject",
-          canvas: await loadImageToCanvas(subjectLayerSrc!, width, height),
+          canvas: await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy),
         },
       ]
     : [...originalLayer, { name: "Result", canvas: bgCanvas }]

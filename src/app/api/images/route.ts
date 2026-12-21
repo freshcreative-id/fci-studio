@@ -246,7 +246,10 @@ export async function POST(request: Request) {
     }
 
     if (preserveSubject && editImages.length > 0) {
-      effectivePrompt = `${effectivePrompt}\n\nCLEAN EMPTY PLATE (BACKGROUND ONLY): Keep Image 1's exact background architecture, walls, pillars, floor tiles/perspective, horizon line, camera distance, camera angle, and canvas framing 100% identical—do NOT zoom, pan, or shift perspective. COMPLETELY REMOVE all people from the scene and seamlessly reconstruct the empty wall, floor, and background behind where they stood. Output an empty background plate with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows (the original subject and shadow will be composited separately).`
+      effectivePrompt =
+        "CAMERA & ARCHITECTURE PIXEL-LOCK (HIGHEST PRIORITY): Keep Image 1's exact camera angle, focal length, zoom level, horizon line, stair/floor step heights, and door/wall/pillar positions 100% pixel-aligned at the exact same X/Y coordinates as Image 1. Do NOT zoom out, zoom in, tilt, crop, or shift the stairs, floor, or door frames even slightly—even if a style reference (Image 2) has wider or different framing.\n\n" +
+        `${effectivePrompt}\n\n` +
+        "CLEAN EMPTY PLATE (BACKGROUND ONLY): COMPLETELY REMOVE all people from Image 1 and seamlessly reconstruct the empty wall, stairs, floor, and background behind where they stood, keeping the surrounding floor/stairs/door lines at their exact original pixel positions. Output an empty scene with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows."
     }
 
     let payload: unknown

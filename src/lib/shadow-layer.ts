@@ -17,10 +17,13 @@ export type ShadowSettings = {
   mode: ShadowMode
   opacity: number // 0..100
   directionDeg: number // -60..60 (used in "cast" mode)
-  blur: number // 4..40 px (relative to 1024px height)
+  blur: number // 2..40 px (relative to 1024px height)
   wallReach?: number // 0..100 ("cast" mode): how far to the side the shadow climbs onto a wall, 0 = floor only
   depth?: number // floor foreshortening of the cast shadow (auto-fitted)
   autoFit?: boolean // auto-fit direction / wall reach / depth to the real shadow in the original photo
+  offsetX?: number // -15..15 (% of canvas width)
+  offsetY?: number // -15..15 (% of canvas height)
+  widthPct?: number // 60..140 (% horizontal width around subject center)
 }
 
 export const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
@@ -29,6 +32,9 @@ export const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
   opacity: 100,
   directionDeg: 22,
   blur: 2,
+  offsetX: 0,
+  offsetY: 0,
+  widthPct: 100,
 }
 
 type SceneLightingInfo = {
@@ -784,14 +790,15 @@ function buildContactShadowMask(
   const data = sCtx.getImageData(0, 0, g.sw, g.sh).data
   const img = new Uint8ClampedArray(g.sw * g.sh * 4)
   const [sr, sg, sb] = shadowRgb
-  const footBandTop = Math.max(g.minY, Math.floor(g.maxY - g.subjH * 0.12))
-  const coreThick = Math.max(2, Math.round(g.sh * 0.005))
-  const softThick = Math.max(6, Math.round(g.sh * 0.016))
+  const groundBandTop = Math.max(g.minY, g.maxY - Math.max(4, Math.round(g.subjH * 0.035)))
+  const coreThick = Math.max(1, Math.round(g.sh * 0.0025))
+  const softThick = Math.max(3, Math.round(g.sh * 0.008))
+  const maxAlpha = 185
 
   for (let x = 0; x < g.sw; x += 1) {
-    // Detect every bottom-facing shoe/heel edge in the lower 12% band (not just the single lowest pixel)
-    // so the recessed pocket under shoe arches & between staggered boots gets natural ambient occlusion.
-    for (let y = g.maxY; y >= footBandTop; y -= 1) {
+    // Only add contact AO on the true ground-touching base (bottom 3.5%, e.g. shoes/hem),
+    // never under raised hands/palms resting on steps or benches.
+    for (let y = g.maxY; y >= groundBandTop; y -= 1) {
       const aHere = data[(y * g.sw + x) * 4 + 3]
       const aBelow = y + 1 < g.sh ? data[((y + 1) * g.sw + x) * 4 + 3] : 0
       if (aHere < 80 || aBelow >= 80) continue
@@ -802,9 +809,9 @@ function buildContactShadowMask(
         const d = sy - y
         const a =
           d <= coreThick
-            ? 215
+            ? maxAlpha
             : Math.round(
-                215 * Math.max(0, 1 - (d - coreThick) / Math.max(1, softThick - coreThick)) * 0.65
+                maxAlpha * Math.max(0, 1 - (d - coreThick) / Math.max(1, softThick - coreThick)) * 0.55
               )
         if (a <= 4) continue
         const p = (sy * g.sw + x) * 4
@@ -954,7 +961,7 @@ function drawContactShadow(
  */
 export async function renderCastShadowFast(
   subjectSrc: string,
-  s: { directionDeg: number; wallReach?: number; depth?: number; blur: number },
+  s: { directionDeg: number; wallReach?: number; depth?: number; blur: number; widthPct?: number },
   quality: "preview" | "full" = "preview"
 ): Promise<string | null> {
   const c = castCache.get(subjectSrc)
@@ -966,6 +973,13 @@ export async function renderCastShadowFast(
   const out = new OffscreenCanvas(geom.sw, geom.sh)
   const ctx = out.getContext("2d")
   if (!ctx) return null
+  const scaleX = (s.widthPct ?? 100) / 100
+  if (Math.abs(scaleX - 1) > 1e-3) {
+    ctx.save()
+    ctx.translate(geom.centerX, 0)
+    ctx.scale(scaleX, 1)
+    ctx.translate(-geom.centerX, 0)
+  }
   const cast = buildCastShadowCanvas(
     sil,
     geom,
@@ -978,6 +992,9 @@ export async function renderCastShadowFast(
   cast.width = 0
   cast.height = 0
   drawContactShadow(ctx, contactSil, blurPx)
+  if (Math.abs(scaleX - 1) > 1e-3) {
+    ctx.restore()
+  }
   const blob = await out.convertToBlob(
     quality === "preview"
       ? { type: "image/webp", quality: 0.78 }
@@ -1153,6 +1170,9 @@ export async function generateSubjectShadowLayer(
       wallReach: fitted?.wall ?? overrideSettings?.wallReach ?? 0,
       depth: fitted?.depth ?? overrideSettings?.depth ?? 0.36,
       autoFit: overrideSettings?.autoFit !== false,
+      offsetX: overrideSettings?.offsetX ?? 0,
+      offsetY: overrideSettings?.offsetY ?? 0,
+      widthPct: overrideSettings?.widthPct ?? 100,
     }
 
     const shadowBlob = await shadowCanvas.convertToBlob({ type: "image/png" })
@@ -1187,12 +1207,20 @@ export async function compositeLayeredResult({
   shadowSrc,
   shadowOpacity = 68,
   shadowEnabled = true,
+  shadowOffsetX = 0,
+  shadowOffsetY = 0,
+  subjectOffsetX = 0,
+  subjectOffsetY = 0,
 }: {
   backgroundSrc: string
   subjectSrc: string
   shadowSrc?: string
   shadowOpacity?: number
   shadowEnabled?: boolean
+  shadowOffsetX?: number
+  shadowOffsetY?: number
+  subjectOffsetX?: number
+  subjectOffsetY?: number
 }): Promise<string> {
   const [bgBitmap, fgBitmap, shBitmap] = await Promise.all([
     loadImageBitmap(backgroundSrc),
@@ -1212,13 +1240,17 @@ export async function compositeLayeredResult({
 
     ctx.drawImage(bgBitmap, 0, 0, w, h)
     if (shBitmap && shadowEnabled && shadowOpacity > 0) {
+      const dx = Math.round((shadowOffsetX / 100) * w)
+      const dy = Math.round((shadowOffsetY / 100) * h)
       ctx.save()
       ctx.globalCompositeOperation = "multiply"
       ctx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
-      ctx.drawImage(shBitmap, 0, 0, w, h)
+      ctx.drawImage(shBitmap, dx, dy, w, h)
       ctx.restore()
     }
-    ctx.drawImage(fgBitmap, 0, 0, w, h)
+    const fgDx = Math.round((subjectOffsetX / 100) * w)
+    const fgDy = Math.round((subjectOffsetY / 100) * h)
+    ctx.drawImage(fgBitmap, fgDx, fgDy, w, h)
 
     const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
     return await blobToDataUrl(blob)

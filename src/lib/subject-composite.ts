@@ -11,29 +11,29 @@ function refineAlphaMask(src: Uint8Array, mw: number, mh: number): Uint8Array {
   const out = new Uint8Array(pixelCount)
   for (let i = 0; i < pixelCount; i += 1) {
     const a = src[i] ?? 0
-    if (a <= 45) {
+    if (a <= 14) {
       out[i] = 0
-    } else if (a >= 220) {
+    } else if (a >= 244) {
       out[i] = 255
     } else {
-      out[i] = Math.round(((a - 45) / (220 - 45)) * 255)
+      out[i] = Math.round(((a - 14) / (244 - 14)) * 255)
     }
   }
   return out
 }
 
 /**
- * Gently removes old background color spill from semi-transparent edge pixels
- * without eating into cheeks/ears or smearing nearby dark clothing.
+ * Photoshop-style edge color decontamination: removes old background color spill
+ * from semi-transparent hair & clothing fringes using nearest solid foreground pixels.
  */
 function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void {
-  const radius = 2
+  const radius = 3
   for (let y = 0; y < h; y += 1) {
     const rowOffset = y * w
     for (let x = 0; x < w; x += 1) {
       const idx = (rowOffset + x) * 4
       const a = data[idx + 3]
-      if (a === 0 || a >= 225) continue
+      if (a === 0 || a >= 242) continue
 
       let bestDistSq = 999
       let bestIdx = -1
@@ -47,7 +47,7 @@ function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void
         const nRow = ny * w
         for (let nx = xMin; nx <= xMax; nx += 1) {
           const nIdx = (nRow + nx) * 4
-          if (data[nIdx + 3] < 235) continue
+          if (data[nIdx + 3] < 245) continue
           const dx = nx - x
           const d2 = dx * dx + dy * dy
           if (d2 < bestDistSq) {
@@ -60,7 +60,7 @@ function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void
       }
 
       if (bestIdx !== -1) {
-        const weight = ((225 - a) / 225) * 0.55
+        const weight = ((242 - a) / 242) * 0.72
         const keep = 1 - weight
         data[idx] = (data[idx] * keep + data[bestIdx] * weight + 0.5) | 0
         data[idx + 1] = (data[idx + 1] * keep + data[bestIdx + 1] * weight + 0.5) | 0

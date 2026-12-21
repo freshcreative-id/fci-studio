@@ -82,8 +82,8 @@ async function fileExists(targetPath: string): Promise<boolean> {
 }
 
 async function ensureCutoutModel(): Promise<string> {
-  if (await fileExists(PRIMARY_MODEL_PATH)) return PRIMARY_MODEL_PATH
   if (await fileExists(PORTRAIT_FP16_PATH)) return PORTRAIT_FP16_PATH
+  if (await fileExists(PRIMARY_MODEL_PATH)) return PRIMARY_MODEL_PATH
   if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
   if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
   throw new Error(`Missing cutout ONNX model in ${MODELS_DIR}.`)
