@@ -85,7 +85,7 @@ async function inferSealedMask(bitmap: ImageBitmap): Promise<Uint8Array> {
   let inputCanvas: OffscreenCanvas | null = null
   try {
     inputCanvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
-    const inputCtx = inputCanvas.getContext("2d")
+    const inputCtx = inputCanvas.getContext("2d", { willReadFrequently: true })
     if (!inputCtx) throw new Error("Canvas 2D context unavailable.")
     inputCtx.imageSmoothingEnabled = true
     inputCtx.imageSmoothingQuality = "high"
@@ -165,7 +165,7 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     }
 
     smallMaskCanvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
-    const smallMaskCtx = smallMaskCanvas.getContext("2d")
+    const smallMaskCtx = smallMaskCanvas.getContext("2d", { willReadFrequently: true })
     if (!smallMaskCtx) throw new Error("Mask canvas context unavailable.")
     smallMaskCtx.putImageData(
       new ImageData(maskRgba, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
@@ -174,7 +174,7 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     )
 
     cutoutCanvas = new OffscreenCanvas(origWidth, origHeight)
-    const cutoutCtx = cutoutCanvas.getContext("2d")
+    const cutoutCtx = cutoutCanvas.getContext("2d", { willReadFrequently: true })
     if (!cutoutCtx) throw new Error("Cutout canvas context unavailable.")
     cutoutCtx.imageSmoothingEnabled = true
     cutoutCtx.imageSmoothingQuality = "high"
@@ -240,14 +240,14 @@ export async function prepareSubjectMaskEditPair(
     const eh = Math.max(64, Math.round(origBitmap.height * scale))
 
     imgCanvas = new OffscreenCanvas(ew, eh)
-    const imgCtx = imgCanvas.getContext("2d")
+    const imgCtx = imgCanvas.getContext("2d", { willReadFrequently: true })
     if (!imgCtx) throw new Error("Canvas 2D context unavailable.")
     imgCtx.imageSmoothingEnabled = true
     imgCtx.imageSmoothingQuality = "high"
     imgCtx.drawImage(origBitmap, 0, 0, ew, eh)
 
     maskCanvas = new OffscreenCanvas(ew, eh)
-    const maskCtx = maskCanvas.getContext("2d")
+    const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true })
     if (!maskCtx) throw new Error("Mask canvas context unavailable.")
     maskCtx.imageSmoothingEnabled = true
     maskCtx.imageSmoothingQuality = "high"

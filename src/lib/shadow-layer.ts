@@ -525,11 +525,11 @@ function extractDifferentialOriginalShadow(
   }
 
   const outCanvas = new OffscreenCanvas(sw, sh)
-  const outCtx = outCanvas.getContext("2d")
+  const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })
   if (!outCtx) return null
 
   const tmpCanvas = new OffscreenCanvas(sw, sh)
-  const tmpCtx = tmpCanvas.getContext("2d")
+  const tmpCtx = tmpCanvas.getContext("2d", { willReadFrequently: true })
   if (!tmpCtx) return null
   tmpCtx.putImageData(new ImageData(filledAlpha, sw, sh), 0, 0)
 
@@ -1038,7 +1038,7 @@ export async function generateSubjectShadowLayer(
     const sh = Math.max(64, Math.round(h * scale))
 
     silCanvas = new OffscreenCanvas(sw, sh)
-    const silCtx = silCanvas.getContext("2d")
+    const silCtx = silCanvas.getContext("2d", { willReadFrequently: true })
     if (!silCtx) throw new Error("Canvas 2D context unavailable.")
     silCtx.drawImage(fgBitmap, 0, 0, sw, sh)
     const silData = silCtx.getImageData(0, 0, sw, sh).data
@@ -1079,7 +1079,7 @@ export async function generateSubjectShadowLayer(
     const [sr, sg, sb] = lighting.shadowRgb
 
     shadowCanvas = new OffscreenCanvas(sw, sh)
-    const sCtx = shadowCanvas.getContext("2d")
+    const sCtx = shadowCanvas.getContext("2d", { willReadFrequently: true })
     if (!sCtx) throw new Error("Shadow canvas context unavailable.")
 
     const resolvedMode: ShadowMode = requestedMode
@@ -1100,7 +1100,7 @@ export async function generateSubjectShadowLayer(
 
     if (resolvedMode === "cast") {
       castCanvas = new OffscreenCanvas(sw, sh)
-      const cCtx = castCanvas.getContext("2d")
+      const cCtx = castCanvas.getContext("2d", { willReadFrequently: true })
       if (cCtx) {
         const geom: CastGeom = { sw, sh, minY, maxY, footY, centerX, subjH }
         let castDir = directionDeg
@@ -1198,8 +1198,105 @@ export async function generateSubjectShadowLayer(
   }
 }
 
+export type ExtraLayerBlendMode = "normal" | "multiply" | "screen" | "overlay"
+
+export type ExtraImageLayer = {
+  id: string
+  name: string
+  src: string
+  visible: boolean
+  opacity: number
+  blendMode: ExtraLayerBlendMode
+  placement: "below-subject" | "above-subject"
+  offsetX: number
+  offsetY: number
+  scale: number
+  brightness?: number
+  contrast?: number
+  saturation?: number
+  warmth?: number
+  kind?: "shadow" | "subject" | "background" | "image"
+  shadowSettings?: ShadowSettings
+}
+
+function drawExtraLayerOnCtx(
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+  bitmap: ImageBitmap,
+  layer: ExtraImageLayer,
+  w: number,
+  h: number
+) {
+  if (!layer.visible || layer.opacity <= 0) return
+  const scaleFactor = Math.max(0.2, Math.min(2, (layer.scale ?? 100) / 100))
+  const baseScale = Math.min(w / bitmap.width, h / bitmap.height)
+  const drawW = bitmap.width * baseScale * scaleFactor
+  const drawH = bitmap.height * baseScale * scaleFactor
+  const cx = w / 2 + (layer.offsetX / 100) * w
+  const cy = h / 2 + (layer.offsetY / 100) * h
+  const b = layer.brightness ?? 100
+  const c = layer.contrast ?? 100
+  const s = layer.saturation ?? 100
+  const wrm = layer.warmth ?? 0
+  ctx.save()
+  ctx.globalCompositeOperation =
+    layer.blendMode === "normal" ? "source-over" : layer.blendMode
+  ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity / 100))
+  if (b !== 100 || c !== 100 || s !== 100 || wrm !== 0) {
+    const parts = [`brightness(${b}%)`, `contrast(${c}%)`, `saturate(${s}%)`]
+    if (wrm > 0) parts.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)
+    if (wrm < 0) parts.push(`hue-rotate(${(wrm * 0.25).toFixed(1)}deg)`)
+    ctx.filter = parts.join(" ")
+  }
+  ctx.drawImage(bitmap, cx - drawW / 2, cy - drawH / 2, drawW, drawH)
+  ctx.restore()
+}
+
+export function resolveLayerOrder(
+  hasShadow: boolean,
+  extraLayers: ExtraImageLayer[] = [],
+  layerOrder?: string[]
+): string[] {
+  const defaultAbove = extraLayers
+    .filter((l) => l.placement !== "below-subject")
+    .map((l) => `extra:${l.id}`)
+    .reverse()
+  const defaultBelow = extraLayers
+    .filter((l) => l.placement === "below-subject")
+    .map((l) => `extra:${l.id}`)
+    .reverse()
+  const validIds = new Set<string>([
+    "subject",
+    ...(hasShadow ? ["shadow"] : []),
+    "background",
+    ...extraLayers.map((l) => `extra:${l.id}`),
+  ])
+  const defaults = [
+    ...defaultAbove,
+    "subject",
+    ...defaultBelow,
+    ...(hasShadow ? ["shadow"] : []),
+    "background",
+  ]
+  if (!layerOrder || layerOrder.length === 0) return defaults
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const id of layerOrder) {
+    if (validIds.has(id) && !seen.has(id)) {
+      seen.add(id)
+      result.push(id)
+    }
+  }
+  for (const id of defaults) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      result.push(id)
+    }
+  }
+  return result
+}
+
 /**
- * Composites Background -> Shadow (optical multiply) -> Subject into a single JPEG data URL.
+ * Composites Background -> Shadow (optical multiply) -> Subject (+ extraLayers) into a single JPEG data URL.
  */
 export async function compositeLayeredResult({
   backgroundSrc,
@@ -1207,25 +1304,35 @@ export async function compositeLayeredResult({
   shadowSrc,
   shadowOpacity = 68,
   shadowEnabled = true,
+  subjectEnabled = true,
+  backgroundEnabled = true,
   shadowOffsetX = 0,
   shadowOffsetY = 0,
   subjectOffsetX = 0,
   subjectOffsetY = 0,
+  extraLayers = [],
+  layerOrder,
 }: {
   backgroundSrc: string
   subjectSrc: string
   shadowSrc?: string
   shadowOpacity?: number
   shadowEnabled?: boolean
+  subjectEnabled?: boolean
+  backgroundEnabled?: boolean
   shadowOffsetX?: number
   shadowOffsetY?: number
   subjectOffsetX?: number
   subjectOffsetY?: number
+  extraLayers?: ExtraImageLayer[]
+  layerOrder?: string[]
 }): Promise<string> {
-  const [bgBitmap, fgBitmap, shBitmap] = await Promise.all([
+  const visibleExtras = extraLayers.filter((l) => l.visible && l.opacity > 0)
+  const [bgBitmap, fgBitmap, shBitmap, ...extraBitmaps] = await Promise.all([
     loadImageBitmap(backgroundSrc),
     loadImageBitmap(subjectSrc),
     shadowEnabled && shadowSrc ? loadImageBitmap(shadowSrc) : Promise.resolve(null),
+    ...visibleExtras.map((l) => loadImageBitmap(l.src).catch(() => null)),
   ])
 
   let canvas: OffscreenCanvas | null = null
@@ -1233,31 +1340,56 @@ export async function compositeLayeredResult({
     const w = fgBitmap.width
     const h = fgBitmap.height
     canvas = new OffscreenCanvas(w, h)
-    const ctx = canvas.getContext("2d")
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })
     if (!ctx) throw new Error("Canvas 2D context unavailable.")
     ctx.imageSmoothingEnabled = true
     ctx.imageSmoothingQuality = "high"
 
-    ctx.drawImage(bgBitmap, 0, 0, w, h)
-    if (shBitmap && shadowEnabled && shadowOpacity > 0) {
-      const dx = Math.round((shadowOffsetX / 100) * w)
-      const dy = Math.round((shadowOffsetY / 100) * h)
-      ctx.save()
-      ctx.globalCompositeOperation = "multiply"
-      ctx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
-      ctx.drawImage(shBitmap, dx, dy, w, h)
-      ctx.restore()
-    }
-    const fgDx = Math.round((subjectOffsetX / 100) * w)
-    const fgDy = Math.round((subjectOffsetY / 100) * h)
-    ctx.drawImage(fgBitmap, fgDx, fgDy, w, h)
+    const extraBitmapById = new Map<string, { layer: ExtraImageLayer; bitmap: ImageBitmap }>()
+    visibleExtras.forEach((layer, idx) => {
+      const bm = extraBitmaps[idx]
+      if (bm) extraBitmapById.set(`extra:${layer.id}`, { layer, bitmap: bm })
+    })
 
-    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
+    const bottomToTop = resolveLayerOrder(
+      Boolean(shBitmap && shadowEnabled && shadowOpacity > 0),
+      extraLayers,
+      layerOrder
+    ).reverse()
+
+    for (const id of bottomToTop) {
+      if (id === "background" && backgroundEnabled) {
+        ctx.drawImage(bgBitmap, 0, 0, w, h)
+      } else if (id === "shadow" && shBitmap && shadowEnabled && shadowOpacity > 0) {
+        const dx = Math.round((shadowOffsetX / 100) * w)
+        const dy = Math.round((shadowOffsetY / 100) * h)
+        ctx.save()
+        ctx.globalCompositeOperation = "multiply"
+        ctx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
+        ctx.drawImage(shBitmap, dx, dy, w, h)
+        ctx.restore()
+      } else if (id === "subject" && subjectEnabled) {
+        const fgDx = Math.round((subjectOffsetX / 100) * w)
+        const fgDy = Math.round((subjectOffsetY / 100) * h)
+        ctx.drawImage(fgBitmap, fgDx, fgDy, w, h)
+      } else if (id.startsWith("extra:")) {
+        const entry = extraBitmapById.get(id)
+        if (entry) drawExtraLayerOnCtx(ctx, entry.bitmap, entry.layer, w, h)
+      }
+    }
+
+    const blob = await canvas.convertToBlob({
+      type: backgroundEnabled ? "image/jpeg" : "image/png",
+      quality: 0.93,
+    })
     return await blobToDataUrl(blob)
   } finally {
     bgBitmap.close()
     fgBitmap.close()
     if (shBitmap) shBitmap.close()
+    for (const bm of extraBitmaps) {
+      if (bm) bm.close()
+    }
     if (canvas) {
       canvas.width = 0
       canvas.height = 0

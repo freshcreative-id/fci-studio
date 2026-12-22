@@ -478,7 +478,7 @@ export async function harmonizeSubjectWithBackground(
     const h = fgBitmap.height
 
     fgCanvas = new OffscreenCanvas(w, h)
-    const fgCtx = fgCanvas.getContext("2d")
+    const fgCtx = fgCanvas.getContext("2d", { willReadFrequently: true })
     if (!fgCtx) throw new Error("Canvas 2D context unavailable.")
     fgCtx.drawImage(fgBitmap, 0, 0, w, h)
     fgBitmap.close()
@@ -585,7 +585,7 @@ export async function harmonizeSubjectWithBackground(
     fgCtx.putImageData(imgData, 0, 0)
 
     compCanvas = new OffscreenCanvas(w, h)
-    const compCtx = compCanvas.getContext("2d")
+    const compCtx = compCanvas.getContext("2d", { willReadFrequently: true })
     if (!compCtx) throw new Error("Canvas 2D context unavailable.")
     compCtx.imageSmoothingEnabled = true
     compCtx.imageSmoothingQuality = "high"
@@ -631,7 +631,7 @@ export async function harmonizeSubjectWithBackground(
 
       if (coverScale > 1.0001 || Math.abs(cropX) > 0.5 || Math.abs(cropY) > 0.5) {
         alignedFgCanvas = new OffscreenCanvas(w, h)
-        const alignedCtx = alignedFgCanvas.getContext("2d")
+        const alignedCtx = alignedFgCanvas.getContext("2d", { willReadFrequently: true })
         if (alignedCtx) {
           alignedCtx.imageSmoothingEnabled = true
           alignedCtx.imageSmoothingQuality = "high"

@@ -22,11 +22,13 @@ import {
   Maximize2Icon,
   PaintbrushIcon,
   PlayIcon,
+  PlusIcon,
   RedoIcon,
   RotateCcwIcon,
   ScissorsIcon,
   SettingsIcon,
   SparklesIcon,
+  Trash2Icon,
   UndoIcon,
   WandSparklesIcon,
   XIcon,
@@ -58,10 +60,11 @@ const RegionEditor = dynamic(
   () => import("@/components/region-editor").then((m) => m.RegionEditor),
   { ssr: false }
 )
-const SubjectEraserDialog = dynamic(
-  () => import("@/components/subject-eraser-dialog").then((m) => m.SubjectEraserDialog),
-  { ssr: false }
-)
+import {
+  EdgeEraserToolbar,
+  type InlineEraserBinding,
+  useInlineEdgeEraser,
+} from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { LogButton } from "@/components/log-button"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
@@ -108,6 +111,9 @@ import {
   generateSubjectShadowLayer,
   hasCastShadowCache,
   renderCastShadowFast,
+  resolveLayerOrder,
+  type ExtraImageLayer,
+  type ExtraLayerBlendMode,
   type ShadowSettings,
 } from "@/lib/shadow-layer"
 import { getRegionEditCopy, type RegionEditAction } from "@/lib/region-edit"
@@ -690,6 +696,10 @@ type StudioResponse = {
     shadowSettings?: ShadowSettings
     subjectFit?: ForegroundFit | null
     subjectOffset?: { x: number; y: number }
+    extraLayers?: ExtraImageLayer[]
+    layerOrder?: string[]
+    subjectEnabled?: boolean
+    backgroundEnabled?: boolean
   })[]
   model: string
   outputFormat: string
@@ -705,6 +715,13 @@ type ShadowLiveJob = {
   settings: ShadowSettings
   historyKey: string
   imageIndex: number
+}
+
+let nextExtraLayerSeq = 1
+function createExtraLayerId() {
+  const id = `layer-${nextExtraLayerSeq}`
+  nextExtraLayerSeq += 1
+  return id
 }
 
 type UploadPreview = {
@@ -1029,6 +1046,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     index: number
   } | null>(null)
   const [isSubjectEraserOpen, setIsSubjectEraserOpen] = useState(false)
+  const [eraserInitialTarget, setEraserInitialTarget] = useState<"subject" | "shadow">("subject")
   const [isExtractingStyle, setIsExtractingStyle] = useState(false)
   const [rememberKey, setRememberKey] = useState(false)
   const [hasLoadedPreferences, setHasLoadedPreferences] = useState(false)
@@ -1055,9 +1073,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [outputFormat, setOutputFormat] = useState("png")
   const [background, setBackground] = useState("auto")
   const [preserveOriginalSubject, setPreserveOriginalSubject] = useState(false)
-  const [showSubjectLayer, setShowSubjectLayer] = useState(true)
-  const [showShadowLayer, setShowShadowLayer] = useState(true)
-  const [showBackgroundLayer, setShowBackgroundLayer] = useState(true)
   const [isUpdatingShadow, setIsUpdatingShadow] = useState(false)
   const [liveShadow, setLiveShadow] = useState<{
     subjectSrc: string
@@ -1135,7 +1150,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [canvasZoom, setCanvasZoom] = useState(1)
   const [sidebarTab, setSidebarTab] = useState<"photos" | "settings">("photos")
   const [rightPanelTab, setRightPanelTab] = useState<"prompt" | "adjust">("prompt")
-  const [adjustLayer, setAdjustLayer] = useState<"all" | "subject" | "background">("all")
+  const [adjustLayer, setAdjustLayer] = useState<
+    "all" | "subject" | "shadow" | "background" | `extra:${string}`
+  >("all")
+  const [liveExtraLayer, setLiveExtraLayer] = useState<{
+    historyKey: string
+    layer: ExtraImageLayer
+  } | null>(null)
+  const [draggingLayerId, setDraggingLayerId] = useState<string | null>(null)
+  const [dragOverLayerId, setDragOverLayerId] = useState<string | null>(null)
+  const addLayerInputRef = useRef<HTMLInputElement | null>(null)
   const [isPreparingLayers, setIsPreparingLayers] = useState(false)
   const [isApplyingAdjustments, setIsApplyingAdjustments] = useState(false)
   const [isHarmonizing, setIsHarmonizing] = useState(false)
@@ -1316,7 +1340,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     queueMicrotask(() => setRegionEditorTarget(null))
   }, [activeHistoryKey])
   const layerAdjustments = layerAdjustmentsByRefId[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
-  const activeAdjustments = layerAdjustments[adjustLayer]
+  const activeAdjustments =
+    adjustLayer === "shadow" || adjustLayer.startsWith("extra:")
+      ? layerAdjustments.all
+      : layerAdjustments[adjustLayer as "all" | "subject" | "background"]
   const allCssFilter = buildCssFilter(layerAdjustments.all, "fci-temp-all")
   const subjectCssFilter = buildCssFilter(layerAdjustments.subject, "fci-temp-subject")
   const backgroundCssFilter = buildCssFilter(layerAdjustments.background, "fci-temp-background")
@@ -2416,13 +2443,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }
 
-  async function handleSelectAdjustLayer(layer: "all" | "subject" | "background") {
+  async function handleSelectAdjustLayer(
+    layer: "all" | "subject" | "shadow" | "background" | `extra:${string}`
+  ) {
     if (
       layer === "all" ||
+      layer === "shadow" ||
+      layer.startsWith("extra:") ||
       result?.model === "ben2-cutout" ||
       (selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc)
     ) {
       setAdjustLayer(layer)
+      if (isInlineEraserActive) {
+        if (layer === "shadow") inlineEraser.setEditTarget("shadow")
+        else if (layer === "subject") inlineEraser.setEditTarget("subject")
+      }
       return
     }
     const subjectFile = activePreviewUpload?.file ?? selectedUploads[0]?.file
@@ -2458,6 +2493,348 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       toast.dismiss(toastId)
       setIsPreparingLayers(false)
     }
+  }
+
+  function updateSelectedImageLayersState(
+    updater: (img: StudioResponse["images"][number]) => Partial<StudioResponse["images"][number]>
+  ) {
+    if (!selectedImage || !result) return
+    setHistoryByRefId((current) => {
+      const entry = current[activeHistoryKey]
+      if (!entry) return current
+      const items = [...entry.items]
+      const active = items[entry.index]
+      if (!active || !active.images[selectedImageIndex]) return current
+      const nextImages = active.images.map((img, idx) =>
+        idx === selectedImageIndex ? { ...img, ...updater(img) } : img
+      )
+      items[entry.index] = { ...active, images: nextImages }
+      return { ...current, [activeHistoryKey]: { ...entry, items } }
+    })
+  }
+
+  function updateSelectedImageExtraLayers(
+    updater: (layers: ExtraImageLayer[]) => ExtraImageLayer[]
+  ) {
+    updateSelectedImageLayersState((img) => ({
+      extraLayers: updater(img.extraLayers ?? []),
+    }))
+  }
+
+  function insertLayerIdInOrder(
+    img: StudioResponse["images"][number],
+    newLayerId: string,
+    anchorLayerId?: string
+  ): string[] {
+    const order = resolveLayerOrder(
+      Boolean(img.shadowLayerSrc),
+      img.extraLayers ?? [],
+      img.layerOrder
+    )
+    const idx = anchorLayerId ? order.indexOf(anchorLayerId) : -1
+    if (idx >= 0) {
+      const next = [...order]
+      next.splice(idx, 0, newLayerId)
+      return next
+    }
+    return [newLayerId, ...order]
+  }
+
+  function handleReorderLayers(fromId: string, toId: string) {
+    if (!selectedImage || fromId === toId) return
+    updateSelectedImageLayersState((img) => {
+      const order = resolveLayerOrder(
+        Boolean(img.shadowLayerSrc),
+        img.extraLayers ?? [],
+        img.layerOrder
+      )
+      const fromIdx = order.indexOf(fromId)
+      const toIdx = order.indexOf(toId)
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return {}
+      const next = [...order]
+      const [moved] = next.splice(fromIdx, 1)
+      next.splice(toIdx, 0, moved)
+      return { layerOrder: next }
+    })
+  }
+
+  async function handleAddExtraLayer(file: File) {
+    if (!selectedImage) return
+    try {
+      const src = await blobToDataUrl(file)
+      const id = createExtraLayerId()
+      const baseName = file.name.replace(/\.[^.]+$/, "").slice(0, 22) || "Layer"
+      const newLayer: ExtraImageLayer = {
+        id,
+        name: baseName,
+        src,
+        visible: true,
+        opacity: 100,
+        blendMode: "normal",
+        placement: "above-subject",
+        offsetX: 0,
+        offsetY: 0,
+        scale: 100,
+      }
+      updateSelectedImageLayersState((img) => {
+        const nextExtras = [...(img.extraLayers ?? []), newLayer]
+        return {
+          extraLayers: nextExtras,
+          layerOrder: insertLayerIdInOrder(
+            { ...img, extraLayers: nextExtras },
+            `extra:${id}`,
+            adjustLayer === "all" ? undefined : adjustLayer
+          ),
+        }
+      })
+      setAdjustLayer(`extra:${id}`)
+      toast.success(`Added layer "${baseName}"`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to add layer.")
+    }
+  }
+
+  function handleDuplicateActiveLayer() {
+    if (!selectedImage) return
+    const id = createExtraLayerId()
+    let newLayer: ExtraImageLayer | null = null
+
+    if (adjustLayer.startsWith("extra:")) {
+      const sourceId = adjustLayer.slice(6)
+      const source = (selectedImage.extraLayers ?? []).find((l) => l.id === sourceId)
+      if (source) {
+        newLayer = { ...source, id, name: `${source.name} Copy` }
+      }
+    } else if (adjustLayer === "shadow" && activeShadowPreviewSrc) {
+      newLayer = {
+        id,
+        name: "Shadow Copy",
+        src: activeShadowPreviewSrc,
+        visible: true,
+        opacity: activeShadowSettings.opacity,
+        blendMode: "multiply",
+        placement: "below-subject",
+        offsetX: activeShadowSettings.offsetX ?? 0,
+        offsetY: activeShadowSettings.offsetY ?? 0,
+        scale: 100,
+        kind: "shadow",
+        shadowSettings: { ...activeShadowSettings },
+      }
+    } else if (adjustLayer === "background" && selectedImage.backgroundLayerSrc) {
+      newLayer = {
+        id,
+        name: "Background Copy",
+        src: selectedImage.backgroundLayerSrc,
+        visible: true,
+        opacity: 100,
+        blendMode: "normal",
+        placement: "below-subject",
+        offsetX: 0,
+        offsetY: 0,
+        scale: 100,
+        kind: "background",
+      }
+    } else if (selectedImage.subjectLayerSrc) {
+      newLayer = {
+        id,
+        name: "Subject Copy",
+        src: selectedImage.subjectLayerSrc,
+        visible: true,
+        opacity: 100,
+        blendMode: "normal",
+        placement: "above-subject",
+        offsetX: activeSubjectOffset.x,
+        offsetY: activeSubjectOffset.y,
+        scale: 100,
+        kind: "subject",
+      }
+    }
+
+    if (!newLayer) return
+    updateSelectedImageLayersState((img) => {
+      const nextExtras = [...(img.extraLayers ?? []), newLayer]
+      return {
+        extraLayers: nextExtras,
+        layerOrder: insertLayerIdInOrder(
+          { ...img, extraLayers: nextExtras },
+          `extra:${id}`,
+          adjustLayer === "all" ? undefined : adjustLayer
+        ),
+      }
+    })
+    setAdjustLayer(`extra:${id}`)
+  }
+
+  function handleUpdateExtraLayer(
+    layerId: string,
+    patch: Partial<ExtraImageLayer>,
+    commit = false
+  ) {
+    const baseLayers = selectedImage?.extraLayers ?? []
+    const currentLayer =
+      liveExtraLayer &&
+      liveExtraLayer.historyKey === activeHistoryKey &&
+      liveExtraLayer.layer.id === layerId
+        ? liveExtraLayer.layer
+        : baseLayers.find((l) => l.id === layerId)
+    if (!currentLayer) return
+    const nextLayer: ExtraImageLayer = { ...currentLayer, ...patch }
+    if (!commit) {
+      setLiveExtraLayer({ historyKey: activeHistoryKey, layer: nextLayer })
+      return
+    }
+    setLiveExtraLayer(null)
+    updateSelectedImageExtraLayers((layers) =>
+      layers.map((l) => (l.id === layerId ? nextLayer : l))
+    )
+  }
+
+  async function handleUpdateExtraShadowLayer(
+    layerId: string,
+    patch: Partial<ShadowSettings>,
+    commit = false
+  ) {
+    const baseLayers = selectedImage?.extraLayers ?? []
+    const currentLayer =
+      liveExtraLayer &&
+      liveExtraLayer.historyKey === activeHistoryKey &&
+      liveExtraLayer.layer.id === layerId
+        ? liveExtraLayer.layer
+        : baseLayers.find((l) => l.id === layerId)
+    if (!currentLayer) return
+    const baseSettings = currentLayer.shadowSettings ?? {
+      ...DEFAULT_SHADOW_SETTINGS,
+      opacity: currentLayer.opacity,
+      offsetX: currentLayer.offsetX,
+      offsetY: currentLayer.offsetY,
+    }
+    const nextSettings: ShadowSettings = { ...baseSettings, ...patch }
+    const geomChanged =
+      patch.directionDeg !== undefined ||
+      patch.wallReach !== undefined ||
+      patch.depth !== undefined ||
+      patch.widthPct !== undefined ||
+      patch.blur !== undefined
+    const subjectSrc = selectedImage?.subjectLayerSrc
+
+    let nextSrc = currentLayer.src
+    if (geomChanged && subjectSrc && hasCastShadowCache(subjectSrc)) {
+      const rendered = await renderCastShadowFast(
+        subjectSrc,
+        nextSettings,
+        commit ? "full" : "preview"
+      )
+      if (rendered) nextSrc = rendered
+    }
+
+    const nextLayer: ExtraImageLayer = {
+      ...currentLayer,
+      src: nextSrc,
+      opacity: nextSettings.opacity,
+      offsetX: nextSettings.offsetX ?? 0,
+      offsetY: nextSettings.offsetY ?? 0,
+      shadowSettings: nextSettings,
+    }
+    if (!commit) {
+      setLiveExtraLayer({ historyKey: activeHistoryKey, layer: nextLayer })
+      return
+    }
+    setLiveExtraLayer(null)
+    updateSelectedImageExtraLayers((layers) =>
+      layers.map((l) => (l.id === layerId ? nextLayer : l))
+    )
+  }
+
+  function handleDeleteExtraLayer(layerId: string) {
+    if (liveExtraLayer?.layer.id === layerId) setLiveExtraLayer(null)
+    updateSelectedImageLayersState((img) => ({
+      extraLayers: (img.extraLayers ?? []).filter((l) => l.id !== layerId),
+      layerOrder: img.layerOrder?.filter((id) => id !== `extra:${layerId}`),
+    }))
+    if (adjustLayer === `extra:${layerId}`) {
+      setAdjustLayer("all")
+    }
+  }
+
+  function handleToggleLayerVisibility(layer: "subject" | "shadow" | "background") {
+    if (!selectedImage) return
+    if (layer === "subject") {
+      updateSelectedImageLayersState((img) => ({
+        subjectEnabled: img.subjectEnabled === false ? true : false,
+      }))
+      return
+    }
+    if (layer === "background") {
+      updateSelectedImageLayersState((img) => ({
+        backgroundEnabled: img.backgroundEnabled === false ? true : false,
+      }))
+      return
+    }
+    const nextEnabled = !(
+      liveShadow && liveShadow.subjectSrc === selectedImage.subjectLayerSrc
+        ? liveShadow.settings.enabled
+        : (selectedImage.shadowSettings?.enabled ?? true)
+    )
+    if (liveShadow && liveShadow.subjectSrc === selectedImage.subjectLayerSrc) {
+      setLiveShadow({
+        ...liveShadow,
+        settings: { ...liveShadow.settings, enabled: nextEnabled },
+      })
+    }
+    updateSelectedImageLayersState((img) => ({
+      shadowSettings: {
+        ...(img.shadowSettings ?? DEFAULT_SHADOW_SETTINGS),
+        enabled: nextEnabled,
+      },
+    }))
+  }
+
+  function handleSyncLayerVisibilityToAll() {
+    if (selectedUploads.length < 2) return
+    const subj = selectedImage?.subjectEnabled !== false
+    const bg = selectedImage?.backgroundEnabled !== false
+    const shad =
+      (liveShadow && liveShadow.subjectSrc === selectedImage?.subjectLayerSrc
+        ? liveShadow.settings.enabled
+        : selectedImage?.shadowSettings?.enabled) !== false
+    const targetIds = new Set(selectedUploads.map((u) => u.id))
+    let matchedCount = 0
+    for (const key of targetIds) {
+      const entry = historyByRefId[key]
+      const active = entry?.items[entry.index]
+      if (
+        active?.images.some(
+          (img) => img.subjectLayerSrc || img.backgroundLayerSrc || img.shadowLayerSrc
+        )
+      ) {
+        matchedCount += 1
+      }
+    }
+    setHistoryByRefId((current) => {
+      const next = { ...current }
+      for (const key of Object.keys(next)) {
+        if (!targetIds.has(key)) continue
+        const entry = next[key]
+        if (!entry || !entry.items[entry.index]) continue
+        const items = [...entry.items]
+        const active = items[entry.index]
+        const nextImages = active.images.map((img) => {
+          if (!img.subjectLayerSrc && !img.backgroundLayerSrc && !img.shadowLayerSrc) return img
+          return {
+            ...img,
+            subjectEnabled: subj,
+            backgroundEnabled: bg,
+            shadowSettings: img.shadowSettings
+              ? { ...img.shadowSettings, enabled: shad }
+              : { ...DEFAULT_SHADOW_SETTINGS, enabled: shad },
+          }
+        })
+        items[entry.index] = { ...active, images: nextImages }
+        next[key] = { ...entry, items }
+      }
+      return next
+    })
+    toast.success(`Synced layer visibility to ${Math.max(1, matchedCount)} photo(s)`)
   }
 
   const generatedBatchItems = useMemo(
@@ -2543,6 +2920,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       shadowLayerSrc?: string
       shadowSettings?: ShadowSettings
       subjectOffset?: { x: number; y: number }
+      extraLayers?: ExtraImageLayer[]
+      layerOrder?: string[]
+      subjectEnabled?: boolean
+      backgroundEnabled?: boolean
     },
     baseName: string,
     chosen: readonly ("jpeg" | "png" | "webp" | "psd")[],
@@ -2558,11 +2939,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               subjectSrc: image.subjectLayerSrc,
               shadowSrc: image.shadowLayerSrc,
               shadowOpacity: image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
-              shadowEnabled: (image.shadowSettings?.enabled ?? true) && showShadowLayer,
+              shadowEnabled: image.shadowSettings?.enabled ?? true,
+              subjectEnabled: image.subjectEnabled !== false,
+              backgroundEnabled: image.backgroundEnabled !== false,
               shadowOffsetX: image.shadowSettings?.offsetX ?? 0,
               shadowOffsetY: image.shadowSettings?.offsetY ?? 0,
               subjectOffsetX: image.subjectOffset?.x ?? 0,
               subjectOffsetY: image.subjectOffset?.y ?? 0,
+              extraLayers: image.extraLayers,
+              layerOrder: image.layerOrder,
             })
           : image.src
       const res = await fetch(rasterSrc)
@@ -2570,7 +2955,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" })
       try {
         const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-        const ctx = canvas.getContext("2d")
+        const ctx = canvas.getContext("2d", { willReadFrequently: true })
         if (ctx) {
           ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height)
           for (const fmt of rasterFormats) {
@@ -2595,11 +2980,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         subjectLayerSrc: image.subjectLayerSrc,
         shadowLayerSrc: image.shadowLayerSrc,
         shadowOpacity: image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
-        shadowEnabled: (image.shadowSettings?.enabled ?? true) && showShadowLayer,
+        shadowEnabled: image.shadowSettings?.enabled ?? true,
+        subjectEnabled: image.subjectEnabled !== false,
+        backgroundEnabled: image.backgroundEnabled !== false,
         shadowOffsetX: image.shadowSettings?.offsetX ?? 0,
         shadowOffsetY: image.shadowSettings?.offsetY ?? 0,
         subjectOffsetX: image.subjectOffset?.x ?? 0,
         subjectOffsetY: image.subjectOffset?.y ?? 0,
+        extraLayers: image.extraLayers,
+        layerOrder: image.layerOrder,
         fileName: `${baseName}.psd`,
         onSaveBlob: saveDirectoryHandle
           ? async (blob, name) => saveBlobToDestination(blob, name)
@@ -2801,6 +3190,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     liveShadow && liveShadow.subjectSrc === selectedImage?.subjectLayerSrc
       ? liveShadow.settings
       : (selectedImage?.shadowSettings ?? DEFAULT_SHADOW_SETTINGS)
+  const showSubjectLayer = selectedImage?.subjectEnabled !== false
+  const showShadowLayer = activeShadowSettings.enabled !== false
+  const showBackgroundLayer = selectedImage?.backgroundEnabled !== false
   const activeShadowPreviewSrc =
     liveShadow && liveShadow.subjectSrc === selectedImage?.subjectLayerSrc && liveShadow.previewSrc
       ? liveShadow.previewSrc
@@ -2809,8 +3201,39 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     liveSubjectOffset && liveSubjectOffset.subjectSrc === selectedImage?.subjectLayerSrc
       ? { x: liveSubjectOffset.x, y: liveSubjectOffset.y }
       : (selectedImage?.subjectOffset ?? { x: 0, y: 0 })
+  const activeExtraLayers = useMemo(() => {
+    const base = selectedImage?.extraLayers ?? []
+    if (!liveExtraLayer || liveExtraLayer.historyKey !== activeHistoryKey) return base
+    return base.map((l) => (l.id === liveExtraLayer.layer.id ? liveExtraLayer.layer : l))
+  }, [activeHistoryKey, liveExtraLayer, selectedImage?.extraLayers])
   const hasSubjectOffset =
     Math.abs(activeSubjectOffset.x) > 0.01 || Math.abs(activeSubjectOffset.y) > 0.01
+
+  const isInlineEraserActive = Boolean(
+    isSubjectEraserOpen &&
+      selectedImage?.subjectLayerSrc &&
+      (selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout")
+  )
+  const inlineEraser = useInlineEdgeEraser({
+    open: isInlineEraserActive,
+    backgroundSrc: selectedImage?.backgroundLayerSrc || selectedImage?.subjectLayerSrc,
+    subjectSrc: selectedImage?.subjectLayerSrc,
+    shadowSrc: activeShadowPreviewSrc,
+    shadowOpacity: activeShadowSettings.opacity,
+    shadowEnabled: showShadowLayer && activeShadowSettings.enabled,
+    shadowOffsetX: activeShadowSettings.offsetX ?? 0,
+    shadowOffsetY: activeShadowSettings.offsetY ?? 0,
+    subjectOffsetX: activeSubjectOffset.x,
+    subjectOffsetY: activeSubjectOffset.y,
+    originalSrc: activePreviewUpload?.url ?? selectedUploads[0]?.url,
+    subjectFit: selectedImage?.subjectFit,
+    cutoutOnly: result?.model === "ben2-cutout",
+    initialEditTarget: eraserInitialTarget,
+    pan: canvasPan,
+    onPanChange: setCanvasPan,
+    onApply: handleApplySubjectEraser,
+    onClose: () => setIsSubjectEraserOpen(false),
+  })
 
   // Pre-warm cast silhouette cache silently once per selected image so first slider drag is instant.
   useEffect(() => {
@@ -2956,10 +3379,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
     // 2. Slider release: fast local shadow commit + quiet debounced background bake (no UI spinner).
     if (!regenerateTexture && bakeComposite) {
+      const geomChanged =
+        patch.directionDeg !== undefined ||
+        patch.wallReach !== undefined ||
+        patch.depth !== undefined ||
+        patch.widthPct !== undefined ||
+        patch.blur !== undefined
       let nextShadowSrc =
         (liveShadow && liveShadow.subjectSrc === subjectSrc && liveShadow.previewSrc) ||
         selectedImage.shadowLayerSrc
-      if (hasCastShadowCache(subjectSrc)) {
+      if (geomChanged && hasCastShadowCache(subjectSrc)) {
         nextShadowSrc =
           (await renderCastShadowFast(subjectSrc, nextSettings, "full")) ?? nextShadowSrc
       }
@@ -3170,7 +3599,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let fgCanvas: OffscreenCanvas | null = null
     try {
       canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-      const ctx = canvas.getContext("2d")
+      const ctx = canvas.getContext("2d", { willReadFrequently: true })
       if (!ctx) return
       const drawVignette = (
         targetCtx: OffscreenCanvasRenderingContext2D,
@@ -3198,7 +3627,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           .filter(Boolean)
           .join(" ")
         bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-        const bgCtx = bgCanvas.getContext("2d")
+        const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true })
         if (bgCtx) {
           bgCtx.filter = bgFilter || "none"
           bgCtx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
@@ -3215,7 +3644,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           )
         }
         fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-        const fgCtx = fgCanvas.getContext("2d")
+        const fgCtx = fgCanvas.getContext("2d", { willReadFrequently: true })
         if (fgCtx) {
           fgCtx.filter = fgFilter || "none"
           fgCtx.drawImage(fgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
@@ -3336,11 +3765,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
     const expandedEditPrompt = expandSlashCommands(editPrompt).prompt
 
+    const prevLayeredImg = target.image as StudioResponse["images"][number]
+    const hasExistingLayers = Boolean(
+      prevLayeredImg.backgroundLayerSrc && prevLayeredImg.subjectLayerSrc
+    )
+
     // Only a crop around the lasso goes to the model (plus the whole photo, reduced, as a scene
     // reference); the result is tone matched and placed through the feathered selection.
     const session = await createFillSession({
       action,
-      baseSrc: target.image.src,
+      baseSrc: hasExistingLayers ? prevLayeredImg.backgroundLayerSrc! : target.image.src,
       maskBlob: mask,
       prompt: expandedEditPrompt,
       referenceFiles,
@@ -3402,8 +3836,39 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let finalSrc = regionSrc
     let backgroundLayerSrc: string | undefined
     let subjectLayerSrc: string | undefined
+    let shadowLayerSrc = prevLayeredImg.shadowLayerSrc
+    let shadowSettings = prevLayeredImg.shadowSettings
+    const subjectFit = prevLayeredImg.subjectFit
+    const subjectOffset = prevLayeredImg.subjectOffset
+    const extraLayers = prevLayeredImg.extraLayers
+    const layerOrder = prevLayeredImg.layerOrder
+    const subjectEnabled = prevLayeredImg.subjectEnabled
+    const backgroundEnabled = prevLayeredImg.backgroundEnabled
 
-    if (preserveOriginalSubject && subjectFile) {
+    if (hasExistingLayers) {
+      // Preserve existing Subject, manual Shadow, Extra layers, and visibility; only BG was edited.
+      backgroundLayerSrc = regionSrc
+      subjectLayerSrc = prevLayeredImg.subjectLayerSrc
+      try {
+        finalSrc = await compositeLayeredResult({
+          backgroundSrc: backgroundLayerSrc,
+          subjectSrc: subjectLayerSrc!,
+          shadowSrc: shadowLayerSrc,
+          shadowOpacity: shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
+          shadowEnabled: shadowSettings?.enabled ?? true,
+          subjectEnabled: subjectEnabled !== false,
+          backgroundEnabled: backgroundEnabled !== false,
+          shadowOffsetX: shadowSettings?.offsetX ?? 0,
+          shadowOffsetY: shadowSettings?.offsetY ?? 0,
+          subjectOffsetX: subjectOffset?.x ?? 0,
+          subjectOffsetY: subjectOffset?.y ?? 0,
+          extraLayers,
+          layerOrder,
+        })
+      } catch {
+        finalSrc = regionSrc
+      }
+    } else if (preserveOriginalSubject && subjectFile) {
       try {
         backgroundLayerSrc = finalSrc
         const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
@@ -3417,13 +3882,30 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       } catch {
         backgroundLayerSrc = undefined
         subjectLayerSrc = undefined
+        shadowLayerSrc = undefined
+        shadowSettings = undefined
       }
     }
 
     const editedResponse: StudioResponse = {
       endpoint: payload.endpoint || endpoint,
       generation: (result?.generation ?? 0) + 1,
-      images: [{ ...payload.images[0], src: finalSrc, backgroundLayerSrc, subjectLayerSrc }],
+      images: [
+        {
+          ...payload.images[0],
+          src: finalSrc,
+          backgroundLayerSrc,
+          subjectLayerSrc,
+          shadowLayerSrc,
+          shadowSettings,
+          subjectFit,
+          subjectOffset,
+          extraLayers,
+          layerOrder,
+          subjectEnabled,
+          backgroundEnabled,
+        },
+      ],
       model,
       outputFormat: "png",
       prompt: editPrompt,
@@ -4306,104 +4788,274 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             {rightPanelTab === "adjust" && (
               <div className="hidden flex-col gap-4 lg:flex">
                 <Section title="Adjust" hint="live preview">
-                  <div className="mb-3 flex flex-col gap-1.5">
-                    <div className="grid grid-cols-3 gap-1 rounded-lg border bg-background p-1">
-                      {(
-                        [
-                          { id: "all", label: "All" },
-                          { id: "subject", label: "Subject" },
-                          { id: "background", label: "Background" },
-                        ] as const
-                      ).map((layer) => {
-                        const hasLayers = Boolean(
-                          selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc
-                        )
-                        const canPrepareLayers = Boolean(
-                          selectedImage &&
-                            (activePreviewUpload?.file ?? selectedUploads[0]?.file)
-                        )
-                        const isLayerDisabled =
-                          layer.id !== "all" && ((!hasLayers && !canPrepareLayers) || isPreparingLayers)
-                        return (
-                          <button
-                            key={layer.id}
-                            type="button"
-                            disabled={isLayerDisabled}
-                            onClick={() => void handleSelectAdjustLayer(layer.id)}
-                            className={cn(
-                              "rounded-md px-2 py-1 text-xs font-medium transition",
-                              adjustLayer === layer.id
-                                ? "bg-primary text-primary-foreground shadow-sm"
-                                : "text-muted-foreground hover:text-foreground",
-                              isLayerDisabled && "cursor-not-allowed opacity-40"
-                            )}
-                          >
-                            {layer.label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                    {selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc ? (
-                      <div className="flex flex-col gap-2 pt-0.5">
-                        <div className={cn("grid gap-1.5", selectedImage.shadowLayerSrc ? "grid-cols-3" : "grid-cols-2")}>
-                          <button
-                            type="button"
-                            onClick={() => setShowSubjectLayer((v) => !v)}
-                            className={cn(
-                              "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
-                              showSubjectLayer
-                                ? "border-primary/40 bg-primary/10 text-foreground"
-                                : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
-                            )}
-                            title={showSubjectLayer ? "Hide Subject layer" : "Show Subject layer"}
-                          >
-                            {showSubjectLayer ? (
-                              <EyeIcon className="h-3.5 w-3.5" />
-                            ) : (
-                              <EyeOffIcon className="h-3.5 w-3.5" />
-                            )}
-                            <span>Subj: {showSubjectLayer ? "ON" : "OFF"}</span>
-                          </button>
-                          {selectedImage.shadowLayerSrc && (
-                            <button
-                              type="button"
-                              onClick={() => setShowShadowLayer((v) => !v)}
-                              className={cn(
-                                "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
-                                showShadowLayer
-                                  ? "border-primary/40 bg-primary/10 text-foreground"
-                                  : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
+                  <div className="mb-2 flex flex-col gap-1.5">
+                    {(() => {
+                      const hasLayers = Boolean(
+                        selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc
+                      )
+                      const canPrepareLayers = Boolean(
+                        selectedImage &&
+                          (activePreviewUpload?.file ?? selectedUploads[0]?.file)
+                      )
+                      const extraLayers = activeExtraLayers
+                      const extraById = new Map(extraLayers.map((l) => [`extra:${l.id}`, l]))
+                      type PsdRow = {
+                        id: "all" | "subject" | "shadow" | "background" | `extra:${string}`
+                        label: string
+                        badge?: string
+                        hasEye: boolean
+                        visible: boolean
+                        onToggleEye?: () => void
+                        onDelete?: () => void
+                        disabled: boolean
+                      }
+                      const rowById = (id: string): PsdRow | null => {
+                        if (id === "subject") {
+                          return {
+                            id: "subject",
+                            label: "Subject",
+                            hasEye: hasLayers,
+                            visible: showSubjectLayer,
+                            onToggleEye: () => handleToggleLayerVisibility("subject"),
+                            disabled: (!hasLayers && !canPrepareLayers) || isPreparingLayers,
+                          }
+                        }
+                        if (id === "shadow" && selectedImage?.shadowLayerSrc) {
+                          return {
+                            id: "shadow",
+                            label: "Shadow",
+                            hasEye: hasLayers,
+                            visible: showShadowLayer,
+                            onToggleEye: () => handleToggleLayerVisibility("shadow"),
+                            disabled: isPreparingLayers,
+                          }
+                        }
+                        if (id === "background") {
+                          return {
+                            id: "background",
+                            label: "Background",
+                            hasEye: hasLayers,
+                            visible: showBackgroundLayer,
+                            onToggleEye: () => handleToggleLayerVisibility("background"),
+                            disabled: (!hasLayers && !canPrepareLayers) || isPreparingLayers,
+                          }
+                        }
+                        if (id.startsWith("extra:")) {
+                          const l = extraById.get(id)
+                          if (!l) return null
+                          return {
+                            id: `extra:${l.id}`,
+                            label: l.name,
+                            badge:
+                              l.kind !== "shadow" && l.blendMode !== "normal"
+                                ? l.blendMode
+                                : undefined,
+                            hasEye: true,
+                            visible: l.visible,
+                            onToggleEye: () =>
+                              handleUpdateExtraLayer(l.id, { visible: !l.visible }, true),
+                            onDelete: () => handleDeleteExtraLayer(l.id),
+                            disabled: false,
+                          }
+                        }
+                        return null
+                      }
+                      const orderedLayerIds = resolveLayerOrder(
+                        Boolean(selectedImage?.shadowLayerSrc),
+                        extraLayers,
+                        selectedImage?.layerOrder
+                      )
+                      const psdLayers: PsdRow[] = [
+                        {
+                          id: "all",
+                          label: "All (Composite)",
+                          hasEye: false,
+                          visible: true,
+                          disabled: false,
+                        },
+                        ...orderedLayerIds
+                          .map(rowById)
+                          .filter((r): r is PsdRow => r !== null),
+                      ]
+                      const canDuplicate = Boolean(
+                        selectedImage &&
+                          (adjustLayer.startsWith("extra:") ||
+                            (adjustLayer === "shadow" && activeShadowPreviewSrc) ||
+                            (adjustLayer === "background" && selectedImage.backgroundLayerSrc) ||
+                            selectedImage.subjectLayerSrc)
+                      )
+                      return (
+                        <div className="flex flex-col gap-0.5 rounded-lg border bg-background/80 p-1">
+                          <div className="flex items-center justify-between px-1 pb-0.5">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                              Layers
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <input
+                                ref={addLayerInputRef}
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0]
+                                  e.target.value = ""
+                                  if (file) void handleAddExtraLayer(file)
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={!selectedImage}
+                                onClick={() => addLayerInputRef.current?.click()}
+                                title="Add image layer"
+                                className="inline-flex h-5 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 text-[10px] font-medium text-foreground transition hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                <PlusIcon className="h-2.5 w-2.5" />
+                                Add
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canDuplicate}
+                                onClick={handleDuplicateActiveLayer}
+                                title="Duplicate selected layer"
+                                className="inline-flex h-5 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 text-[10px] font-medium text-foreground transition hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                <CopyPlusIcon className="h-2.5 w-2.5" />
+                                Duplicate
+                              </button>
+                              {hasLayers && selectedUploads.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={handleSyncLayerVisibilityToAll}
+                                  title={`Apply layer ON/OFF to ${selectedUploads.length} ticked photos`}
+                                  className="inline-flex h-5 items-center rounded border border-border/60 bg-muted/40 px-1.5 text-[10px] font-medium text-foreground transition hover:bg-muted"
+                                >
+                                  Sync ({selectedUploads.length})
+                                </button>
                               )}
-                              title={showShadowLayer ? "Hide Shadow layer" : "Show Shadow layer"}
-                            >
-                              {showShadowLayer ? (
-                                <EyeIcon className="h-3.5 w-3.5" />
-                              ) : (
-                                <EyeOffIcon className="h-3.5 w-3.5" />
-                              )}
-                              <span>Shadow: {showShadowLayer ? "ON" : "OFF"}</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setShowBackgroundLayer((v) => !v)}
-                            className={cn(
-                              "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium transition",
-                              showBackgroundLayer
-                                ? "border-primary/40 bg-primary/10 text-foreground"
-                                : "border-border bg-muted/30 text-muted-foreground opacity-70 hover:opacity-100"
-                            )}
-                            title={showBackgroundLayer ? "Hide Background layer" : "Show Background layer"}
-                          >
-                            {showBackgroundLayer ? (
-                              <EyeIcon className="h-3.5 w-3.5" />
-                            ) : (
-                              <EyeOffIcon className="h-3.5 w-3.5" />
-                            )}
-                            <span>BG: {showBackgroundLayer ? "ON" : "OFF"}</span>
-                          </button>
+                            </div>
+                          </div>
+                          {psdLayers.map((layer) => {
+                            const isActive = adjustLayer === layer.id
+                            const isReorderable = layer.id !== "all" && !layer.disabled
+                            const isDragOver = dragOverLayerId === layer.id && draggingLayerId !== layer.id
+                            return (
+                              <div
+                                key={layer.id}
+                                role="button"
+                                tabIndex={layer.disabled ? -1 : 0}
+                                aria-disabled={layer.disabled}
+                                draggable={isReorderable}
+                                onDragStart={(e) => {
+                                  if (!isReorderable) return
+                                  setDraggingLayerId(layer.id)
+                                  e.dataTransfer.effectAllowed = "move"
+                                  e.dataTransfer.setData("text/plain", layer.id)
+                                }}
+                                onDragOver={(e) => {
+                                  if (!isReorderable || !draggingLayerId) return
+                                  e.preventDefault()
+                                  e.dataTransfer.dropEffect = "move"
+                                  if (dragOverLayerId !== layer.id) setDragOverLayerId(layer.id)
+                                }}
+                                onDragLeave={() => {
+                                  if (dragOverLayerId === layer.id) setDragOverLayerId(null)
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault()
+                                  const fromId = draggingLayerId || e.dataTransfer.getData("text/plain")
+                                  if (fromId && isReorderable) {
+                                    handleReorderLayers(fromId, layer.id)
+                                  }
+                                  setDraggingLayerId(null)
+                                  setDragOverLayerId(null)
+                                }}
+                                onDragEnd={() => {
+                                  setDraggingLayerId(null)
+                                  setDragOverLayerId(null)
+                                }}
+                                onClick={() => {
+                                  if (!layer.disabled) void handleSelectAdjustLayer(layer.id)
+                                }}
+                                onKeyDown={(e) => {
+                                  if (!layer.disabled && (e.key === "Enter" || e.key === " ")) {
+                                    e.preventDefault()
+                                    void handleSelectAdjustLayer(layer.id)
+                                  }
+                                }}
+                                className={cn(
+                                  "flex h-6.5 items-center gap-1.5 rounded-md px-1.5 text-[11px] transition select-none",
+                                  layer.disabled
+                                    ? "cursor-not-allowed opacity-40"
+                                    : isReorderable
+                                      ? "cursor-grab active:cursor-grabbing"
+                                      : "cursor-pointer",
+                                  isActive
+                                    ? "bg-primary/15 font-semibold text-foreground ring-1 ring-primary/50"
+                                    : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                                  layer.hasEye && !layer.visible && "opacity-55",
+                                  draggingLayerId === layer.id && "opacity-40",
+                                  isDragOver && "ring-1 ring-primary bg-primary/10"
+                                )}
+                              >
+                                {layer.hasEye && layer.onToggleEye ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      layer.onToggleEye?.()
+                                    }}
+                                    title={layer.visible ? `Hide ${layer.label}` : `Show ${layer.label}`}
+                                    className={cn(
+                                      "flex size-5 shrink-0 items-center justify-center rounded border transition",
+                                      layer.visible
+                                        ? "border-border/60 bg-background/70 text-foreground hover:bg-background"
+                                        : "border-transparent bg-transparent text-muted-foreground hover:bg-muted"
+                                    )}
+                                  >
+                                    {layer.visible ? (
+                                      <EyeIcon className="h-3 w-3" />
+                                    ) : (
+                                      <EyeOffIcon className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                ) : (
+                                  <span className="flex size-5 shrink-0 items-center justify-center text-[10px] text-muted-foreground">
+                                    ◆
+                                  </span>
+                                )}
+                                <span className="flex-1 truncate">{layer.label}</span>
+                                {layer.badge && (
+                                  <span className="rounded bg-muted px-1.5 py-0.5 text-[9.5px] font-medium capitalize text-muted-foreground">
+                                    {layer.badge}
+                                  </span>
+                                )}
+                                {layer.onDelete && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      layer.onDelete?.()
+                                    }}
+                                    title={`Delete ${layer.label}`}
+                                    className="flex size-4.5 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-destructive/15 hover:text-destructive"
+                                  >
+                                    <Trash2Icon className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          })}
                         </div>
-                        {selectedImage.shadowLayerSrc && showShadowLayer && (
+                      )
+                    })()}
+                    {selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc ? (
+                      <div className="flex flex-col gap-2">
+                        {adjustLayer === "shadow" && selectedImage.shadowLayerSrc && !showShadowLayer && (
+                          <p className="text-[11px] text-muted-foreground">
+                            Turn Shadow ON above to adjust shadow settings.
+                          </p>
+                        )}
+                        {adjustLayer === "shadow" && selectedImage.shadowLayerSrc && showShadowLayer && (
                           <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2">
                             <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
                               <span>Shadow Layer</span>
@@ -4640,6 +5292,20 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 }}
                               />
                             </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setEraserInitialTarget("shadow")
+                                if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                                setIsSubjectEraserOpen(true)
+                              }}
+                              className="h-7 w-full text-xs"
+                            >
+                              <EraserIcon data-icon="inline-start" />
+                              Clean Shadow Edge (Eraser)
+                            </Button>
                           </div>
                         )}
                       </div>
@@ -4649,7 +5315,438 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       </p>
                     )}
                   </div>
-                  <FieldGroup>
+                  {adjustLayer.startsWith("extra:") && (() => {
+                    const activeExtra = activeExtraLayers.find(
+                      (l) => `extra:${l.id}` === adjustLayer
+                    )
+                    if (!activeExtra) return null
+                    if (activeExtra.kind === "shadow") {
+                      const shSettings = activeExtra.shadowSettings ?? {
+                        ...DEFAULT_SHADOW_SETTINGS,
+                        opacity: activeExtra.opacity,
+                        offsetX: activeExtra.offsetX,
+                        offsetY: activeExtra.offsetY,
+                      }
+                      return (
+                        <div className="mb-2 rounded-lg border bg-muted/20 p-2.5 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
+                            <span className="truncate">{activeExtra.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteExtraLayer(activeExtra.id)}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/15"
+                            >
+                              <Trash2Icon className="h-3 w-3" />
+                              Delete
+                            </button>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Opacity</span>
+                              <span className="font-mono">{shSettings.opacity}%</span>
+                            </div>
+                            <Slider
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={[shSettings.opacity]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { opacity: next })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { opacity: next }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Direction</span>
+                              <span className="font-mono">{Math.round(shSettings.directionDeg)}°</span>
+                            </div>
+                            <Slider
+                              min={-65}
+                              max={65}
+                              step={1}
+                              value={[shSettings.directionDeg]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { directionDeg: next, autoFit: false })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { directionDeg: next, autoFit: false }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Length</span>
+                              <span className="font-mono">{Math.round((shSettings.depth ?? 0.36) * 100)}%</span>
+                            </div>
+                            <Slider
+                              min={15}
+                              max={150}
+                              step={2}
+                              value={[Math.round((shSettings.depth ?? 0.36) * 100)]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { depth: next / 100, autoFit: false })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { depth: next / 100, autoFit: false }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Wall reach</span>
+                              <span className="font-mono">{Math.round(shSettings.wallReach ?? 0)}%</span>
+                            </div>
+                            <Slider
+                              min={0}
+                              max={100}
+                              step={2}
+                              value={[Math.round(shSettings.wallReach ?? 0)]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { wallReach: next, autoFit: false })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { wallReach: next, autoFit: false }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Width</span>
+                              <span className="font-mono">{Math.round(shSettings.widthPct ?? 100)}%</span>
+                            </div>
+                            <Slider
+                              min={60}
+                              max={140}
+                              step={1}
+                              value={[Math.round(shSettings.widthPct ?? 100)]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { widthPct: next })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { widthPct: next }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Move Left / Right</span>
+                              <span className="font-mono">{shSettings.offsetX ?? 0}%</span>
+                            </div>
+                            <Slider
+                              min={-15}
+                              max={15}
+                              step={0.1}
+                              value={[shSettings.offsetX ?? 0]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { offsetX: Math.round(next * 10) / 10 })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { offsetX: Math.round(next * 10) / 10 }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Move Up / Down</span>
+                              <span className="font-mono">{shSettings.offsetY ?? 0}%</span>
+                            </div>
+                            <Slider
+                              min={-15}
+                              max={15}
+                              step={0.1}
+                              value={[shSettings.offsetY ?? 0]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { offsetY: Math.round(next * 10) / 10 })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { offsetY: Math.round(next * 10) / 10 }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-muted-foreground">Softness</span>
+                              <span className="font-mono">{shSettings.blur}px</span>
+                            </div>
+                            <Slider
+                              min={2}
+                              max={40}
+                              step={1}
+                              value={[shSettings.blur]}
+                              onValueChange={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { blur: next })
+                                }
+                              }}
+                              onValueCommitted={(vals) => {
+                                const next = Array.isArray(vals) ? vals[0] : vals
+                                if (typeof next === "number") {
+                                  void handleUpdateExtraShadowLayer(activeExtra.id, { blur: next }, true)
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )
+                    }
+                    return (
+                      <div className="mb-2 rounded-lg border bg-muted/20 p-2.5 space-y-2">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
+                          <span className="truncate">{activeExtra.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteExtraLayer(activeExtra.id)}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/15"
+                          >
+                            <Trash2Icon className="h-3 w-3" />
+                            Delete
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-muted-foreground">Opacity</span>
+                            <span className="font-mono">{activeExtra.opacity}%</span>
+                          </div>
+                          <Slider
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={[activeExtra.opacity]}
+                            onValueChange={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(activeExtra.id, { opacity: next })
+                              }
+                            }}
+                            onValueCommitted={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(activeExtra.id, { opacity: next }, true)
+                              }
+                            }}
+                          />
+                        </div>
+                        {(
+                          [
+                            { key: "brightness", label: "Brightness", min: 50, max: 150, unit: "%", def: 100 },
+                            { key: "contrast", label: "Contrast", min: 50, max: 150, unit: "%", def: 100 },
+                            { key: "saturation", label: "Saturation", min: 0, max: 200, unit: "%", def: 100 },
+                            { key: "warmth", label: "Warmth", min: -60, max: 60, unit: "%", def: 0 },
+                          ] as const
+                        ).map((item) => {
+                          const val = activeExtra[item.key] ?? item.def
+                          return (
+                            <div key={item.key} className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span
+                                  title="Double-click to reset"
+                                  onDoubleClick={() =>
+                                    handleUpdateExtraLayer(activeExtra.id, { [item.key]: item.def }, true)
+                                  }
+                                  className="cursor-pointer text-muted-foreground select-none hover:text-foreground"
+                                >
+                                  {item.label}
+                                </span>
+                                <span className="font-mono">{val}{item.unit}</span>
+                              </div>
+                              <Slider
+                                min={item.min}
+                                max={item.max}
+                                step={1}
+                                value={[val]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    handleUpdateExtraLayer(activeExtra.id, { [item.key]: next })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    handleUpdateExtraLayer(activeExtra.id, { [item.key]: next }, true)
+                                  }
+                                }}
+                              />
+                            </div>
+                          )
+                        })}
+                        {(!activeExtra.kind || activeExtra.kind === "image") && (
+                          <>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <div className="space-y-1">
+                                <span className="text-[11px] text-muted-foreground">Blend</span>
+                                <select
+                                  value={activeExtra.blendMode}
+                                  onChange={(e) =>
+                                    handleUpdateExtraLayer(
+                                      activeExtra.id,
+                                      { blendMode: e.target.value as ExtraLayerBlendMode },
+                                      true
+                                    )
+                                  }
+                                  className="h-7 w-full rounded-md border bg-background px-1.5 text-[11px]"
+                                >
+                                  <option value="normal">Normal</option>
+                                  <option value="multiply">Multiply</option>
+                                  <option value="screen">Screen</option>
+                                  <option value="overlay">Overlay</option>
+                                </select>
+                              </div>
+                              <div className="space-y-1">
+                                <span className="text-[11px] text-muted-foreground">Position</span>
+                                <select
+                                  value={activeExtra.placement}
+                                  onChange={(e) =>
+                                    handleUpdateExtraLayer(
+                                      activeExtra.id,
+                                      { placement: e.target.value as "below-subject" | "above-subject" },
+                                      true
+                                    )
+                                  }
+                                  className="h-7 w-full rounded-md border bg-background px-1.5 text-[11px]"
+                                >
+                                  <option value="above-subject">Above Subject</option>
+                                  <option value="below-subject">Below Subject</option>
+                                </select>
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-muted-foreground">Scale</span>
+                                <span className="font-mono">{activeExtra.scale}%</span>
+                              </div>
+                              <Slider
+                                min={20}
+                                max={200}
+                                step={1}
+                                value={[activeExtra.scale]}
+                                onValueChange={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    handleUpdateExtraLayer(activeExtra.id, { scale: next })
+                                  }
+                                }}
+                                onValueCommitted={(vals) => {
+                                  const next = Array.isArray(vals) ? vals[0] : vals
+                                  if (typeof next === "number") {
+                                    handleUpdateExtraLayer(activeExtra.id, { scale: next }, true)
+                                  }
+                                }}
+                              />
+                            </div>
+                          </>
+                        )}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-muted-foreground">Move Left / Right</span>
+                            <span className="font-mono">{activeExtra.offsetX}%</span>
+                          </div>
+                          <Slider
+                            min={-50}
+                            max={50}
+                            step={0.1}
+                            value={[activeExtra.offsetX]}
+                            onValueChange={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(activeExtra.id, {
+                                  offsetX: Math.round(next * 10) / 10,
+                                })
+                              }
+                            }}
+                            onValueCommitted={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(
+                                  activeExtra.id,
+                                  { offsetX: Math.round(next * 10) / 10 },
+                                  true
+                                )
+                              }
+                            }}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-muted-foreground">Move Up / Down</span>
+                            <span className="font-mono">{activeExtra.offsetY}%</span>
+                          </div>
+                          <Slider
+                            min={-50}
+                            max={50}
+                            step={0.1}
+                            value={[activeExtra.offsetY]}
+                            onValueChange={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(activeExtra.id, {
+                                  offsetY: Math.round(next * 10) / 10,
+                                })
+                              }
+                            }}
+                            onValueCommitted={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateExtraLayer(
+                                  activeExtra.id,
+                                  { offsetY: Math.round(next * 10) / 10 },
+                                  true
+                                )
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })()}
+                  {adjustLayer !== "shadow" && !adjustLayer.startsWith("extra:") && (
+                  <FieldGroup className="gap-2">
                     {(
                       [
                         { key: "brightness", label: "Brightness", min: 50, max: 150, unit: "%" },
@@ -4673,12 +5770,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             onDoubleClick={() =>
                               setLayerAdjustmentsByRefId((current) => {
                                 const prev = current[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
+                                const targetLayer =
+                                  adjustLayer === "subject" || adjustLayer === "background"
+                                    ? adjustLayer
+                                    : "all"
                                 return {
                                   ...current,
                                   [activeHistoryKey]: {
                                     ...prev,
-                                    [adjustLayer]: {
-                                      ...prev[adjustLayer],
+                                    [targetLayer]: {
+                                      ...prev[targetLayer],
                                       [item.key]: DEFAULT_ADJUSTMENTS[item.key],
                                     },
                                   },
@@ -4703,12 +5804,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             if (typeof nextVal === "number") {
                               setLayerAdjustmentsByRefId((current) => {
                                 const prev = current[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
+                                const targetLayer =
+                                  adjustLayer === "subject" || adjustLayer === "background"
+                                    ? adjustLayer
+                                    : "all"
                                 return {
                                   ...current,
                                   [activeHistoryKey]: {
                                     ...prev,
-                                    [adjustLayer]: {
-                                      ...prev[adjustLayer],
+                                    [targetLayer]: {
+                                      ...prev[targetLayer],
                                       [item.key]: nextVal,
                                     },
                                   },
@@ -4722,9 +5827,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                     {selectedImage?.subjectLayerSrc &&
                       (result?.model === "ben2-cutout" ||
                         (adjustLayer === "subject" && selectedImage?.backgroundLayerSrc)) && (
-                        <div className="flex flex-col gap-2">
+                        <div className="flex flex-col gap-1.5">
                           {selectedImage?.backgroundLayerSrc && adjustLayer === "subject" && (
-                            <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2">
+                            <div className="rounded-lg border bg-muted/20 p-2 space-y-1.5">
                               <div className="text-[11px] font-semibold text-muted-foreground">
                                 Subject Position
                               </div>
@@ -4797,7 +5902,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               size="sm"
                               disabled={isHarmonizing}
                               onClick={() => void handleAutoMatchSubject()}
-                              className="w-full"
+                              className="h-7 w-full text-xs"
                             >
                               <SparklesIcon data-icon="inline-start" />
                               {isHarmonizing ? "Matching..." : "Auto Match Background"}
@@ -4807,19 +5912,24 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             type="button"
                             variant="outline"
                             size="sm"
-                            onClick={() => setIsSubjectEraserOpen(true)}
-                            className="w-full"
+                            onClick={() => {
+                              setEraserInitialTarget("subject")
+                              if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                              setIsSubjectEraserOpen(true)
+                            }}
+                            className="h-7 w-full text-xs"
                           >
                             <EraserIcon data-icon="inline-start" />
                             Clean Subject Edge (Eraser)
                           </Button>
                         </div>
                       )}
-                    <div className="grid grid-cols-2 gap-2 pt-2">
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
+                        className="h-7 text-xs"
                         disabled={!hasActiveAdjustments}
                         onClick={() =>
                           setLayerAdjustmentsByRefId((current) => ({
@@ -4837,6 +5947,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       <Button
                         type="button"
                         size="sm"
+                        className="h-7 text-xs"
                         disabled={
                           isApplyingAdjustments ||
                           !hasActiveAdjustments ||
@@ -4848,6 +5959,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       </Button>
                     </div>
                   </FieldGroup>
+                  )}
                 </Section>
               </div>
             )}
@@ -5329,6 +6441,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             </div>
           </div>
 
+          {isInlineEraserActive && <EdgeEraserToolbar eraser={inlineEraser} />}
+
           <div className={cn("relative flex min-h-0 flex-1 flex-col overflow-y-auto p-4", regionEditorTarget && "xl:pr-[372px]")}>
             {!hasLoadedResultCache || !hasLoadedReferencesCache ? (
               <div className="flex min-h-0 flex-1 items-center justify-center">
@@ -5541,6 +6655,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       ? afterImage.subjectLayerSrc
                                       : undefined
                                   }
+                                  extraLayers={
+                                    afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? activeExtraLayers
+                                      : afterImage.extraLayers
+                                  }
+                                  layerOrder={afterImage.layerOrder}
+                                  eraser={
+                                    afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? inlineEraser.binding
+                                      : null
+                                  }
                                   pan={canvasPan}
                                   src={
                                     afterImage.backgroundLayerSrc &&
@@ -5548,11 +6673,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                     (subjectCssFilter ||
                                       backgroundCssFilter ||
                                       backgroundVignette > 0 ||
- shadowLayered ||
+                                      shadowLayered ||
                                       hasSubjectOffset ||
+                                      Boolean(afterImage.extraLayers?.some((l) => l.visible)) ||
+                                      Boolean(afterImage.layerOrder?.length) ||
                                       !showSubjectLayer ||
                                       !showShadowLayer ||
-                                      !showBackgroundLayer)
+                                      !showBackgroundLayer ||
+                                      (afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc &&
+                                        Boolean(inlineEraser.binding?.active)))
                                       ? afterImage.backgroundLayerSrc
                                       : afterImage.src
                                   }
@@ -5724,6 +6853,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   ? image.subjectLayerSrc
                                   : undefined
                               }
+                              extraLayers={
+                                image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? activeExtraLayers
+                                  : image.extraLayers
+                              }
+                              layerOrder={image.layerOrder}
+                              eraser={
+                                image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? inlineEraser.binding
+                                  : null
+                              }
                               pan={canvasPan}
                               regionId={
                                 regionEditorTarget?.index === index ? "region-target" : undefined
@@ -5734,10 +6874,14 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 (subjectCssFilter ||
                                   backgroundCssFilter ||
                                   backgroundVignette > 0 ||
- shadowLayered ||
-                                      hasSubjectOffset ||
+                                  shadowLayered ||
+                                  hasSubjectOffset ||
+                                  Boolean(image.extraLayers?.some((l) => l.visible)) ||
+                                  Boolean(image.layerOrder?.length) ||
                                   !showSubjectLayer ||
-                                  !showBackgroundLayer)
+                                  !showBackgroundLayer ||
+                                  (image.subjectLayerSrc === selectedImage?.subjectLayerSrc &&
+                                    Boolean(inlineEraser.binding?.active)))
                                   ? image.backgroundLayerSrc
                                   : image.src
                               }
@@ -5902,27 +7046,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 onZoomChange={updateCanvasZoom}
                 onApply={handleRegionEdit}
                 onClose={() => setRegionEditorTarget(null)}
-              />
-            )}
-            {isSubjectEraserOpen &&
-              selectedImage?.subjectLayerSrc &&
-              (selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout") && (
-              <SubjectEraserDialog
-                open
-                backgroundSrc={selectedImage.backgroundLayerSrc || selectedImage.subjectLayerSrc}
-                subjectSrc={selectedImage.subjectLayerSrc}
-                shadowSrc={activeShadowPreviewSrc}
-                shadowOpacity={activeShadowSettings.opacity}
-                shadowEnabled={showShadowLayer && activeShadowSettings.enabled}
-                shadowOffsetX={activeShadowSettings.offsetX ?? 0}
-                shadowOffsetY={activeShadowSettings.offsetY ?? 0}
-                subjectOffsetX={activeSubjectOffset.x}
-                subjectOffsetY={activeSubjectOffset.y}
-                originalSrc={activePreviewUpload?.url ?? selectedUploads[0]?.url}
-                subjectFit={selectedImage.subjectFit}
-                cutoutOnly={result?.model === "ben2-cutout"}
-                onApply={handleApplySubjectEraser}
-                onClose={() => setIsSubjectEraserOpen(false)}
               />
             )}
           </div>
@@ -6288,6 +7411,9 @@ function ZoomableImage({
   containerFilter,
   backgroundVignette,
   vignette,
+  extraLayers,
+  layerOrder,
+  eraser,
   onZoomChange,
   onPanChange,
   onReset,
@@ -6312,11 +7438,16 @@ function ZoomableImage({
   containerFilter?: string
   backgroundVignette?: number
   vignette?: number
+  extraLayers?: ExtraImageLayer[]
+  layerOrder?: string[]
+  eraser?: InlineEraserBinding | null
   onZoomChange: (nextZoom: number) => void
   onPanChange: (nextPan: { x: number; y: number }) => void
   onReset: () => void
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const eraserSubjectCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const eraserShadowCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const dragStateRef = useRef<{
     pointerId: number
     startX: number
@@ -6356,6 +7487,20 @@ function ZoomableImage({
     }
   }, [naturalSize, viewportSize, zoom])
 
+  const eraserActive = Boolean(eraser?.active)
+  const attachSubjectCanvas = eraser?.attachSubjectCanvas
+  const attachShadowCanvas = eraser?.attachShadowCanvas
+
+  useEffect(() => {
+    if (!eraserActive || !attachSubjectCanvas || !attachShadowCanvas) return
+    attachSubjectCanvas(eraserSubjectCanvasRef.current)
+    attachShadowCanvas(eraserShadowCanvasRef.current)
+    return () => {
+      attachSubjectCanvas(null)
+      attachShadowCanvas(null)
+    }
+  }, [eraserActive, attachSubjectCanvas, attachShadowCanvas])
+
   useEffect(() => {
     const viewport = viewportRef.current
     if (!viewport) {
@@ -6376,6 +7521,7 @@ function ZoomableImage({
     <div
       ref={viewportRef}
       onDoubleClick={() => {
+        if (eraser?.active) return
         if (zoom > 1) {
           onReset()
         } else {
@@ -6383,6 +7529,7 @@ function ZoomableImage({
         }
       }}
       onPointerDown={(event) => {
+        if (eraser?.active) return
         if (zoom <= 1 || event.button !== 0) {
           return
         }
@@ -6424,7 +7571,13 @@ function ZoomableImage({
       }}
       className={cn(
         "flex h-full w-full flex-1 items-center justify-center overflow-hidden select-none",
-        zoom > 1 ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+        eraser?.active
+          ? ""
+          : zoom > 1
+            ? isDragging
+              ? "cursor-grabbing"
+              : "cursor-grab"
+            : "cursor-zoom-in"
       )}
     >
       <div
@@ -6450,74 +7603,156 @@ function ZoomableImage({
           ...(overlaySrc && containerFilter ? { filter: containerFilter } : {}),
         }}
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          alt={alt}
-          data-region-id={regionId}
-          draggable={false}
-          src={src}
-          onLoad={(event) => {
-            const img = event.currentTarget
-            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-              setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight })
-            }
-          }}
-          style={{
-            filter,
-            opacity: hideBase ? 0 : 1,
-            ...(fitTransform
-              ? {
-                  transformOrigin: `${fitTransform.anchorXRatio * 100}% ${fitTransform.anchorYRatio * 100}%`,
-                  transform: `translate(${fitTransform.shiftXRatio * 100}%, ${fitTransform.shiftYRatio * 100}%) scale(${fitTransform.scale})`,
-                }
-              : {}),
-          }}
-          className={cn(
-            "object-contain",
-            fittedSize || naturalSize ? "h-full w-full" : "max-h-full max-w-full"
-          )}
-        />
-        {backgroundVignette && backgroundVignette > 0 ? (
-          <div
-            className="pointer-events-none absolute inset-0"
-            style={{
-              background: `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${(backgroundVignette / 100) * 0.85}) 100%)`,
-            }}
-          />
-        ) : null}
-        {shadowSrc && (
-          /* eslint-disable-next-line @next/next/no-img-element */
-          <img
-            alt={`${alt} shadow`}
-            draggable={false}
-            src={shadowSrc}
-            style={{
-              opacity: shadowOpacity,
-              mixBlendMode: "multiply",
-              transform:
-                shadowOffsetX || shadowOffsetY
-                  ? `translate(${shadowOffsetX}%, ${shadowOffsetY}%)`
-                  : undefined,
-            }}
-            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-          />
-        )}
-        {overlaySrc && (
-          /* eslint-disable-next-line @next/next/no-img-element */
-          <img
-            alt={`${alt} subject`}
-            draggable={false}
-            src={overlaySrc}
-            style={{
-              filter: overlayFilter,
-              transform:
-                overlayOffsetX || overlayOffsetY
-                  ? `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`
-                  : undefined,
-            }}
-            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-          />
-        )}
+        {(() => {
+          const orderedIds = resolveLayerOrder(Boolean(shadowSrc), extraLayers ?? [], layerOrder)
+          const zIndexFor = (id: string) => {
+            const idx = orderedIds.indexOf(id)
+            return idx >= 0 ? orderedIds.length - idx : 1
+          }
+          return (
+            <>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                alt={alt}
+                data-region-id={regionId}
+                draggable={false}
+                src={src}
+                onLoad={(event) => {
+                  const img = event.currentTarget
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight })
+                  }
+                }}
+                style={{
+                  position: "relative",
+                  zIndex: zIndexFor("background"),
+                  filter,
+                  opacity: hideBase ? 0 : 1,
+                  ...(fitTransform
+                    ? {
+                        transformOrigin: `${fitTransform.anchorXRatio * 100}% ${fitTransform.anchorYRatio * 100}%`,
+                        transform: `translate(${fitTransform.shiftXRatio * 100}%, ${fitTransform.shiftYRatio * 100}%) scale(${fitTransform.scale})`,
+                      }
+                    : {}),
+                }}
+                className={cn(
+                  "object-contain",
+                  fittedSize || naturalSize ? "h-full w-full" : "max-h-full max-w-full"
+                )}
+              />
+              {backgroundVignette && backgroundVignette > 0 ? (
+                <div
+                  style={{ zIndex: zIndexFor("background") }}
+                  className="pointer-events-none absolute inset-0"
+                >
+                  <div
+                    className="h-full w-full"
+                    style={{
+                      background: `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${(backgroundVignette / 100) * 0.85}) 100%)`,
+                    }}
+                  />
+                </div>
+              ) : null}
+              {shadowSrc &&
+                (eraser?.active && eraser.hasShadow ? (
+                  <canvas
+                    ref={eraserShadowCanvasRef}
+                    style={{
+                      zIndex: zIndexFor("shadow"),
+                      opacity: shadowOpacity,
+                      mixBlendMode: "multiply",
+                    }}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
+                ) : (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    alt={`${alt} shadow`}
+                    draggable={false}
+                    src={shadowSrc}
+                    style={{
+                      zIndex: zIndexFor("shadow"),
+                      opacity: shadowOpacity,
+                      mixBlendMode: "multiply",
+                      transform:
+                        shadowOffsetX || shadowOffsetY
+                          ? `translate(${shadowOffsetX}%, ${shadowOffsetY}%)`
+                          : undefined,
+                    }}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
+                ))}
+              {eraser?.active ? (
+                <canvas
+                  ref={eraserSubjectCanvasRef}
+                  onContextMenu={(e) => e.preventDefault()}
+                  onPointerEnter={eraser.onPointerEnter}
+                  onPointerDown={eraser.onPointerDown}
+                  onPointerMove={eraser.onPointerMove}
+                  onPointerUp={eraser.onPointerUp}
+                  onPointerCancel={eraser.onPointerUp}
+                  onPointerLeave={eraser.onPointerLeave}
+                  style={{
+                    zIndex: zIndexFor("subject"),
+                    filter: overlayFilter,
+                    opacity: overlaySrc ? 1 : 0,
+                    cursor: eraser.isPanTool ? (eraser.isPanning ? "grabbing" : "grab") : "none",
+                  }}
+                  className="absolute inset-0 h-full w-full touch-none object-contain"
+                />
+              ) : (
+                overlaySrc && (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    alt={`${alt} subject`}
+                    draggable={false}
+                    src={overlaySrc}
+                    style={{
+                      zIndex: zIndexFor("subject"),
+                      filter: overlayFilter,
+                      transform:
+                        overlayOffsetX || overlayOffsetY
+                          ? `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`
+                          : undefined,
+                    }}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
+                )
+              )}
+              {(extraLayers ?? [])
+                .filter((l) => l.visible && l.opacity > 0)
+                .map((l) => {
+                  const b = l.brightness ?? 100
+                  const c = l.contrast ?? 100
+                  const s = l.saturation ?? 100
+                  const wrm = l.warmth ?? 0
+                  const filterParts: string[] = []
+                  if (b !== 100) filterParts.push(`brightness(${b}%)`)
+                  if (c !== 100) filterParts.push(`contrast(${c}%)`)
+                  if (s !== 100) filterParts.push(`saturate(${s}%)`)
+                  if (wrm > 0) filterParts.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)
+                  if (wrm < 0) filterParts.push(`hue-rotate(${(wrm * 0.25).toFixed(1)}deg)`)
+                  return (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      key={l.id}
+                      alt={l.name}
+                      draggable={false}
+                      src={l.src}
+                      style={{
+                        zIndex: zIndexFor(`extra:${l.id}`),
+                        opacity: l.opacity / 100,
+                        mixBlendMode: l.blendMode,
+                        filter: filterParts.length > 0 ? filterParts.join(" ") : undefined,
+                        transform: `translate(${l.offsetX}%, ${l.offsetY}%) scale(${(l.scale ?? 100) / 100})`,
+                      }}
+                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                    />
+                  )
+                })}
+            </>
+          )
+        })()}
         {vignette && vignette > 0 ? (
           <div
             className="pointer-events-none absolute inset-0"

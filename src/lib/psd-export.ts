@@ -1,5 +1,6 @@
 import { writePsd } from "ag-psd"
 import { loadImageBitmap } from "@/lib/utils"
+import { resolveLayerOrder, type ExtraImageLayer } from "@/lib/shadow-layer"
 
 async function loadImageToCanvas(
   src: string,
@@ -24,6 +25,31 @@ async function loadImageToCanvas(
   }
 }
 
+async function extraLayerToCanvas(
+  layer: ExtraImageLayer,
+  width: number,
+  height: number
+): Promise<HTMLCanvasElement> {
+  const bitmap = await loadImageBitmap(layer.src)
+  try {
+    const canvas = document.createElement("canvas")
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext("2d")
+    if (!ctx) throw new Error("Canvas 2D context unavailable.")
+    const scaleFactor = Math.max(0.2, Math.min(2, (layer.scale ?? 100) / 100))
+    const baseScale = Math.min(width / bitmap.width, height / bitmap.height)
+    const drawW = bitmap.width * baseScale * scaleFactor
+    const drawH = bitmap.height * baseScale * scaleFactor
+    const cx = width / 2 + (layer.offsetX / 100) * width
+    const cy = height / 2 + (layer.offsetY / 100) * height
+    ctx.drawImage(bitmap, cx - drawW / 2, cy - drawH / 2, drawW, drawH)
+    return canvas
+  } finally {
+    bitmap.close()
+  }
+}
+
 export async function exportResultAsPsd({
   src,
   originalLayerSrc,
@@ -32,10 +58,14 @@ export async function exportResultAsPsd({
   shadowLayerSrc,
   shadowOpacity = 100,
   shadowEnabled = true,
+  subjectEnabled = true,
+  backgroundEnabled = true,
   shadowOffsetX = 0,
   shadowOffsetY = 0,
   subjectOffsetX = 0,
   subjectOffsetY = 0,
+  extraLayers = [],
+  layerOrder,
   fileName,
   onSaveBlob,
 }: {
@@ -46,10 +76,14 @@ export async function exportResultAsPsd({
   shadowLayerSrc?: string
   shadowOpacity?: number
   shadowEnabled?: boolean
+  subjectEnabled?: boolean
+  backgroundEnabled?: boolean
   shadowOffsetX?: number
   shadowOffsetY?: number
   subjectOffsetX?: number
   subjectOffsetY?: number
+  extraLayers?: ExtraImageLayer[]
+  layerOrder?: string[]
   fileName: string
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
@@ -70,26 +104,51 @@ export async function exportResultAsPsd({
       ]
     : []
 
-  const children = hasLayers
-    ? [
-        ...originalLayer,
-        { name: "Background", canvas: bgCanvas },
-        ...(shadowLayerSrc
-          ? [
-              {
+  const extraById = new Map(extraLayers.map((l) => [`extra:${l.id}`, l]))
+  const bottomToTop = resolveLayerOrder(Boolean(shadowLayerSrc), extraLayers, layerOrder).reverse()
+  const orderedLayers = hasLayers
+    ? (
+        await Promise.all(
+          bottomToTop.map(async (id) => {
+            if (id === "background") {
+              return { name: "Background", canvas: bgCanvas, hidden: !backgroundEnabled }
+            }
+            if (id === "shadow" && shadowLayerSrc) {
+              return {
                 name: "Shadow",
                 canvas: await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy),
                 blendMode: "multiply" as const,
                 opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
                 hidden: !shadowEnabled,
-              },
-            ]
-          : []),
-        {
-          name: "Subject",
-          canvas: await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy),
-        },
-      ]
+              }
+            }
+            if (id === "subject") {
+              return {
+                name: "Subject",
+                canvas: await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy),
+                hidden: !subjectEnabled,
+              }
+            }
+            if (id.startsWith("extra:")) {
+              const l = extraById.get(id)
+              if (l) {
+                return {
+                  name: l.name,
+                  canvas: await extraLayerToCanvas(l, width, height),
+                  blendMode: l.blendMode,
+                  opacity: Math.max(0, Math.min(1, l.opacity / 100)),
+                  hidden: !l.visible,
+                }
+              }
+            }
+            return null
+          })
+        )
+      ).filter((x): x is NonNullable<typeof x> => x !== null)
+    : []
+
+  const children = hasLayers
+    ? [...originalLayer, ...orderedLayers]
     : [...originalLayer, { name: "Result", canvas: bgCanvas }]
 
   const buffer = writePsd({
