@@ -724,6 +724,53 @@ function createExtraLayerId() {
   return id
 }
 
+async function isBlankBlackImage(dataUrl: string): Promise<boolean> {
+  const bitmap = await loadImageBitmap(dataUrl)
+  const canvas = new OffscreenCanvas(64, 64)
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })
+    if (!ctx) return false
+    ctx.drawImage(bitmap, 0, 0, 64, 64)
+    const data = ctx.getImageData(0, 0, 64, 64).data
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] > 4 || data[i + 1] > 4 || data[i + 2] > 4) {
+        return false
+      }
+    }
+    return true
+  } finally {
+    bitmap.close()
+    canvas.width = 0
+    canvas.height = 0
+  }
+}
+
+async function upscaleWithBlankGuard(
+  imageDataUrl: string,
+  scale: 2 | 4
+): Promise<{ dataUrl?: string; error?: string }> {
+  for (const tile of [128, 64]) {
+    const res = await fetch("/api/upscale", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageDataUrl, scale, tile }),
+    })
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as { error?: string }
+      return { error: errData.error || "AI enhance skipped." }
+    }
+    const upData = (await res.json()) as { dataUrl?: string }
+    if (!upData.dataUrl) continue
+    const blank = await isBlankBlackImage(upData.dataUrl).catch(() => false)
+    if (!blank) {
+      return { dataUrl: upData.dataUrl }
+    }
+  }
+  return {
+    error: "AI Enhance GPU returned a blank image on this device; kept original background.",
+  }
+}
+
 type UploadPreview = {
   file: File
   id: string
@@ -1716,7 +1763,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }, [])
 
   const updateCanvasZoom = useCallback((nextZoom: number) => {
-    const clamped = Math.min(7, Math.max(1, Math.round(nextZoom * 100) / 100))
+    const clamped = Math.min(10, Math.max(1, Math.round(nextZoom * 100) / 100))
     setCanvasZoom(clamped)
     if (clamped <= 1) {
       setCanvasPan({ x: 0, y: 0 })
@@ -2133,19 +2180,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                     formatStepLabel(targetIndex, "Enhancing background..."),
                     stepPct(0.62)
                   )
-                  const upRes = await fetch("/api/upscale", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ imageDataUrl: backgroundLayerSrc, scale: targetScale }),
-                  })
-                  if (upRes.ok) {
-                    const upData = (await upRes.json()) as { dataUrl?: string }
-                    if (upData.dataUrl) {
-                      backgroundLayerSrc = upData.dataUrl
-                    }
-                  } else {
-                    const errData = (await upRes.json().catch(() => ({}))) as { error?: string }
-                    toast.warning(errData.error || "Background AI enhance skipped.")
+                  const upResult = await upscaleWithBlankGuard(backgroundLayerSrc, targetScale)
+                  if (upResult.dataUrl) {
+                    backgroundLayerSrc = upResult.dataUrl
+                  } else if (upResult.error) {
+                    logAppEvent({ level: "warn", source: "AI Enhance", message: upResult.error })
+                    toast.warning(upResult.error)
                   }
                 }
               }
@@ -2222,22 +2262,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                   formatStepLabel(targetIndex, "Enhancing AI image..."),
                   stepPct(0.72)
                 )
-                const upRes = await fetch("/api/upscale", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ imageDataUrl: singleResponse.images[0].src, scale: 2 }),
-                })
-                if (upRes.ok) {
-                  const upData = (await upRes.json()) as { dataUrl?: string }
-                  if (upData.dataUrl) {
-                    singleResponse.images[0] = {
-                      ...singleResponse.images[0],
-                      src: upData.dataUrl,
-                    }
+                const upResult = await upscaleWithBlankGuard(singleResponse.images[0].src, 2)
+                if (upResult.dataUrl) {
+                  singleResponse.images[0] = {
+                    ...singleResponse.images[0],
+                    src: upResult.dataUrl,
                   }
-                } else {
-                  const errData = (await upRes.json().catch(() => ({}))) as { error?: string }
-                  toast.warning(errData.error || "AI enhance skipped.")
+                } else if (upResult.error) {
+                  logAppEvent({ level: "warn", source: "AI Enhance", message: upResult.error })
+                  toast.warning(upResult.error)
                 }
               }
             } catch (enhanceError) {
@@ -2850,6 +2883,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     [resultsByRefId, uploads]
   )
 
+  const saveBatchItems = useMemo(() => {
+    if (selectedUploads.length <= 1) return []
+    const tickedIds = new Set(selectedUploads.map((u) => u.id))
+    return generatedBatchItems.filter((item) => tickedIds.has(item.upload.id))
+  }, [generatedBatchItems, selectedUploads])
+
   async function saveBlobToDestination(blob: Blob, fileName: string) {
     const safeName = makeSafeSaveFileName(fileName)
 
@@ -3001,21 +3040,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }
 
   async function handleSaveAllResults() {
-    if (generatedBatchItems.length === 0 || isExportingPsd) return
+    if (saveBatchItems.length === 0 || isExportingPsd) return
     const chosen = (["jpeg", "png", "webp", "psd"] as const).filter((f) => saveFormats[f])
     if (chosen.length === 0) return
     setIsExportingPsd(true)
     setIsSaveMenuOpen(false)
-    const toastId = toast.loading(`Saving ${generatedBatchItems.length} results...`)
+    const toastId = toast.loading(`Saving ${saveBatchItems.length} results...`)
     try {
-      for (let i = 0; i < generatedBatchItems.length; i += 1) {
-        const { upload, image } = generatedBatchItems[i]
+      for (let i = 0; i < saveBatchItems.length; i += 1) {
+        const { upload, image } = saveBatchItems[i]
         const baseName = upload.file.name.replace(/\.[^.]+$/, "")
         await exportImageFormats(image, `${baseName}-result`, chosen, upload.file)
       }
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
       toast.success(
-        `Saved ${generatedBatchItems.length} images (${chosen.map((f) => f.toUpperCase()).join(", ")})${targetNote}`
+        `Saved ${saveBatchItems.length} images (${chosen.map((f) => f.toUpperCase()).join(", ")})${targetNote}`
       )
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to save all.")
@@ -6374,11 +6413,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       type="button"
                       aria-label="Zoom in"
                       title="Zoom in"
-                      disabled={canvasZoom >= 7}
+                      disabled={canvasZoom >= 10}
                       onClick={() => updateCanvasZoom(canvasZoom + 0.5)}
                       className={cn(
                         "inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground",
-                        canvasZoom >= 7 && "cursor-not-allowed opacity-40 hover:text-muted-foreground"
+                        canvasZoom >= 10 && "cursor-not-allowed opacity-40 hover:text-muted-foreground"
                       )}
                     >
                       <ZoomInIcon className="size-3.5" />
@@ -7301,7 +7340,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             <div
               className={cn(
                 "mt-3.5 grid gap-2",
-                generatedBatchItems.length > 1 ? "grid-cols-2" : "grid-cols-1"
+                saveBatchItems.length > 1 ? "grid-cols-2" : "grid-cols-1"
               )}
             >
               <Button
@@ -7316,7 +7355,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               >
                 {text.save}
               </Button>
-              {generatedBatchItems.length > 1 && (
+              {saveBatchItems.length > 1 && (
                 <Button
                   type="button"
                   size="sm"
@@ -7328,7 +7367,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                   onClick={() => void handleSaveAllResults()}
                   className="h-8 w-full text-xs font-semibold"
                 >
-                  Save all ({generatedBatchItems.length})
+                  {selectedUploads.length > 1
+                    ? `Save selected (${saveBatchItems.length})`
+                    : `Save all (${saveBatchItems.length})`}
                 </Button>
               )}
             </div>

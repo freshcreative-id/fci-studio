@@ -40,7 +40,11 @@ export async function POST(request: Request) {
       )
     }
 
-    const body = (await request.json()) as { imageDataUrl?: string; scale?: number }
+    const body = (await request.json()) as {
+      imageDataUrl?: string
+      scale?: number
+      tile?: number
+    }
     const imageDataUrl = body?.imageDataUrl
     if (!imageDataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageDataUrl)) {
       return NextResponse.json({ error: "Invalid raster image data URL." }, { status: 400 })
@@ -60,6 +64,10 @@ export async function POST(request: Request) {
     await writeFile(inputPath, Buffer.from(base64Payload, "base64"))
 
     const scale = body.scale === 4 ? "4" : "2"
+    const tile =
+      typeof body.tile === "number" && Number.isFinite(body.tile)
+        ? String(Math.max(32, Math.min(512, Math.round(body.tile))))
+        : "128"
     const modelName = "remacri-4x"
     try {
       await access(path.join(MODELS_DIR, `${modelName}.bin`))
@@ -86,7 +94,7 @@ export async function POST(request: Request) {
           "-s",
           scale,
           "-t",
-          "256",
+          tile,
           "-f",
           "png",
         ],

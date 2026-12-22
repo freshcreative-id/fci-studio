@@ -907,20 +907,37 @@ export function EdgeEraserToolbar({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-2.5 py-0.5">
+          <div className="flex h-7 items-center gap-2 rounded-md border bg-muted/40 px-2">
             <span className="text-[11px] text-muted-foreground">Size</span>
-            <Slider
-              min={6}
-              max={120}
-              step={2}
-              value={[eraser.brushSize]}
-              onValueChange={(vals) => {
-                const next = Array.isArray(vals) ? vals[0] : vals
-                if (typeof next === "number") eraser.setBrushSize(next)
-              }}
-              className="w-20"
-            />
-            <span className="w-8 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
+            <button
+              type="button"
+              onClick={() => eraser.setBrushSize((s) => Math.max(6, s - 4))}
+              className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Decrease brush size"
+            >
+              −
+            </button>
+            <div className="w-24 shrink-0">
+              <Slider
+                min={6}
+                max={120}
+                step={2}
+                value={[eraser.brushSize]}
+                onValueChange={(vals) => {
+                  const next = Array.isArray(vals) ? vals[0] : vals
+                  if (typeof next === "number") eraser.setBrushSize(next)
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => eraser.setBrushSize((s) => Math.min(120, s + 4))}
+              className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Increase brush size"
+            >
+              +
+            </button>
+            <span className="w-9 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
           </div>
 
           {eraser.isLoading && (

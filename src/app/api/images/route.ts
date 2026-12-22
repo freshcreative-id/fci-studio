@@ -247,9 +247,10 @@ export async function POST(request: Request) {
 
     if (preserveSubject && editImages.length > 0) {
       effectivePrompt =
-        "CAMERA & ARCHITECTURE PIXEL-LOCK (HIGHEST PRIORITY): Keep Image 1's exact camera angle, focal length, zoom level, horizon line, stair/floor step heights, and door/wall/pillar positions 100% pixel-aligned at the exact same X/Y coordinates as Image 1. Do NOT zoom out, zoom in, tilt, crop, or shift the stairs, floor, or door frames even slightly—even if a style reference (Image 2) has wider or different framing.\n\n" +
-        `${effectivePrompt}\n\n` +
-        "CLEAN EMPTY PLATE (BACKGROUND ONLY): COMPLETELY REMOVE all people from Image 1 and seamlessly reconstruct the empty wall, stairs, floor, and background behind where they stood, keeping the surrounding floor/stairs/door lines at their exact original pixel positions. Output an empty scene with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows."
+        "CAMERA & GEOMETRY LOCK: Keep Image 1's exact camera angle, framing, zoom level, horizon line, and structural stair/floor/wall positions aligned (do NOT zoom, crop, tilt, or shift the steps).\n\n" +
+        `USER EDIT INSTRUCTION (APPLY VISIBLY TO THE SCENE): ${effectivePrompt}\n` +
+        "Make sure any requested props, decor, lighting, and atmosphere changes are clearly and tastefully added into the open space without blocking where the subject sits/stands.\n\n" +
+        "CLEAN EMPTY PLATE (BACKGROUND ONLY): COMPLETELY REMOVE all people from Image 1 and seamlessly reconstruct the empty wall, stairs, floor, and background behind where they stood. Output an empty scene with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows."
     }
 
     let payload: unknown
