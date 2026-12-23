@@ -18,6 +18,7 @@ type UpdaterStatus =
 interface UpdaterState {
   status: UpdaterStatus
   version: string | null
+  releaseNotes?: string | null
   percent: number
   message: string | null
 }
@@ -45,6 +46,7 @@ export function UpdateButton() {
   const [state, setState] = useState<UpdaterState>({
     status: "idle",
     version: null,
+    releaseNotes: null,
     percent: 0,
     message: null,
   })
@@ -100,24 +102,32 @@ export function UpdateButton() {
 
   async function handleClick() {
     if (!bridge || isBusy) return
-    if (isDownloaded) {
-      await bridge.install()
-      return
-    }
-    if (isAvailable) {
-      const next = await bridge.download()
-      setState(next)
-      if (next.status === "error") {
-        toast.error(next.message || "Failed to download update.")
+    try {
+      if (isDownloaded) {
+        await bridge.install()
+        return
       }
-      return
-    }
-    const next = await bridge.check()
-    setState(next)
-    if (next.status === "unconfigured") {
-      toast.info(next.message || "Auto-update is not configured yet.")
-    } else if (next.status === "error") {
-      toast.error(next.message || "Failed to check for updates.")
+      if (isAvailable) {
+        const next = await bridge.download()
+        if (next) {
+          setState(next)
+          if (next.status === "error") {
+            toast.error(next.message || "Failed to download update.")
+          }
+        }
+        return
+      }
+      const next = await bridge.check()
+      if (next) {
+        setState(next)
+        if (next.status === "unconfigured") {
+          toast.info(next.message || "Auto-update is not configured yet.")
+        } else if (next.status === "error") {
+          toast.error(next.message || "Failed to check for updates.")
+        }
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Update action failed.")
     }
   }
 
@@ -136,7 +146,7 @@ export function UpdateButton() {
         isDownloaded
           ? "Click to restart and install update"
           : isAvailable
-            ? `Click to download version ${state.version ?? ""}`
+            ? `Click to download latest update (v${state.version ?? ""})`
             : "Check for FCI Studio updates"
       }
     >

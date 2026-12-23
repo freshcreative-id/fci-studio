@@ -40,6 +40,10 @@ export async function readCachedStudioResult<T>(): Promise<T | null> {
       request.onerror = () => resolve(null)
       transaction.oncomplete = () => db.close()
       transaction.onerror = () => db.close()
+      transaction.onabort = () => {
+        db.close()
+        resolve(null)
+      }
     })
   } catch {
     return null
@@ -65,6 +69,10 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
         db.close()
         resolve()
       }
+      transaction.onabort = () => {
+        db.close()
+        resolve()
+      }
     })
   } catch {
     // Ignore storage quota or private-browsing IndexedDB errors.
@@ -87,6 +95,10 @@ export async function clearCachedStudioResult(): Promise<void> {
         resolve()
       }
       transaction.onerror = () => {
+        db.close()
+        resolve()
+      }
+      transaction.onabort = () => {
         db.close()
         resolve()
       }
@@ -121,6 +133,10 @@ export async function readCachedReferences(): Promise<CachedReferencesPayload | 
       request.onerror = () => resolve(null)
       transaction.oncomplete = () => db.close()
       transaction.onerror = () => db.close()
+      transaction.onabort = () => {
+        db.close()
+        resolve(null)
+      }
     })
   } catch {
     return null
@@ -143,6 +159,10 @@ export async function writeCachedReferences(payload: CachedReferencesPayload): P
         resolve()
       }
       transaction.onerror = () => {
+        db.close()
+        resolve()
+      }
+      transaction.onabort = () => {
         db.close()
         resolve()
       }

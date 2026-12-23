@@ -66,6 +66,7 @@ import {
   useInlineEdgeEraser,
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
+import { ChangelogButton } from "@/components/changelog-button"
 import { LogButton } from "@/components/log-button"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
 import {
@@ -110,6 +111,7 @@ import {
   DEFAULT_SHADOW_SETTINGS,
   generateSubjectShadowLayer,
   hasCastShadowCache,
+  renderBlurredShadowDataUrl,
   renderCastShadowFast,
   resolveLayerOrder,
   type ExtraImageLayer,
@@ -692,14 +694,21 @@ type StudioResponse = {
   images: (GeneratedImage & {
     backgroundLayerSrc?: string
     subjectLayerSrc?: string
+    rawSubjectLayerSrc?: string
     shadowLayerSrc?: string
     shadowSettings?: ShadowSettings
+    shadowEditedManually?: boolean
+    shadowUnblurredSrc?: string
+    shadowOriginalSrc?: string
     subjectFit?: ForegroundFit | null
     subjectOffset?: { x: number; y: number }
     extraLayers?: ExtraImageLayer[]
     layerOrder?: string[]
+    layerNames?: Record<string, string>
     subjectEnabled?: boolean
     backgroundEnabled?: boolean
+    isDraft?: boolean
+    draftReason?: string
   })[]
   model: string
   outputFormat: string
@@ -718,7 +727,11 @@ type ShadowLiveJob = {
 }
 
 let nextExtraLayerSeq = 1
-function createExtraLayerId() {
+function createExtraLayerId(existingLayers: readonly { id: string }[] = []) {
+  const used = new Set(existingLayers.map((l) => l.id))
+  while (used.has(`layer-${nextExtraLayerSeq}`)) {
+    nextExtraLayerSeq += 1
+  }
   const id = `layer-${nextExtraLayerSeq}`
   nextExtraLayerSeq += 1
   return id
@@ -1094,6 +1107,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   } | null>(null)
   const [isSubjectEraserOpen, setIsSubjectEraserOpen] = useState(false)
   const [eraserInitialTarget, setEraserInitialTarget] = useState<"subject" | "shadow">("subject")
+  const [eraserTargetExtraId, setEraserTargetExtraId] = useState<string | null>(null)
   const [isExtractingStyle, setIsExtractingStyle] = useState(false)
   const [rememberKey, setRememberKey] = useState(false)
   const [hasLoadedPreferences, setHasLoadedPreferences] = useState(false)
@@ -1206,6 +1220,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   } | null>(null)
   const [draggingLayerId, setDraggingLayerId] = useState<string | null>(null)
   const [dragOverLayerId, setDragOverLayerId] = useState<string | null>(null)
+  const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState("")
   const addLayerInputRef = useRef<HTMLInputElement | null>(null)
   const [isPreparingLayers, setIsPreparingLayers] = useState(false)
   const [isApplyingAdjustments, setIsApplyingAdjustments] = useState(false)
@@ -2085,7 +2101,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setCanvasViewMode((current) => (current === "compare" ? "compare" : "result"))
 
     const total = targets.length
-    const continuationUrl = continuesResult ? targets[0]?.uploads[0]?.url ?? null : null
+    const continuationUrls = continuesResult
+      ? targets.flatMap((t) => (t.uploads[0]?.url ? [t.uploads[0].url] : []))
+      : []
     let completedCount = 0
     let firstError: unknown = null
     let activeSliceCap = total > 1 ? Math.round((1 / total) * 55) + 5 : 55
@@ -2238,16 +2256,31 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 src: compositedSrc,
                 backgroundLayerSrc: compactBgSrc,
                 subjectLayerSrc,
+                rawSubjectLayerSrc,
                 shadowLayerSrc,
                 shadowSettings,
+                shadowOriginalSrc: shadowLayerSrc,
                 subjectFit,
+                isDraft: false,
+                draftReason: undefined,
               }
             } catch (compositeError) {
-              toast.warning(
+              const compositeMsg =
                 compositeError instanceof Error
-                  ? `Subject composite skipped: ${compositeError.message}`
-                  : "Subject composite skipped."
-              )
+                  ? compositeError.message
+                  : "Subject composite failed."
+              logAppEvent({
+                level: "error",
+                source: "Subject Composite",
+                message: compositeMsg,
+              })
+              singleResponse.images[0] = {
+                ...singleResponse.images[0],
+                backgroundLayerSrc: singleResponse.images[0].src,
+                isDraft: true,
+                draftReason: compositeMsg,
+              }
+              toast.error(`Saved as Draft — ${compositeMsg}`)
             }
           } else if (aiEnhanceBackground && singleResponse.images[0]) {
             try {
@@ -2291,11 +2324,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             setUploads((current) => {
               const merged = [...current, generatedUpload]
               if (merged.length > MAX_UPLOADS) {
-                for (const dropped of merged.slice(MAX_UPLOADS)) {
+                for (const dropped of merged.slice(0, merged.length - MAX_UPLOADS)) {
                   URL.revokeObjectURL(dropped.url)
                 }
               }
-              return merged.slice(0, MAX_UPLOADS)
+              return merged.slice(-MAX_UPLOADS)
             })
             setSelectedUploadIds([generatedUpload.id])
             setActiveUploadId(generatedUpload.id)
@@ -2367,8 +2400,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       window.clearInterval(progressTimer)
       setIsGenerating(false)
 
-      if (continuationUrl) {
-        URL.revokeObjectURL(continuationUrl)
+      for (const url of continuationUrls) {
+        URL.revokeObjectURL(url)
       }
     }
   }
@@ -2595,7 +2628,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     if (!selectedImage) return
     try {
       const src = await blobToDataUrl(file)
-      const id = createExtraLayerId()
+      const id = createExtraLayerId(selectedImage.extraLayers)
       const baseName = file.name.replace(/\.[^.]+$/, "").slice(0, 22) || "Layer"
       const newLayer: ExtraImageLayer = {
         id,
@@ -2629,7 +2662,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
   function handleDuplicateActiveLayer() {
     if (!selectedImage) return
-    const id = createExtraLayerId()
+    const id = createExtraLayerId(selectedImage.extraLayers)
     let newLayer: ExtraImageLayer | null = null
 
     if (adjustLayer.startsWith("extra:")) {
@@ -2652,6 +2685,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         scale: 100,
         kind: "shadow",
         shadowSettings: { ...activeShadowSettings },
+        shadowEditedManually: selectedImage.shadowEditedManually,
+        shadowUnblurredSrc: selectedImage.shadowUnblurredSrc ?? activeShadowPreviewSrc,
+        shadowOriginalSrc: selectedImage.shadowOriginalSrc,
       }
     } else if (adjustLayer === "background" && selectedImage.backgroundLayerSrc) {
       newLayer = {
@@ -2751,7 +2787,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     const subjectSrc = selectedImage?.subjectLayerSrc
 
     let nextSrc = currentLayer.src
-    if (geomChanged && subjectSrc && hasCastShadowCache(subjectSrc)) {
+    if (currentLayer.shadowEditedManually) {
+      if (patch.blur !== undefined) {
+        const baseSrc = currentLayer.shadowUnblurredSrc ?? currentLayer.src
+        const blurred = await renderBlurredShadowDataUrl(
+          baseSrc,
+          nextSettings.blur,
+          commit ? "full" : "preview"
+        )
+        if (blurred) nextSrc = blurred
+      }
+    } else if (geomChanged && subjectSrc && hasCastShadowCache(subjectSrc)) {
       const rendered = await renderCastShadowFast(
         subjectSrc,
         nextSettings,
@@ -2778,6 +2824,59 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     )
   }
 
+  async function handleAutoMatchExtraShadowLayer(layerId: string) {
+    if (
+      !selectedImage?.backgroundLayerSrc ||
+      !selectedImage?.subjectLayerSrc ||
+      isUpdatingShadow
+    ) {
+      return
+    }
+    const currentLayer = (selectedImage.extraLayers ?? []).find((l) => l.id === layerId)
+    if (!currentLayer) return
+    setIsUpdatingShadow(true)
+    try {
+      const subjectFile =
+        uploads.find((u) => u.id === activeHistoryKey)?.file ??
+        activePreviewUpload?.file ??
+        selectedUploads[0]?.file
+      const origRefSrc = subjectFile ? await blobToDataUrl(subjectFile) : undefined
+      const baseSettings = currentLayer.shadowSettings ?? {
+        ...DEFAULT_SHADOW_SETTINGS,
+        opacity: currentLayer.opacity,
+        offsetX: currentLayer.offsetX,
+        offsetY: currentLayer.offsetY,
+      }
+      const regen = await generateSubjectShadowLayer(
+        selectedImage.subjectLayerSrc,
+        selectedImage.backgroundLayerSrc,
+        { ...baseSettings, autoFit: true },
+        origRefSrc
+      )
+      const finalSettings: ShadowSettings = { ...baseSettings, ...regen.shadowSettings }
+      setLiveExtraLayer(null)
+      updateSelectedImageExtraLayers((layers) =>
+        layers.map((l) =>
+          l.id === layerId
+            ? {
+                ...l,
+                src: regen.shadowLayerSrc,
+                opacity: finalSettings.opacity,
+                offsetX: finalSettings.offsetX ?? 0,
+                offsetY: finalSettings.offsetY ?? 0,
+                shadowSettings: finalSettings,
+                shadowEditedManually: false,
+                shadowUnblurredSrc: undefined,
+                shadowOriginalSrc: regen.shadowLayerSrc,
+              }
+            : l
+        )
+      )
+    } finally {
+      setIsUpdatingShadow(false)
+    }
+  }
+
   function handleDeleteExtraLayer(layerId: string) {
     if (liveExtraLayer?.layer.id === layerId) setLiveExtraLayer(null)
     updateSelectedImageLayersState((img) => ({
@@ -2786,6 +2885,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }))
     if (adjustLayer === `extra:${layerId}`) {
       setAdjustLayer("all")
+    }
+  }
+
+  function handleCommitLayerRename(layerId: string) {
+    const trimmed = renameDraft.trim().slice(0, 32)
+    setRenamingLayerId(null)
+    if (!trimmed) return
+    if (layerId.startsWith("extra:")) {
+      handleUpdateExtraLayer(layerId.slice(6), { name: trimmed }, true)
+      return
+    }
+    if (layerId === "subject" || layerId === "shadow" || layerId === "background") {
+      updateSelectedImageLayersState((img) => ({
+        layerNames: { ...(img.layerNames ?? {}), [layerId]: trimmed },
+      }))
     }
   }
 
@@ -2961,6 +3075,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       subjectOffset?: { x: number; y: number }
       extraLayers?: ExtraImageLayer[]
       layerOrder?: string[]
+      layerNames?: Record<string, string>
       subjectEnabled?: boolean
       backgroundEnabled?: boolean
     },
@@ -2987,6 +3102,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               subjectOffsetY: image.subjectOffset?.y ?? 0,
               extraLayers: image.extraLayers,
               layerOrder: image.layerOrder,
+              format: "png",
             })
           : image.src
       const res = await fetch(rasterSrc)
@@ -3028,6 +3144,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         subjectOffsetY: image.subjectOffset?.y ?? 0,
         extraLayers: image.extraLayers,
         layerOrder: image.layerOrder,
+        layerNames: image.layerNames,
         fileName: `${baseName}.psd`,
         onSaveBlob: saveDirectoryHandle
           ? async (blob, name) => saveBlobToDestination(blob, name)
@@ -3047,10 +3164,34 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setIsSaveMenuOpen(false)
     const toastId = toast.loading(`Saving ${saveBatchItems.length} results...`)
     try {
+      const usedBaseNames = new Set<string>()
       for (let i = 0; i < saveBatchItems.length; i += 1) {
         const { upload, image } = saveBatchItems[i]
-        const baseName = upload.file.name.replace(/\.[^.]+$/, "")
-        await exportImageFormats(image, `${baseName}-result`, chosen, upload.file)
+        const rawBase = `${upload.file.name.replace(/\.[^.]+$/, "")}-result`
+        let uniqueBase = rawBase
+        let suffix = 2
+        while (usedBaseNames.has(uniqueBase)) {
+          uniqueBase = `${rawBase}-${suffix}`
+          suffix += 1
+        }
+        usedBaseNames.add(uniqueBase)
+        const liveExtras =
+          upload.id === activeHistoryKey && liveExtraLayer?.historyKey === activeHistoryKey
+            ? (image.extraLayers ?? []).map((l) =>
+                l.id === liveExtraLayer.layer.id ? liveExtraLayer.layer : l
+              )
+            : image.extraLayers
+        const imageToExport =
+          upload.id === activeHistoryKey
+            ? {
+                ...image,
+                shadowLayerSrc: activeShadowPreviewSrc ?? image.shadowLayerSrc,
+                shadowSettings: activeShadowSettings,
+                subjectOffset: activeSubjectOffset,
+                extraLayers: liveExtras,
+              }
+            : image
+        await exportImageFormats(imageToExport, uniqueBase, chosen, upload.file)
       }
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
       toast.success(
@@ -3079,11 +3220,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         uploads.find((u) => u.id === activeHistoryKey)?.file ??
         activePreviewUpload?.file ??
         selectedUploads[0]?.file
+      const liveSelectedExtras =
+        liveExtraLayer?.historyKey === activeHistoryKey
+          ? (selectedImage.extraLayers ?? []).map((l) =>
+              l.id === liveExtraLayer.layer.id ? liveExtraLayer.layer : l
+            )
+          : selectedImage.extraLayers
       const imageToExport = {
         ...selectedImage,
         shadowLayerSrc: activeShadowPreviewSrc ?? selectedImage.shadowLayerSrc,
         shadowSettings: activeShadowSettings,
         subjectOffset: activeSubjectOffset,
+        extraLayers: liveSelectedExtras,
       }
       await exportImageFormats(imageToExport, baseName, chosen, originalFile)
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
@@ -3092,6 +3240,77 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       toast.error(error instanceof Error ? error.message : "Failed to save.")
     } finally {
       setIsExportingPsd(false)
+    }
+  }
+
+  async function handleRetryDraftComposite() {
+    const subjectFile =
+      uploads.find((u) => u.id === activeHistoryKey)?.file ??
+      activePreviewUpload?.file ??
+      selectedUploads[0]?.file
+    const bgSrc = selectedImage?.backgroundLayerSrc ?? selectedImage?.src
+    if (!selectedImage || !result || !subjectFile || !bgSrc || isHarmonizing) return
+
+    setIsHarmonizing(true)
+    const toastId = toast.loading("Retrying subject cutout & composite...")
+    try {
+      const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+      const originalShadowRefSrc = await blobToDataUrl(subjectFile)
+      const {
+        subjectLayerSrc,
+        backgroundLayerSrc: compactBgSrc,
+        subjectFit,
+      } = await harmonizeSubjectWithBackground(rawSubjectLayerSrc, bgSrc, 0.55, {
+        cleanPlate: true,
+        originalSrc: originalShadowRefSrc,
+      })
+      const { shadowLayerSrc, shadowSettings } = await generateSubjectShadowLayer(
+        subjectLayerSrc,
+        compactBgSrc,
+        undefined,
+        originalShadowRefSrc
+      )
+      const compositedSrc = await compositeLayeredResult({
+        backgroundSrc: compactBgSrc,
+        subjectSrc: subjectLayerSrc,
+        shadowSrc: shadowLayerSrc,
+        shadowOpacity: shadowSettings.opacity,
+        shadowEnabled: shadowSettings.enabled,
+      })
+      const updatedDraftImage = {
+        ...selectedImage,
+        src: compositedSrc,
+        backgroundLayerSrc: compactBgSrc,
+        subjectLayerSrc,
+        rawSubjectLayerSrc,
+        shadowLayerSrc,
+        shadowSettings,
+        shadowOriginalSrc: shadowLayerSrc,
+        subjectFit,
+        isDraft: false,
+        draftReason: undefined,
+      }
+      const retriedResponse: StudioResponse = {
+        ...result,
+        generation: result.generation + 1,
+        images: result.images.map((img, idx) =>
+          idx === selectedImageIndex ? updatedDraftImage : img
+        ),
+      }
+      setHistoryByRefId((current) => {
+        const entry = current[activeHistoryKey]
+        const kept = entry ? entry.items.slice(0, entry.index + 1) : []
+        const items = [...kept, retriedResponse].slice(-5)
+        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+      })
+      toast.success("Subject composite restored.")
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Retry subject composite failed."
+      logAppEvent({ level: "error", source: "Subject Composite", message: msg })
+      toast.error(msg)
+    } finally {
+      toast.dismiss(toastId)
+      setIsHarmonizing(false)
     }
   }
 
@@ -3107,8 +3326,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setIsHarmonizing(true)
     const toastId = toast.loading("Matching subject tone to background...")
     try {
+      const sourceSubjectSrc = selectedImage.rawSubjectLayerSrc ?? selectedImage.subjectLayerSrc
       const { subjectLayerSrc } = await harmonizeSubjectWithBackground(
-        selectedImage.subjectLayerSrc,
+        sourceSubjectSrc,
         selectedImage.backgroundLayerSrc,
         0.55,
         { cleanPlate: true }
@@ -3120,17 +3340,27 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         shadowSrc: selectedImage.shadowLayerSrc,
         shadowOpacity: shadowSettings.opacity,
         shadowEnabled: shadowSettings.enabled,
+        subjectEnabled: selectedImage.subjectEnabled !== false,
+        backgroundEnabled: selectedImage.backgroundEnabled !== false,
+        shadowOffsetX: shadowSettings.offsetX ?? 0,
+        shadowOffsetY: shadowSettings.offsetY ?? 0,
+        subjectOffsetX: selectedImage.subjectOffset?.x ?? 0,
+        subjectOffsetY: selectedImage.subjectOffset?.y ?? 0,
+        extraLayers: selectedImage.extraLayers,
+        layerOrder: selectedImage.layerOrder,
       })
+      const updatedHarmonizedImage = {
+        ...selectedImage,
+        src: compositedSrc,
+        subjectLayerSrc,
+        rawSubjectLayerSrc: sourceSubjectSrc,
+      }
       const harmonizedResponse: StudioResponse = {
         ...result,
         generation: result.generation + 1,
-        images: [
-          {
-            ...selectedImage,
-            src: compositedSrc,
-            subjectLayerSrc,
-          },
-        ],
+        images: result.images.map((img, idx) =>
+          idx === selectedImageIndex ? updatedHarmonizedImage : img
+        ),
       }
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
@@ -3152,21 +3382,27 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   async function handleApplySubjectEraser({
     subjectLayerSrc,
     shadowLayerSrc: editedShadowLayerSrc,
+    shadowEdited,
     compositedSrc,
   }: {
     subjectLayerSrc: string
     shadowLayerSrc?: string
+    shadowEdited?: boolean
     compositedSrc: string
   }) {
     if (!selectedImage || !result) return
     const isCutoutOnly = result.model === "ben2-cutout"
     let nextShadowLayerSrc = editedShadowLayerSrc ?? selectedImage.shadowLayerSrc
-    let nextShadowSettings = editedShadowLayerSrc
-      ? { ...activeShadowSettings, offsetX: 0, offsetY: 0 }
-      : activeShadowSettings
+    let nextShadowSettings = activeShadowSettings
     let nextCompositedSrc = isCutoutOnly ? subjectLayerSrc : compositedSrc
 
-    if (!isCutoutOnly && !editedShadowLayerSrc && selectedImage.backgroundLayerSrc && selectedImage.shadowLayerSrc) {
+    if (
+      !isCutoutOnly &&
+      !editedShadowLayerSrc &&
+      !selectedImage.shadowEditedManually &&
+      selectedImage.backgroundLayerSrc &&
+      selectedImage.shadowLayerSrc
+    ) {
       try {
         const subjectFile =
           uploads.find((u) => u.id === activeHistoryKey)?.file ??
@@ -3193,20 +3429,46 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       }
     }
 
+    const nextEditedManually = shadowEdited ? true : selectedImage.shadowEditedManually
+    const editingExtraShadow = Boolean(eraserTargetExtraId && editedShadowLayerSrc)
+    const nextExtraLayers = editingExtraShadow
+      ? (selectedImage.extraLayers ?? []).map((l) =>
+          l.id === eraserTargetExtraId
+            ? {
+                ...l,
+                src: editedShadowLayerSrc!,
+                shadowEditedManually: shadowEdited ? true : l.shadowEditedManually,
+                shadowUnblurredSrc: shadowEdited ? editedShadowLayerSrc : l.shadowUnblurredSrc,
+                shadowOriginalSrc: l.shadowOriginalSrc ?? l.src,
+              }
+            : l
+        )
+      : selectedImage.extraLayers
+    const updatedErasedImage = {
+      ...selectedImage,
+      src: nextCompositedSrc,
+      backgroundLayerSrc: isCutoutOnly ? undefined : selectedImage.backgroundLayerSrc,
+      subjectLayerSrc,
+      shadowLayerSrc: editingExtraShadow ? selectedImage.shadowLayerSrc : nextShadowLayerSrc,
+      shadowSettings: editingExtraShadow ? selectedImage.shadowSettings : nextShadowSettings,
+      shadowEditedManually: editingExtraShadow
+        ? selectedImage.shadowEditedManually
+        : nextEditedManually,
+      shadowUnblurredSrc: editingExtraShadow
+        ? selectedImage.shadowUnblurredSrc
+        : shadowEdited
+          ? editedShadowLayerSrc
+          : selectedImage.shadowUnblurredSrc,
+      shadowOriginalSrc: selectedImage.shadowOriginalSrc,
+      extraLayers: nextExtraLayers,
+      subjectOffset: activeSubjectOffset,
+    }
     const nextResponse: StudioResponse = {
       ...result,
       generation: result.generation + 1,
-      images: [
-        {
-          ...selectedImage,
-          src: nextCompositedSrc,
-          backgroundLayerSrc: isCutoutOnly ? undefined : selectedImage.backgroundLayerSrc,
-          subjectLayerSrc,
-          shadowLayerSrc: nextShadowLayerSrc,
-          shadowSettings: nextShadowSettings,
-          subjectOffset: { x: 0, y: 0 },
-        },
-      ],
+      images: result.images.map((img, idx) =>
+        idx === selectedImageIndex ? updatedErasedImage : img
+      ),
     }
     setHistoryByRefId((current) => {
       const entry = current[activeHistoryKey]
@@ -3220,6 +3482,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     if (liveSubjectOffset?.subjectSrc === selectedImage.subjectLayerSrc) {
       setLiveSubjectOffset(null)
     }
+    if (liveExtraLayer?.layer.id === eraserTargetExtraId) {
+      setLiveExtraLayer(null)
+    }
+    setEraserTargetExtraId(null)
     setIsSubjectEraserOpen(false)
     toast.success("Subject edge cleaned")
   }
@@ -3253,17 +3519,43 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       selectedImage?.subjectLayerSrc &&
       (selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout")
   )
+  const eraserTargetExtra = eraserTargetExtraId
+    ? activeExtraLayers.find((l) => l.id === eraserTargetExtraId)
+    : undefined
   const inlineEraser = useInlineEdgeEraser({
     open: isInlineEraserActive,
     backgroundSrc: selectedImage?.backgroundLayerSrc || selectedImage?.subjectLayerSrc,
     subjectSrc: selectedImage?.subjectLayerSrc,
-    shadowSrc: activeShadowPreviewSrc,
-    shadowOpacity: activeShadowSettings.opacity,
-    shadowEnabled: showShadowLayer && activeShadowSettings.enabled,
-    shadowOffsetX: activeShadowSettings.offsetX ?? 0,
-    shadowOffsetY: activeShadowSettings.offsetY ?? 0,
-    subjectOffsetX: activeSubjectOffset.x,
-    subjectOffsetY: activeSubjectOffset.y,
+    shadowSrc: eraserTargetExtra ? eraserTargetExtra.src : activeShadowPreviewSrc,
+    shadowOpacity: eraserTargetExtra
+      ? eraserTargetExtra.opacity
+      : activeShadowSettings.opacity,
+    shadowEnabled: eraserTargetExtra
+      ? eraserTargetExtra.visible
+      : showShadowLayer && activeShadowSettings.enabled,
+    shadowBlendMode: eraserTargetExtra ? eraserTargetExtra.blendMode : "multiply",
+    editingExtraId: eraserTargetExtra ? eraserTargetExtra.id : null,
+    shadowRestoreSrc: eraserTargetExtra
+      ? (eraserTargetExtra.shadowOriginalSrc ??
+          (eraserTargetExtra.kind === "shadow"
+            ? selectedImage?.shadowOriginalSrc
+            : eraserTargetExtra.src))
+      : selectedImage?.shadowOriginalSrc,
+    onRequestShadowRestoreSrc:
+      (!eraserTargetExtra || eraserTargetExtra.kind === "shadow") &&
+      selectedImage?.subjectLayerSrc &&
+      selectedImage?.backgroundLayerSrc
+        ? async () => {
+            const subj = selectedImage.subjectLayerSrc!
+            const bg = selectedImage.backgroundLayerSrc!
+            const s = eraserTargetExtra?.shadowSettings ?? activeShadowSettings
+            if (hasCastShadowCache(subj)) {
+              return renderCastShadowFast(subj, s, "full")
+            }
+            const res = await generateSubjectShadowLayer(subj, bg, { ...s, autoFit: false })
+            return res.shadowLayerSrc
+          }
+        : undefined,
     originalSrc: activePreviewUpload?.url ?? selectedUploads[0]?.url,
     subjectFit: selectedImage?.subjectFit,
     cutoutOnly: result?.model === "ben2-cutout",
@@ -3271,7 +3563,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     pan: canvasPan,
     onPanChange: setCanvasPan,
     onApply: handleApplySubjectEraser,
-    onClose: () => setIsSubjectEraserOpen(false),
+    onClose: () => {
+      setIsSubjectEraserOpen(false)
+      setEraserTargetExtraId(null)
+    },
   })
 
   // Pre-warm cast silhouette cache silently once per selected image so first slider drag is instant.
@@ -3405,6 +3700,20 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         settings: nextSettings,
         previewSrc: prev && prev.subjectSrc === subjectSrc ? prev.previewSrc : undefined,
       }))
+      if (selectedImage.shadowEditedManually) {
+        if (patch.blur !== undefined) {
+          const baseSrc = selectedImage.shadowUnblurredSrc ?? selectedImage.shadowLayerSrc
+          if (baseSrc) {
+            void renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "preview").then((url) => {
+              if (!url) return
+              setLiveShadow((prev) =>
+                prev && prev.subjectSrc === subjectSrc ? { ...prev, previewSrc: url } : prev
+              )
+            })
+          }
+        }
+        return
+      }
       if (geomChanged && hasCastShadowCache(subjectSrc)) {
         void runLiveShadow({
           subjectSrc,
@@ -3427,7 +3736,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       let nextShadowSrc =
         (liveShadow && liveShadow.subjectSrc === subjectSrc && liveShadow.previewSrc) ||
         selectedImage.shadowLayerSrc
-      if (geomChanged && hasCastShadowCache(subjectSrc)) {
+      if (selectedImage.shadowEditedManually) {
+        if (patch.blur !== undefined) {
+          const baseSrc = selectedImage.shadowUnblurredSrc ?? selectedImage.shadowLayerSrc
+          if (baseSrc) {
+            nextShadowSrc =
+              (await renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "full")) ??
+              nextShadowSrc
+          }
+        }
+      } else if (geomChanged && hasCastShadowCache(subjectSrc)) {
         nextShadowSrc =
           (await renderCastShadowFast(subjectSrc, nextSettings, "full")) ?? nextShadowSrc
       }
@@ -3489,6 +3807,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           ...nextImages[selectedImageIndex],
           shadowLayerSrc: regen.shadowLayerSrc,
           shadowSettings: finalSettings,
+          shadowEditedManually: false,
+          shadowUnblurredSrc: undefined,
+          shadowOriginalSrc: regen.shadowLayerSrc,
         }
         items[entry.index] = { ...active, images: nextImages }
         return { ...current, [activeHistoryKey]: { ...entry, items } }
@@ -3875,6 +4196,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let finalSrc = regionSrc
     let backgroundLayerSrc: string | undefined
     let subjectLayerSrc: string | undefined
+    let rawSubjectLayerSrc = prevLayeredImg.rawSubjectLayerSrc
+    let isDraft = false
+    let draftReason: string | undefined
     let shadowLayerSrc = prevLayeredImg.shadowLayerSrc
     let shadowSettings = prevLayeredImg.shadowSettings
     const subjectFit = prevLayeredImg.subjectFit
@@ -3910,7 +4234,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     } else if (preserveOriginalSubject && subjectFile) {
       try {
         backgroundLayerSrc = finalSrc
-        const rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
+        rawSubjectLayerSrc = await cutoutOriginalSubjectDataUrl(subjectFile)
         const harmonized = await harmonizeSubjectWithBackground(
           rawSubjectLayerSrc,
           backgroundLayerSrc,
@@ -3918,8 +4242,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         )
         finalSrc = harmonized.compositedSrc
         subjectLayerSrc = harmonized.subjectLayerSrc
-      } catch {
-        backgroundLayerSrc = undefined
+      } catch (err) {
+        isDraft = true
+        draftReason = err instanceof Error ? err.message : "Subject composite failed."
+        logAppEvent({ level: "error", source: "Subject Composite", message: draftReason })
+        toast.error(`Saved as Draft — ${draftReason}`)
         subjectLayerSrc = undefined
         shadowLayerSrc = undefined
         shadowSettings = undefined
@@ -3927,18 +4254,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
 
     const editedResponse: StudioResponse = {
-      endpoint: payload.endpoint || endpoint,
-      generation: (result?.generation ?? 0) + 1,
-      images: [
-        {
-          ...payload.images[0],
-          src: finalSrc,
-          backgroundLayerSrc,
-          subjectLayerSrc,
-          shadowLayerSrc,
-          shadowSettings,
-          subjectFit,
-          subjectOffset,
+        endpoint: payload.endpoint || endpoint,
+        generation: (result?.generation ?? 0) + 1,
+        images: [
+          {
+            ...payload.images[0],
+            src: finalSrc,
+            backgroundLayerSrc,
+            subjectLayerSrc,
+            rawSubjectLayerSrc,
+            shadowLayerSrc,
+            shadowSettings,
+            subjectFit,
+            subjectOffset,
+            isDraft,
+            draftReason,
           extraLayers,
           layerOrder,
           subjectEnabled,
@@ -4016,6 +4346,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             <span className="rounded-full border bg-muted/40 px-2 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
               v{packageJson.version}
             </span>
+            <ChangelogButton />
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
             <UpdateButton />
@@ -4852,7 +5183,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         if (id === "subject") {
                           return {
                             id: "subject",
-                            label: "Subject",
+                            label: selectedImage?.layerNames?.subject || "Subject",
                             hasEye: hasLayers,
                             visible: showSubjectLayer,
                             onToggleEye: () => handleToggleLayerVisibility("subject"),
@@ -4862,7 +5193,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         if (id === "shadow" && selectedImage?.shadowLayerSrc) {
                           return {
                             id: "shadow",
-                            label: "Shadow",
+                            label: selectedImage?.layerNames?.shadow || "Shadow",
                             hasEye: hasLayers,
                             visible: showShadowLayer,
                             onToggleEye: () => handleToggleLayerVisibility("shadow"),
@@ -4872,7 +5203,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         if (id === "background") {
                           return {
                             id: "background",
-                            label: "Background",
+                            label: selectedImage?.layerNames?.background || "Background",
                             hasEye: hasLayers,
                             visible: showBackgroundLayer,
                             onToggleEye: () => handleToggleLayerVisibility("background"),
@@ -4983,7 +5314,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 role="button"
                                 tabIndex={layer.disabled ? -1 : 0}
                                 aria-disabled={layer.disabled}
-                                draggable={isReorderable}
+                                draggable={isReorderable && renamingLayerId !== layer.id}
                                 onDragStart={(e) => {
                                   if (!isReorderable) return
                                   setDraggingLayerId(layer.id)
@@ -5062,7 +5393,38 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                     ◆
                                   </span>
                                 )}
-                                <span className="flex-1 truncate">{layer.label}</span>
+                                {renamingLayerId === layer.id ? (
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={renameDraft}
+                                    onChange={(e) => setRenameDraft(e.target.value)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onBlur={() => handleCommitLayerRename(layer.id)}
+                                    onKeyDown={(e) => {
+                                      e.stopPropagation()
+                                      if (e.key === "Enter") {
+                                        handleCommitLayerRename(layer.id)
+                                      } else if (e.key === "Escape") {
+                                        setRenamingLayerId(null)
+                                      }
+                                    }}
+                                    className="h-5 flex-1 min-w-0 rounded border border-primary/50 bg-background px-1 text-[11px] text-foreground outline-none"
+                                  />
+                                ) : (
+                                  <span
+                                    onDoubleClick={(e) => {
+                                      if (layer.id === "all" || layer.disabled) return
+                                      e.stopPropagation()
+                                      setRenamingLayerId(layer.id)
+                                      setRenameDraft(layer.label)
+                                    }}
+                                    title={layer.id !== "all" ? "Double-click to rename" : undefined}
+                                    className="flex-1 truncate"
+                                  >
+                                    {layer.label}
+                                  </span>
+                                )}
                                 {layer.badge && (
                                   <span className="rounded bg-muted px-1.5 py-0.5 text-[9.5px] font-medium capitalize text-muted-foreground">
                                     {layer.badge}
@@ -5087,6 +5449,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         </div>
                       )
                     })()}
+                    {isInlineEraserActive && (
+                      <div className="rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-[10.5px] text-foreground">
+                        <strong>Opacity</strong>, <strong>Move</strong>, <strong>Color</strong> bisa digeser barengan; klik <strong>Apply</strong> untuk simpan sapuan.
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-1.5">
                     {selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc ? (
                       <div className="flex flex-col gap-2">
                         {adjustLayer === "shadow" && selectedImage.shadowLayerSrc && !showShadowLayer && (
@@ -5314,7 +5682,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               </div>
                               <Slider
                                 min={2}
-                                max={40}
+                                max={120}
                                 step={1}
                                 value={[activeShadowSettings.blur]}
                                 onValueChange={(vals) => {
@@ -5336,6 +5704,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               variant="outline"
                               size="sm"
                               onClick={() => {
+                                setEraserTargetExtraId(null)
                                 setEraserInitialTarget("shadow")
                                 if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
                                 setIsSubjectEraserOpen(true)
@@ -5353,7 +5722,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         Enable Preserve original subject to adjust Subject &amp; Background separately.
                       </p>
                     )}
+                    </div>
                   </div>
+                  <div>
                   {adjustLayer.startsWith("extra:") && (() => {
                     const activeExtra = activeExtraLayers.find(
                       (l) => `extra:${l.id}` === adjustLayer
@@ -5403,6 +5774,14 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               }}
                             />
                           </div>
+                          <button
+                            type="button"
+                            disabled={isUpdatingShadow}
+                            onClick={() => void handleAutoMatchExtraShadowLayer(activeExtra.id)}
+                            className="w-full rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-primary/20 disabled:opacity-50"
+                          >
+                            {isUpdatingShadow ? "Matching..." : "Auto-match original shadow"}
+                          </button>
                           <div className="space-y-1">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="text-muted-foreground">Direction</span>
@@ -5554,7 +5933,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             </div>
                             <Slider
                               min={2}
-                              max={40}
+                              max={120}
                               step={1}
                               value={[shSettings.blur]}
                               onValueChange={(vals) => {
@@ -5571,6 +5950,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               }}
                             />
                           </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setEraserTargetExtraId(activeExtra.id)
+                              setEraserInitialTarget("shadow")
+                              if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                              setIsSubjectEraserOpen(true)
+                            }}
+                            className="h-7 w-full text-xs"
+                          >
+                            <EraserIcon data-icon="inline-start" />
+                            Clean Shadow Edge (Eraser)
+                          </Button>
                         </div>
                       )
                     }
@@ -5781,6 +6175,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             }}
                           />
                         </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setEraserTargetExtraId(activeExtra.id)
+                            setEraserInitialTarget("shadow")
+                            if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                            setIsSubjectEraserOpen(true)
+                          }}
+                          className="h-7 w-full text-xs"
+                        >
+                          <EraserIcon data-icon="inline-start" />
+                          Clean Layer Edge (Eraser)
+                        </Button>
                       </div>
                     )
                   })()}
@@ -5952,6 +6361,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             variant="outline"
                             size="sm"
                             onClick={() => {
+                              setEraserTargetExtraId(null)
                               setEraserInitialTarget("subject")
                               if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
                               setIsSubjectEraserOpen(true)
@@ -5999,6 +6409,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                     </div>
                   </FieldGroup>
                   )}
+                  </div>
                 </Section>
               </div>
             )}
@@ -6434,6 +6845,23 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       </button>
                     )}
                   </div>
+
+                  {selectedImage?.isDraft && (
+                    <div
+                      className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300"
+                      title={selectedImage.draftReason || "Subject composite failed — saved as draft"}
+                    >
+                      <span className="font-semibold">Draft</span>
+                      <button
+                        type="button"
+                        disabled={isHarmonizing}
+                        onClick={() => void handleRetryDraftComposite()}
+                        className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/35 disabled:opacity-50"
+                      >
+                        Retry Subject
+                      </button>
+                    </div>
+                  )}
 
                   <div
                     role="tablist"
@@ -7694,35 +8122,53 @@ function ZoomableImage({
                   />
                 </div>
               ) : null}
-              {shadowSrc &&
-                (eraser?.active && eraser.hasShadow ? (
+              {shadowSrc && !(eraser?.active && eraser.hasShadow && !eraser.editingExtraId) && (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  alt={`${alt} shadow`}
+                  draggable={false}
+                  src={shadowSrc}
+                  style={{
+                    zIndex: zIndexFor("shadow"),
+                    opacity: shadowOpacity,
+                    mixBlendMode: "multiply",
+                    transform:
+                      shadowOffsetX || shadowOffsetY
+                        ? `translate(${shadowOffsetX}%, ${shadowOffsetY}%)`
+                        : undefined,
+                  }}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                />
+              )}
+              {eraser?.active && eraser.hasShadow && (() => {
+                const editingExtra = eraser.editingExtraId
+                  ? (extraLayers ?? []).find((l) => l.id === eraser.editingExtraId)
+                  : undefined
+                const ex = editingExtra ? editingExtra.offsetX : shadowOffsetX
+                const ey = editingExtra ? editingExtra.offsetY : shadowOffsetY
+                const es = editingExtra ? (editingExtra.scale ?? 100) / 100 : 1
+                return (
                   <canvas
                     ref={eraserShadowCanvasRef}
                     style={{
-                      zIndex: zIndexFor("shadow"),
-                      opacity: shadowOpacity,
-                      mixBlendMode: "multiply",
-                    }}
-                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                  />
-                ) : (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  <img
-                    alt={`${alt} shadow`}
-                    draggable={false}
-                    src={shadowSrc}
-                    style={{
-                      zIndex: zIndexFor("shadow"),
-                      opacity: shadowOpacity,
-                      mixBlendMode: "multiply",
+                      zIndex: zIndexFor(
+                        eraser.editingExtraId ? `extra:${eraser.editingExtraId}` : "shadow"
+                      ),
+                      opacity: editingExtra
+                        ? editingExtra.opacity / 100
+                        : shadowSrc
+                          ? shadowOpacity
+                          : 1,
+                      mixBlendMode: eraser.shadowBlendMode,
                       transform:
-                        shadowOffsetX || shadowOffsetY
-                          ? `translate(${shadowOffsetX}%, ${shadowOffsetY}%)`
+                        ex || ey || es !== 1
+                          ? `translate(${ex}%, ${ey}%) scale(${es})`
                           : undefined,
                     }}
                     className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                   />
-                ))}
+                )
+              })()}
               {eraser?.active ? (
                 <canvas
                   ref={eraserSubjectCanvasRef}
@@ -7737,6 +8183,10 @@ function ZoomableImage({
                     zIndex: zIndexFor("subject"),
                     filter: overlayFilter,
                     opacity: overlaySrc ? 1 : 0,
+                    transform:
+                      overlayOffsetX || overlayOffsetY
+                        ? `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`
+                        : undefined,
                     cursor: eraser.isPanTool ? (eraser.isPanning ? "grabbing" : "grab") : "none",
                   }}
                   className="absolute inset-0 h-full w-full touch-none object-contain"
@@ -7761,7 +8211,7 @@ function ZoomableImage({
                 )
               )}
               {(extraLayers ?? [])
-                .filter((l) => l.visible && l.opacity > 0)
+                .filter((l) => l.visible && l.opacity > 0 && l.id !== eraser?.editingExtraId)
                 .map((l) => {
                   const b = l.brightness ?? 100
                   const c = l.contrast ?? 100
@@ -7798,6 +8248,7 @@ function ZoomableImage({
           <div
             className="pointer-events-none absolute inset-0"
             style={{
+              zIndex: (extraLayers?.length ?? 0) + 10,
               background: `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${(vignette / 100) * 0.85}) 100%)`,
             }}
           />

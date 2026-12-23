@@ -1,11 +1,8 @@
-import { execFile } from "node:child_process"
+import { spawn } from "node:child_process"
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { promisify } from "node:util"
 import { NextResponse } from "next/server"
-
-const execFileAsync = promisify(execFile)
 
 const UPSCAYL_BASE_DIR =
   process.env.FCI_UPSCAYL_DIR || path.join(process.cwd(), "tools", "upscayl-ncnn")
@@ -28,6 +25,83 @@ function runSerializedUpscale<T>(task: () => Promise<T>): Promise<T> {
   return next
 }
 
+function runUpscaleWithIdleWatchdog(
+  exePath: string,
+  args: string[],
+  idleTimeoutMs = 90_000,
+  maxTotalMs = 900_000
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exePath, args, { windowsHide: true })
+    let outputTail = ""
+    let settled = false
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    let maxTimer: ReturnType<typeof setTimeout> | null = null
+
+    const cleanup = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      if (maxTimer) clearTimeout(maxTimer)
+    }
+
+    const killAndReject = (errMsg: string) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      let resolved = false
+      const finish = () => {
+        if (resolved) return
+        resolved = true
+        reject(new Error(errMsg))
+      }
+      child.once("close", finish)
+      setTimeout(finish, 2000)
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        finish()
+      }
+    }
+
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        killAndReject(`Upscaler stalled for ${Math.round(idleTimeoutMs / 1000)}s.\n${outputTail}`)
+      }, idleTimeoutMs)
+    }
+
+    const appendOutput = (chunk: Buffer) => {
+      outputTail = (outputTail + chunk.toString("utf8")).slice(-2000)
+      resetIdle()
+    }
+
+    child.stdout?.on("data", appendOutput)
+    child.stderr?.on("data", appendOutput)
+
+    child.on("error", (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    })
+
+    child.on("close", (code) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (code === 0) {
+        resolve()
+      } else {
+        reject(new Error(`Upscaler exited with code ${code}.\n${outputTail}`))
+      }
+    })
+
+    resetIdle()
+    maxTimer = setTimeout(() => {
+      killAndReject(`Upscaler exceeded max ${Math.round(maxTotalMs / 60_000)}m limit.`)
+    }, maxTotalMs)
+  })
+}
+
 export async function POST(request: Request) {
   let tempDir: string | null = null
   try {
@@ -40,10 +114,15 @@ export async function POST(request: Request) {
       )
     }
 
-    const body = (await request.json()) as {
-      imageDataUrl?: string
-      scale?: number
-      tile?: number
+    let body: { imageDataUrl?: string; scale?: number; tile?: number }
+    try {
+      body = (await request.json()) as {
+        imageDataUrl?: string
+        scale?: number
+        tile?: number
+      }
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body." }, { status: 400 })
     }
     const imageDataUrl = body?.imageDataUrl
     if (!imageDataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageDataUrl)) {
@@ -80,26 +159,22 @@ export async function POST(request: Request) {
     }
 
     await runSerializedUpscale(() =>
-      execFileAsync(
-        UPSCAYL_EXE,
-        [
-          "-i",
-          inputPath,
-          "-o",
-          outputPath,
-          "-m",
-          MODELS_DIR,
-          "-n",
-          modelName,
-          "-s",
-          scale,
-          "-t",
-          tile,
-          "-f",
-          "png",
-        ],
-        { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
-      )
+      runUpscaleWithIdleWatchdog(UPSCAYL_EXE, [
+        "-i",
+        inputPath,
+        "-o",
+        outputPath,
+        "-m",
+        MODELS_DIR,
+        "-n",
+        modelName,
+        "-s",
+        scale,
+        "-t",
+        tile,
+        "-f",
+        "png",
+      ])
     )
 
     const outBuffer = await readFile(outputPath)

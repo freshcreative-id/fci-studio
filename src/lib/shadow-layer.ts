@@ -31,7 +31,7 @@ export const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
   mode: "cast",
   opacity: 100,
   directionDeg: 22,
-  blur: 2,
+  blur: 18,
   offsetX: 0,
   offsetY: 0,
   widthPct: 100,
@@ -1006,6 +1006,40 @@ export async function renderCastShadowFast(
 }
 
 /**
+ * Blurs an already-cropped/edited shadow layer without regenerating from the uncropped silhouette.
+ */
+export async function renderBlurredShadowDataUrl(
+  shadowSrc: string,
+  blur: number,
+  quality: "preview" | "full" = "preview"
+): Promise<string | null> {
+  const bitmap = await loadImageBitmap(shadowSrc)
+  try {
+    const maxDim = quality === "preview" ? 720 : Math.max(bitmap.width, bitmap.height)
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height))
+    const w = Math.max(32, Math.round(bitmap.width * scale))
+    const h = Math.max(32, Math.round(bitmap.height * scale))
+    const out = new OffscreenCanvas(w, h)
+    const ctx = out.getContext("2d", { willReadFrequently: true })
+    if (!ctx) return null
+    const blurPx = Math.max(0, ((Math.max(2, blur) - 2) / 1024) * h)
+    if (blurPx > 0.2) {
+      ctx.filter = `blur(${blurPx.toFixed(1)}px)`
+    }
+    ctx.drawImage(bitmap, 0, 0, w, h)
+    ctx.filter = "none"
+    const blob = await out.convertToBlob(
+      quality === "preview" ? { type: "image/webp", quality: 0.78 } : { type: "image/png" }
+    )
+    out.width = 0
+    out.height = 0
+    return await blobToDataUrl(blob)
+  } finally {
+    bitmap.close()
+  }
+}
+
+/**
  * Generates a separate transparent PNG shadow layer ("original" differential 3D shadow
  * or "cast" directional floor + contact shadow).
  */
@@ -1074,7 +1108,7 @@ export async function generateSubjectShadowLayer(
     const requestedMode: ShadowMode =
       overrideSettings?.mode ?? "cast"
 
-    const blurVal = overrideSettings?.blur ?? 2
+    const blurVal = overrideSettings?.blur ?? 18
     const blurPx = Math.max(0.5, (blurVal / 1024) * sh)
     const [sr, sg, sb] = lighting.shadowRgb
 
@@ -1149,7 +1183,17 @@ export async function generateSubjectShadowLayer(
         rememberCastCache(subjectSrc, silCanvas, geom, lighting.shadowRgb)
 
         const builtCast = buildCastShadowCanvas(silCanvas, geom, castDir, castWall, castDepth, blurPx)
-        sCtx.drawImage(builtCast, 0, 0)
+        const widthRatio = Math.max(0.3, Math.min(2, (overrideSettings?.widthPct ?? 100) / 100))
+        if (Math.abs(widthRatio - 1) > 0.005) {
+          sCtx.save()
+          sCtx.translate(centerX, 0)
+          sCtx.scale(widthRatio, 1)
+          sCtx.translate(-centerX, 0)
+          sCtx.drawImage(builtCast, 0, 0)
+          sCtx.restore()
+        } else {
+          sCtx.drawImage(builtCast, 0, 0)
+        }
         builtCast.width = 0
         builtCast.height = 0
       }
@@ -1157,7 +1201,17 @@ export async function generateSubjectShadowLayer(
 
     const cachedEntry = castCache.get(subjectSrc)
     if (cachedEntry) {
-      drawContactShadow(sCtx, cachedEntry.contactSil, blurPx)
+      const widthRatio = Math.max(0.3, Math.min(2, (overrideSettings?.widthPct ?? 100) / 100))
+      if (Math.abs(widthRatio - 1) > 0.005) {
+        sCtx.save()
+        sCtx.translate(centerX, 0)
+        sCtx.scale(widthRatio, 1)
+        sCtx.translate(-centerX, 0)
+        drawContactShadow(sCtx, cachedEntry.contactSil, blurPx)
+        sCtx.restore()
+      } else {
+        drawContactShadow(sCtx, cachedEntry.contactSil, blurPx)
+      }
     }
 
     const shadowSettings: ShadowSettings = {
@@ -1217,6 +1271,9 @@ export type ExtraImageLayer = {
   warmth?: number
   kind?: "shadow" | "subject" | "background" | "image"
   shadowSettings?: ShadowSettings
+  shadowEditedManually?: boolean
+  shadowUnblurredSrc?: string
+  shadowOriginalSrc?: string
 }
 
 function drawExtraLayerOnCtx(
@@ -1312,6 +1369,7 @@ export async function compositeLayeredResult({
   subjectOffsetY = 0,
   extraLayers = [],
   layerOrder,
+  format,
 }: {
   backgroundSrc: string
   subjectSrc: string
@@ -1326,6 +1384,7 @@ export async function compositeLayeredResult({
   subjectOffsetY?: number
   extraLayers?: ExtraImageLayer[]
   layerOrder?: string[]
+  format?: "jpeg" | "png"
 }): Promise<string> {
   const visibleExtras = extraLayers.filter((l) => l.visible && l.opacity > 0)
   const [bgBitmap, fgBitmap, shBitmap, ...extraBitmaps] = await Promise.all([
@@ -1378,9 +1437,10 @@ export async function compositeLayeredResult({
       }
     }
 
+    const usePng = format === "png" || !backgroundEnabled
     const blob = await canvas.convertToBlob({
-      type: backgroundEnabled ? "image/jpeg" : "image/png",
-      quality: 0.93,
+      type: usePng ? "image/png" : "image/jpeg",
+      quality: usePng ? undefined : 0.93,
     })
     return await blobToDataUrl(blob)
   } finally {

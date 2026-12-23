@@ -219,25 +219,24 @@ export async function POST(request: Request) {
       }
     }
 
-    endpoint = normalizeImageEndpoint(getText(incomingFormData, "endpoint"), images.length > 0, locale)
+    let effectivePrompt = prompt
+    const editImages = styleImages.length > 0 ? [...images, ...styleImages] : images
+    endpoint = normalizeImageEndpoint(getText(incomingFormData, "endpoint"), editImages.length > 0, locale)
     const baseURL = normalizeOpenAIBaseURL(getText(incomingFormData, "endpoint"), locale)
     // Region edits always return PNG to avoid mask-edge compression artifacts.
     const outputFormat = mask ? "png" : getOutputFormat(incomingFormData)
-    const imageCount = Number(getText(incomingFormData, "imageCount", "1"))
+    const rawImageCount = Number(getText(incomingFormData, "imageCount", "1"))
     const background = getBackground(incomingFormData)
-    const n = Math.min(Math.max(imageCount, 1), 4)
+    const n = Number.isFinite(rawImageCount) ? Math.min(Math.max(Math.round(rawImageCount), 1), 4) : 1
     const client = new OpenAI({
       apiKey,
       baseURL,
       maxRetries: 0,
     })
 
-    let effectivePrompt = prompt
-    let editImages = images
     if (styleImages.length > 0) {
       // Pass the compact target (Image 1) + compressed style reference (Image 2+) directly
       // to the image model without an extra Vision API call or bloated blueprint text.
-      editImages = [...images, ...styleImages]
 
       const roles =
         "IMAGE ROLES: Image 1 is the target photo and the ONLY source of composition—keep its exact framing, crop, camera distance, and background architecture. " +

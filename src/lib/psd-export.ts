@@ -43,7 +43,18 @@ async function extraLayerToCanvas(
     const drawH = bitmap.height * baseScale * scaleFactor
     const cx = width / 2 + (layer.offsetX / 100) * width
     const cy = height / 2 + (layer.offsetY / 100) * height
+    const filterParts: string[] = []
+    if ((layer.brightness ?? 100) !== 100) filterParts.push(`brightness(${layer.brightness}%)`)
+    if ((layer.contrast ?? 100) !== 100) filterParts.push(`contrast(${layer.contrast}%)`)
+    if ((layer.saturation ?? 100) !== 100) filterParts.push(`saturate(${layer.saturation}%)`)
+    const warmth = layer.warmth ?? 0
+    if (warmth > 0) filterParts.push(`sepia(${Math.min(100, warmth * 0.6)}%) saturate(${100 + warmth * 0.4}%)`)
+    if (warmth < 0) filterParts.push(`hue-rotate(${warmth * 0.25}deg)`)
+    if (filterParts.length > 0) {
+      ctx.filter = filterParts.join(" ")
+    }
     ctx.drawImage(bitmap, cx - drawW / 2, cy - drawH / 2, drawW, drawH)
+    ctx.filter = "none"
     return canvas
   } finally {
     bitmap.close()
@@ -66,6 +77,7 @@ export async function exportResultAsPsd({
   subjectOffsetY = 0,
   extraLayers = [],
   layerOrder,
+  layerNames,
   fileName,
   onSaveBlob,
 }: {
@@ -84,11 +96,15 @@ export async function exportResultAsPsd({
   subjectOffsetY?: number
   extraLayers?: ExtraImageLayer[]
   layerOrder?: string[]
+  layerNames?: Record<string, string>
   fileName: string
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
   const hasLayers = Boolean(backgroundLayerSrc && subjectLayerSrc)
-  const bgCanvas = await loadImageToCanvas(hasLayers ? backgroundLayerSrc! : src)
+  const subjectCanvas = hasLayers ? await loadImageToCanvas(subjectLayerSrc!) : null
+  const bgCanvas = hasLayers
+    ? await loadImageToCanvas(backgroundLayerSrc!, subjectCanvas!.width, subjectCanvas!.height)
+    : await loadImageToCanvas(src)
   const { width, height } = bgCanvas
   const shDx = Math.round((shadowOffsetX / 100) * width)
   const shDy = Math.round((shadowOffsetY / 100) * height)
@@ -106,16 +122,21 @@ export async function exportResultAsPsd({
 
   const extraById = new Map(extraLayers.map((l) => [`extra:${l.id}`, l]))
   const bottomToTop = resolveLayerOrder(Boolean(shadowLayerSrc), extraLayers, layerOrder).reverse()
+  let usedSubjectCanvas = false
   const orderedLayers = hasLayers
     ? (
         await Promise.all(
           bottomToTop.map(async (id) => {
             if (id === "background") {
-              return { name: "Background", canvas: bgCanvas, hidden: !backgroundEnabled }
+              return {
+                name: layerNames?.background || "Background",
+                canvas: bgCanvas,
+                hidden: !backgroundEnabled,
+              }
             }
             if (id === "shadow" && shadowLayerSrc) {
               return {
-                name: "Shadow",
+                name: layerNames?.shadow || "Shadow",
                 canvas: await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy),
                 blendMode: "multiply" as const,
                 opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
@@ -123,8 +144,16 @@ export async function exportResultAsPsd({
               }
             }
             if (id === "subject") {
+              if (fgDx === 0 && fgDy === 0 && subjectCanvas) {
+                usedSubjectCanvas = true
+                return {
+                  name: layerNames?.subject || "Subject",
+                  canvas: subjectCanvas,
+                  hidden: !subjectEnabled,
+                }
+              }
               return {
-                name: "Subject",
+                name: layerNames?.subject || "Subject",
                 canvas: await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy),
                 hidden: !subjectEnabled,
               }
@@ -151,11 +180,25 @@ export async function exportResultAsPsd({
     ? [...originalLayer, ...orderedLayers]
     : [...originalLayer, { name: "Result", canvas: bgCanvas }]
 
-  const buffer = writePsd({
-    width,
-    height,
-    children,
-  })
+  let buffer: ArrayBuffer
+  try {
+    buffer = writePsd({
+      width,
+      height,
+      children,
+    })
+  } finally {
+    for (const child of children) {
+      if (child.canvas) {
+        child.canvas.width = 0
+        child.canvas.height = 0
+      }
+    }
+    if (subjectCanvas && !usedSubjectCanvas) {
+      subjectCanvas.width = 0
+      subjectCanvas.height = 0
+    }
+  }
 
   const blob = new Blob([buffer], { type: "image/vnd.adobe.photoshop" })
   const finalName = fileName.endsWith(".psd") ? fileName : `${fileName}.psd`

@@ -10,8 +10,8 @@ export const maxDuration = 120
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
 const PRIMARY_MODEL_PATH = path.join(MODELS_DIR, "ben2-fp16.onnx")
 const PORTRAIT_FP16_PATH = path.join(MODELS_DIR, "birefnet-portrait-fp16.onnx")
-const LEGACY_FP32_PATH = path.join(process.cwd(), "tools", "birefnet", "model.onnx")
-const LEGACY_FP16_PATH = path.join(process.cwd(), "tools", "birefnet", "model_fp16.onnx")
+const LEGACY_FP32_PATH = path.join(MODELS_DIR, "model.onnx")
+const LEGACY_FP16_PATH = path.join(MODELS_DIR, "model_fp16.onnx")
 const SIZE = 1024
 const PIXEL_COUNT = SIZE * SIZE
 const IDLE_UNLOAD_MS = 120_000
@@ -151,6 +151,11 @@ async function inferMask(
   out: Uint8Array,
   forceCpu = false
 ): Promise<Uint8Array> {
+  const state = getState()
+  if (state.idleTimer) {
+    clearTimeout(state.idleTimer)
+    state.idleTimer = null
+  }
   const { session, provider } = await getSession(forceCpu)
   const inputName = session.inputNames[0] ?? "input_image"
   const outputName = session.outputNames[0] ?? "output_image"

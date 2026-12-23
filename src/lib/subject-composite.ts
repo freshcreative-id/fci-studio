@@ -136,6 +136,17 @@ export async function computeSubjectSilhouette(source: Blob): Promise<Uint8Array
   }
 }
 
+function hasNonEmptyMask(mask: Uint8Array, minForegroundPixels = 16): boolean {
+  let count = 0
+  for (let i = 0; i < mask.length; i += 1) {
+    if (mask[i] >= 40) {
+      count += 1
+      if (count >= minForegroundPixels) return true
+    }
+  }
+  return false
+}
+
 /**
  * Removes the background using server-side BiRefNet (onnxruntime-node)
  * and returns a transparent PNG Blob at original camera resolution.
@@ -155,6 +166,9 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     const origHeight = bitmap.height
 
     const sealedMask = await inferSealedMask(bitmap)
+    if (!hasNonEmptyMask(sealedMask)) {
+      throw new Error("Subject cutout failed: empty mask (no subject detected).")
+    }
     const maskRgba = new Uint8ClampedArray(PIXEL_COUNT * 4)
     for (let i = 0; i < PIXEL_COUNT; i += 1) {
       const o = i * 4

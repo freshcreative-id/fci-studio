@@ -49,7 +49,7 @@ function waitForServer(url, timeoutMs = 30000) {
         setTimeout(check, 200)
       })
       req.setTimeout(1500, () => {
-        req.destroy()
+        req.destroy(new Error("Request timeout"))
       })
     }
     check()
@@ -94,7 +94,7 @@ async function startApp() {
         ? path.join(process.resourcesPath, "upscayl-ncnn")
         : path.join(__dirname, "..", "tools", "upscayl-ncnn"),
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
     windowsHide: true,
   })
 
@@ -148,10 +148,30 @@ async function startApp() {
 let updaterState = {
   status: "idle",
   version: null,
+  releaseNotes: null,
   percent: 0,
   message: null,
 }
 let updaterInitialized = false
+let updaterOpInFlight = null
+
+function formatReleaseNotes(raw) {
+  if (!raw) return null
+  const text = Array.isArray(raw)
+    ? raw.map((item) => (typeof item === "string" ? item : item?.note || "")).join("\n\n")
+    : String(raw)
+  const cleaned = text
+    .replace(/<\/?(?:br|p|div|li|ul|ol|h[1-6])[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+  return cleaned || null
+}
 
 function setUpdaterState(patch) {
   updaterState = { ...updaterState, ...patch }
@@ -198,6 +218,7 @@ function getAutoUpdaterIfConfigured() {
       setUpdaterState({
         status: "available",
         version: info?.version ?? null,
+        releaseNotes: formatReleaseNotes(info?.releaseNotes),
         percent: 0,
         message: null,
       })
@@ -213,6 +234,7 @@ function getAutoUpdaterIfConfigured() {
       setUpdaterState({
         status: "downloaded",
         version: info?.version ?? updaterState.version,
+        releaseNotes: formatReleaseNotes(info?.releaseNotes) ?? updaterState.releaseNotes,
         percent: 100,
         message: null,
       })
@@ -240,26 +262,45 @@ function registerUpdaterIpc() {
         message: "Auto-update belum aktif (repo GitHub publish belum dikonfigurasi).",
       }
     }
-    try {
-      setUpdaterState({ status: "checking", percent: 0, message: null })
-      await autoUpdater.checkForUpdates()
-    } catch (err) {
-      handleUpdaterError(err)
-    }
-    return updaterState
+    if (updaterOpInFlight) return updaterOpInFlight
+    updaterOpInFlight = (async () => {
+      try {
+        setUpdaterState({ status: "checking", percent: 0, message: null })
+        await autoUpdater.checkForUpdates()
+      } catch (err) {
+        handleUpdaterError(err)
+      } finally {
+        updaterOpInFlight = null
+      }
+      return updaterState
+    })()
+    return updaterOpInFlight
   })
 
   ipcMain.handle("fci-updater:download", async () => {
     if (updaterState.status !== "available") return updaterState
     const autoUpdater = getAutoUpdaterIfConfigured()
     if (!autoUpdater) return updaterState
-    try {
-      setUpdaterState({ status: "downloading", percent: 0, message: null })
-      await autoUpdater.downloadUpdate()
-    } catch (err) {
-      handleUpdaterError(err)
-    }
-    return updaterState
+    if (updaterOpInFlight) return updaterOpInFlight
+    const previousVersion = updaterState.version
+    updaterOpInFlight = (async () => {
+      try {
+        setUpdaterState({ status: "checking", percent: 0, message: null })
+        await autoUpdater.checkForUpdates()
+        if (updaterState.status !== "available") return updaterState
+        if (previousVersion && updaterState.version && updaterState.version !== previousVersion) {
+          return updaterState
+        }
+        setUpdaterState({ status: "downloading", percent: 0, message: null })
+        await autoUpdater.downloadUpdate()
+      } catch (err) {
+        handleUpdaterError(err)
+      } finally {
+        updaterOpInFlight = null
+      }
+      return updaterState
+    })()
+    return updaterOpInFlight
   })
 
   ipcMain.handle("fci-updater:install", () => {

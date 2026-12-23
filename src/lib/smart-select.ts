@@ -56,8 +56,9 @@ export async function runSmartSelectPoint({
 
   // Create a tinted blue overlay preview URL for RegionEditor.
   const bmp = await createImageBitmap(maskBlob)
+  let canvas: OffscreenCanvas | null = null
   try {
-    const canvas = new OffscreenCanvas(bmp.width, bmp.height)
+    canvas = new OffscreenCanvas(bmp.width, bmp.height)
     const ctx = canvas.getContext("2d")
     if (!ctx) throw new Error("Canvas 2D context unavailable.")
     ctx.drawImage(bmp, 0, 0)
@@ -69,5 +70,9 @@ export async function runSmartSelectPoint({
     return { maskBlob, previewUrl }
   } finally {
     bmp.close()
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
   }
 }

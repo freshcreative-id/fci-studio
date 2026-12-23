@@ -63,6 +63,12 @@ export function LogButton() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [open])
 
+  useEffect(() => {
+    if (open && unreadErrors > 0) {
+      markAppLogsRead()
+    }
+  }, [open, unreadErrors])
+
   function handleOpenChange(nextOpen: boolean) {
     setOpen(nextOpen)
     if (nextOpen) {

@@ -2,7 +2,6 @@
 
 import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { createPortal } from "react-dom"
 import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
 import type { ForegroundFit } from "@/lib/color-harmonize"
 import {
@@ -32,6 +31,7 @@ type StrokePoint = {
 type BrushStroke = {
   mode: "erase" | "blend" | "restore"
   size: number
+  strength?: number
   points: StrokePoint[]
 }
 
@@ -39,6 +39,8 @@ export type InlineEraserBinding = {
   active: boolean
   isLoading: boolean
   hasShadow: boolean
+  shadowBlendMode: "normal" | "multiply" | "screen" | "overlay"
+  editingExtraId?: string | null
   editTarget: "subject" | "shadow"
   isPanTool: boolean
   isPanning: boolean
@@ -58,10 +60,10 @@ export type UseInlineEdgeEraserOptions = {
   shadowSrc?: string
   shadowOpacity?: number
   shadowEnabled?: boolean
-  shadowOffsetX?: number
-  shadowOffsetY?: number
-  subjectOffsetX?: number
-  subjectOffsetY?: number
+  shadowBlendMode?: "normal" | "multiply" | "screen" | "overlay"
+  editingExtraId?: string | null
+  shadowRestoreSrc?: string
+  onRequestShadowRestoreSrc?: () => Promise<string | null>
   originalSrc?: string
   subjectFit?: ForegroundFit | null
   cutoutOnly?: boolean
@@ -71,6 +73,7 @@ export type UseInlineEdgeEraserOptions = {
   onApply: (result: {
     subjectLayerSrc: string
     shadowLayerSrc?: string
+    shadowEdited?: boolean
     compositedSrc: string
   }) => void | Promise<void>
   onClose: () => void
@@ -177,16 +180,18 @@ function paintStroke(
   if (stroke.mode === "erase" || stroke.mode === "blend") {
     const isBlend = stroke.mode === "blend"
     const baseRadius = stroke.size / 2
-    const radius = isBlend ? baseRadius * 1.25 : baseRadius
+    const strength = Math.max(10, Math.min(100, stroke.strength ?? 50)) / 100
+    const radius = isBlend ? baseRadius * 1.35 : baseRadius
     const innerRadius = isBlend ? 0 : radius * 0.28
-    const centerAlpha = isBlend ? 0.055 : 1
+    const centerAlpha = isBlend ? 0.015 + strength * 0.075 : 1
+
     ctx.save()
     ctx.globalCompositeOperation = "destination-out"
     for (let i = 0; i < stroke.points.length; i += 1) {
       const a = stroke.points[i]
       const prev = i > 0 ? stroke.points[i - 1] : a
       const dist = Math.hypot(a.x - prev.x, a.y - prev.y)
-      const stepSpacing = isBlend ? Math.max(1.5, radius * 0.16) : Math.max(2, radius * 0.25)
+      const stepSpacing = isBlend ? Math.max(1.5, radius * 0.14) : Math.max(2, radius * 0.25)
       const steps = Math.max(1, Math.ceil(dist / stepSpacing))
       for (let s = 0; s <= steps; s += 1) {
         const t = s / steps
@@ -252,10 +257,10 @@ export function useInlineEdgeEraser({
   shadowSrc,
   shadowOpacity = 100,
   shadowEnabled = true,
-  shadowOffsetX = 0,
-  shadowOffsetY = 0,
-  subjectOffsetX = 0,
-  subjectOffsetY = 0,
+  shadowBlendMode = "multiply",
+  editingExtraId = null,
+  shadowRestoreSrc,
+  onRequestShadowRestoreSrc,
   originalSrc,
   subjectFit,
   cutoutOnly = false,
@@ -272,7 +277,12 @@ export function useInlineEdgeEraser({
   const origSubjectRef = useRef<HTMLCanvasElement | null>(null)
   const origShadowRef = useRef<HTMLCanvasElement | null>(null)
   const restoreSourceRef = useRef<HTMLCanvasElement | null>(null)
+  const shadowRestoreSourceRef = useRef<HTMLCanvasElement | null>(null)
   const bgBitmapRef = useRef<ImageBitmap | null>(null)
+  const onRequestShadowRestoreRef = useRef(onRequestShadowRestoreSrc)
+  useEffect(() => {
+    onRequestShadowRestoreRef.current = onRequestShadowRestoreSrc
+  }, [onRequestShadowRestoreSrc])
   const panStateRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
   const strokesRef = useRef<BrushStroke[]>([])
@@ -289,9 +299,54 @@ export function useInlineEdgeEraser({
   const [isSpaceDown, setIsSpaceDown] = useState(false)
   const [isPanning, setIsPanning] = useState(false)
   const [brushSize, setBrushSize] = useState(28)
+  const [blendStrength, setBlendStrength] = useState(60)
   const [strokeCount, setStrokeCount] = useState(0)
   const [redoCount, setRedoCount] = useState(0)
-  const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null)
+  const cursorRingRef = useRef<HTMLDivElement | null>(null)
+  const brushSizeRef = useRef(brushSize)
+  useEffect(() => {
+    brushSizeRef.current = brushSize
+    if (cursorRingRef.current) {
+      cursorRingRef.current.style.width = `${brushSize}px`
+      cursorRingRef.current.style.height = `${brushSize}px`
+    }
+  }, [brushSize])
+
+  useEffect(() => {
+    const panActive = mode === "pan" || isSpaceDown
+    if (!open || panActive || isLoading || typeof document === "undefined") {
+      if (cursorRingRef.current) {
+        cursorRingRef.current.remove()
+        cursorRingRef.current = null
+      }
+      return
+    }
+    const el = document.createElement("div")
+    el.className =
+      "pointer-events-none fixed top-0 left-0 z-50 hidden rounded-full border border-white/90 shadow-[0_0_0_1px_rgba(0,0,0,0.65)]"
+    el.style.width = `${brushSizeRef.current}px`
+    el.style.height = `${brushSizeRef.current}px`
+    document.body.appendChild(el)
+    cursorRingRef.current = el
+    return () => {
+      el.remove()
+      if (cursorRingRef.current === el) {
+        cursorRingRef.current = null
+      }
+    }
+  }, [open, mode, isSpaceDown, isLoading])
+
+  const updateCursorOverlay = useCallback((x: number | null, y: number | null) => {
+    const el = cursorRingRef.current
+    if (!el) return
+    if (x === null || y === null) {
+      el.style.display = "none"
+      return
+    }
+    const half = brushSizeRef.current / 2
+    el.style.display = "block"
+    el.style.transform = `translate3d(${x - half}px, ${y - half}px, 0)`
+  }, [])
 
   const syncCounts = useCallback((layer: "subject" | "shadow") => {
     const strokes = layer === "shadow" ? shadowStrokesRef.current : strokesRef.current
@@ -338,7 +393,10 @@ export function useInlineEdgeEraser({
       ctx.clearRect(0, 0, work.width, work.height)
       ctx.drawImage(orig, 0, 0)
       const strokes = layer === "shadow" ? shadowStrokesRef.current : strokesRef.current
-      const restoreSrc = layer === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+      const restoreSrc =
+        layer === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       for (const stroke of strokes) {
         paintStroke(ctx, restoreSrc, stroke)
       }
@@ -347,21 +405,40 @@ export function useInlineEdgeEraser({
     [syncDisplayCanvas]
   )
 
+  const shadowSrcRef = useRef(shadowSrc)
+  const shadowRestoreSrcPropRef = useRef(shadowRestoreSrc)
+  const originalSrcRef = useRef(originalSrc)
+  const subjectFitRef = useRef(subjectFit)
+  const initialEditTargetRef = useRef(initialEditTarget)
+  useEffect(() => {
+    shadowSrcRef.current = shadowSrc
+    shadowRestoreSrcPropRef.current = shadowRestoreSrc
+    originalSrcRef.current = originalSrc
+    subjectFitRef.current = subjectFit
+    initialEditTargetRef.current = initialEditTarget
+  }, [shadowSrc, shadowRestoreSrc, originalSrc, subjectFit, initialEditTarget])
+
   useEffect(() => {
     if (!open || !backgroundSrc || !subjectSrc) {
       return
     }
+    const curShadowSrc = shadowSrcRef.current
+    const curShadowRestoreSrc = shadowRestoreSrcPropRef.current
+    const curOriginalSrc = originalSrcRef.current
+    const curSubjectFit = subjectFitRef.current
+    const curInitialEditTarget = initialEditTargetRef.current
+
     let cancelled = false
     queueMicrotask(() => {
       if (cancelled) return
-      setEditTarget(initialEditTarget)
+      setEditTarget(curInitialEditTarget)
       setMode("erase")
       setIsLoading(true)
       setLoadError(null)
       setStrokeCount(0)
       setRedoCount(0)
       setDimensions(null)
-      setCursorPos(null)
+      updateCursorOverlay(null, null)
     })
     strokesRef.current = []
     redoStackRef.current = []
@@ -371,7 +448,7 @@ export function useInlineEdgeEraser({
     Promise.all([
       loadBitmap(backgroundSrc),
       loadBitmap(subjectSrc),
-      shadowSrc && !cutoutOnly ? loadBitmap(shadowSrc).catch(() => null) : Promise.resolve(null),
+      curShadowSrc && !cutoutOnly ? loadBitmap(curShadowSrc).catch(() => null) : Promise.resolve(null),
     ])
       .then(([bgBitmap, fgBitmap, shBitmap]) => {
         if (cancelled) {
@@ -390,10 +467,8 @@ export function useInlineEdgeEraser({
         origCanvas.width = w
         origCanvas.height = h
         const origCtx = origCanvas.getContext("2d")
-        const fgDx = Math.round((subjectOffsetX / 100) * w)
-        const fgDy = Math.round((subjectOffsetY / 100) * h)
         if (origCtx) {
-          origCtx.drawImage(fgBitmap, fgDx, fgDy, w, h)
+          origCtx.drawImage(fgBitmap, 0, 0, w, h)
         }
         origSubjectRef.current = origCanvas
 
@@ -411,10 +486,8 @@ export function useInlineEdgeEraser({
           shOrigCanvas.width = w
           shOrigCanvas.height = h
           const shCtx = shOrigCanvas.getContext("2d")
-          const shDx = Math.round((shadowOffsetX / 100) * w)
-          const shDy = Math.round((shadowOffsetY / 100) * h)
           if (shCtx) {
-            shCtx.drawImage(shBitmap, shDx, shDy, w, h)
+            shCtx.drawImage(shBitmap, 0, 0, w, h)
           }
           shBitmap.close()
           origShadowRef.current = shOrigCanvas
@@ -427,21 +500,53 @@ export function useInlineEdgeEraser({
             workShadCtx.drawImage(shOrigCanvas, 0, 0)
           }
           workShadowRef.current = workShad
+
+          // Load uncropped shadow restore source lazily in background so Restore works on cropped shadows.
+          const loadShadowRestore = curShadowRestoreSrc
+            ? Promise.resolve<string | null>(curShadowRestoreSrc)
+            : onRequestShadowRestoreRef.current
+              ? onRequestShadowRestoreRef.current().catch(() => null)
+              : Promise.resolve<string | null>(null)
+          void loadShadowRestore
+            .then((resolvedRestoreSrc) => {
+              if (cancelled || !resolvedRestoreSrc) return null
+              return loadBitmap(resolvedRestoreSrc)
+            })
+            .then((shRestoreBitmap) => {
+              if (cancelled || !shRestoreBitmap) {
+                shRestoreBitmap?.close()
+                return
+              }
+              const srCanvas = document.createElement("canvas")
+              srCanvas.width = w
+              srCanvas.height = h
+              const srCtx = srCanvas.getContext("2d")
+              if (srCtx) {
+                srCtx.drawImage(shRestoreBitmap, 0, 0, w, h)
+                srCtx.globalCompositeOperation = "destination-over"
+                srCtx.drawImage(shOrigCanvas, 0, 0)
+                srCtx.globalCompositeOperation = "source-over"
+              }
+              shRestoreBitmap.close()
+              shadowRestoreSourceRef.current = srCanvas
+            })
+            .catch(() => {})
         } else {
           origShadowRef.current = null
           workShadowRef.current = null
+          shadowRestoreSourceRef.current = null
         }
 
         // Prepare restore source lazily in background so canvas opens immediately with zero lag.
-        if (originalSrc) {
-          void loadBitmap(originalSrc)
+        if (curOriginalSrc) {
+          void loadBitmap(curOriginalSrc)
             .then((fullOrigBitmap) => {
               if (cancelled) {
                 fullOrigBitmap.close()
                 fgBitmap.close()
                 return
               }
-              const resolvedFit = subjectFit ?? estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap)
+              const resolvedFit = curSubjectFit ?? estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap)
               const restoreCanvas = document.createElement("canvas")
               restoreCanvas.width = w
               restoreCanvas.height = h
@@ -490,7 +595,14 @@ export function useInlineEdgeEraser({
       cancelled = true
       bgBitmapRef.current?.close()
       bgBitmapRef.current = null
-      for (const ref of [origSubjectRef, origShadowRef, workSubjectRef, workShadowRef, restoreSourceRef]) {
+      for (const ref of [
+        origSubjectRef,
+        origShadowRef,
+        workSubjectRef,
+        workShadowRef,
+        restoreSourceRef,
+        shadowRestoreSourceRef,
+      ]) {
         if (ref.current) {
           ref.current.width = 0
           ref.current.height = 0
@@ -498,20 +610,7 @@ export function useInlineEdgeEraser({
         }
       }
     }
-  }, [
-    open,
-    backgroundSrc,
-    subjectSrc,
-    shadowSrc,
-    shadowOffsetX,
-    shadowOffsetY,
-    subjectOffsetX,
-    subjectOffsetY,
-    cutoutOnly,
-    originalSrc,
-    subjectFit,
-    initialEditTarget,
-  ])
+  }, [open, backgroundSrc, subjectSrc, cutoutOnly, editingExtraId, updateCursorOverlay])
 
   useEffect(() => {
     if (!dimensions || !origSubjectRef.current) return
@@ -525,7 +624,15 @@ export function useInlineEdgeEraser({
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
       if (event.code === "Space") {
         event.preventDefault()
         if (!event.repeat) setIsSpaceDown(true)
@@ -545,23 +652,32 @@ export function useInlineEdgeEraser({
     }
   }, [open])
 
-  const getScaledPoint = useCallback((event: ReactPointerEvent<HTMLCanvasElement>): StrokePoint | null => {
-    const canvas = displaySubjectRef.current
-    if (!canvas) return null
-    const rect = canvas.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return null
-    const x = ((event.clientX - rect.left) / rect.width) * canvas.width
-    const y = ((event.clientY - rect.top) / rect.height) * canvas.height
-    return { x, y }
-  }, [])
+  const getScaledPoint = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>): StrokePoint | null => {
+      const canvas =
+        editTarget === "shadow" && displayShadowRef.current
+          ? displayShadowRef.current
+          : displaySubjectRef.current
+      if (!canvas) return null
+      const rect = canvas.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return null
+      const x = ((event.clientX - rect.left) / rect.width) * canvas.width
+      const y = ((event.clientY - rect.top) / rect.height) * canvas.height
+      return { x, y }
+    },
+    [editTarget]
+  )
 
   const getImageBrushSize = useCallback(() => {
-    const canvas = displaySubjectRef.current
+    const canvas =
+      editTarget === "shadow" && displayShadowRef.current
+        ? displayShadowRef.current
+        : displaySubjectRef.current
     if (!canvas) return brushSize
     const rect = canvas.getBoundingClientRect()
     if (rect.width <= 0) return brushSize
     return Math.max(2, (brushSize / rect.width) * canvas.width)
-  }, [brushSize])
+  }, [brushSize, editTarget])
 
   const isPanTool = mode === "pan" || isSpaceDown
 
@@ -592,16 +708,21 @@ export function useInlineEdgeEraser({
       const stroke: BrushStroke = {
         mode: mode === "restore" ? "restore" : mode === "blend" ? "blend" : "erase",
         size: getImageBrushSize(),
+        strength: mode === "blend" ? blendStrength : undefined,
         points: [pt],
       }
       activeStrokeRef.current = stroke
-      const restoreSrc = editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+      const restoreSrc =
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       const workCtx = workCanvas.getContext("2d")
       if (workCtx) paintStroke(workCtx, restoreSrc, stroke)
       const displayCtx = displayCanvas?.getContext("2d")
       if (displayCtx) paintStroke(displayCtx, restoreSrc, stroke)
     },
     [
+      blendStrength,
       editTarget,
       getImageBrushSize,
       getScaledPoint,
@@ -624,7 +745,7 @@ export function useInlineEdgeEraser({
         })
         return
       }
-      setCursorPos({ x: event.clientX, y: event.clientY })
+      updateCursorOverlay(event.clientX, event.clientY)
       const active = activeStrokeRef.current
       if (!active) return
       const pt = getScaledPoint(event)
@@ -639,15 +760,19 @@ export function useInlineEdgeEraser({
       const segment: BrushStroke = {
         mode: active.mode,
         size: active.size,
+        strength: active.strength,
         points: [prev, pt],
       }
-      const restoreSrc = editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+      const restoreSrc =
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       const workCtx = workCanvas.getContext("2d")
       if (workCtx) paintStroke(workCtx, restoreSrc, segment)
       const displayCtx = displayCanvas?.getContext("2d")
       if (displayCtx) paintStroke(displayCtx, restoreSrc, segment)
     },
-    [editTarget, getScaledPoint, onPanChange]
+    [editTarget, getScaledPoint, onPanChange, updateCursorOverlay]
   )
 
   const finishStroke = useCallback(() => {
@@ -668,14 +793,17 @@ export function useInlineEdgeEraser({
     syncCounts(editTarget)
   }, [editTarget, syncCounts])
 
-  const handlePointerEnter = useCallback((e: ReactPointerEvent<HTMLCanvasElement>) => {
-    setCursorPos({ x: e.clientX, y: e.clientY })
-  }, [])
+  const handlePointerEnter = useCallback(
+    (e: ReactPointerEvent<HTMLCanvasElement>) => {
+      updateCursorOverlay(e.clientX, e.clientY)
+    },
+    [updateCursorOverlay]
+  )
 
   const handlePointerLeave = useCallback(() => {
-    setCursorPos(null)
+    updateCursorOverlay(null, null)
     finishStroke()
-  }, [finishStroke])
+  }, [finishStroke, updateCursorOverlay])
 
   const handleUndo = useCallback(() => {
     const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
@@ -754,7 +882,8 @@ export function useInlineEdgeEraser({
       compCtx.drawImage(bgBitmap, 0, 0, compCanvas.width, compCanvas.height)
       if (workShadow && origShadowRef.current && shadowEnabled && shadowOpacity > 0) {
         compCtx.save()
-        compCtx.globalCompositeOperation = "multiply"
+        compCtx.globalCompositeOperation =
+          shadowBlendMode === "normal" ? "source-over" : shadowBlendMode
         compCtx.globalAlpha = Math.max(0, Math.min(1, shadowOpacity / 100))
         compCtx.drawImage(workShadow, 0, 0, compCanvas.width, compCanvas.height)
         compCtx.restore()
@@ -768,11 +897,14 @@ export function useInlineEdgeEraser({
           0.95
         )
       })
+      compCanvas.width = 0
+      compCanvas.height = 0
 
       const compositedSrc = await blobToDataUrl(compBlob)
       await onApply({
         subjectLayerSrc,
         shadowLayerSrc: nextShadowLayerSrc,
+        shadowEdited: shadowStrokesRef.current.length > 0,
         compositedSrc,
       })
     } finally {
@@ -789,6 +921,8 @@ export function useInlineEdgeEraser({
             active: true,
             isLoading: false,
             hasShadow,
+            shadowBlendMode,
+            editingExtraId,
             editTarget,
             isPanTool,
             isPanning,
@@ -814,6 +948,8 @@ export function useInlineEdgeEraser({
       isReady,
       setShadowCanvasRef,
       setSubjectCanvasRef,
+      shadowBlendMode,
+      editingExtraId,
     ]
   )
 
@@ -826,13 +962,14 @@ export function useInlineEdgeEraser({
     setMode,
     brushSize,
     setBrushSize,
+    blendStrength,
+    setBlendStrength,
     strokeCount,
     redoCount,
     isLoading,
     loadError,
     isApplying,
     isPanTool,
-    cursorPos,
     handleUndo,
     handleRedo,
     handleReset,
@@ -850,6 +987,9 @@ export function EdgeEraserToolbar({
     <>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card/90 px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex h-6 items-center rounded border border-primary/40 bg-primary/10 px-2 text-[11px] font-semibold text-foreground">
+            {eraser.editTarget === "shadow" ? "Shadow" : "Subject"}
+          </span>
           <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
             <button
               type="button"
@@ -911,7 +1051,7 @@ export function EdgeEraserToolbar({
             <span className="text-[11px] text-muted-foreground">Size</span>
             <button
               type="button"
-              onClick={() => eraser.setBrushSize((s) => Math.max(6, s - 4))}
+              onClick={() => eraser.setBrushSize((s) => Math.max(6, s - 6))}
               className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
               title="Decrease brush size"
             >
@@ -920,7 +1060,7 @@ export function EdgeEraserToolbar({
             <div className="w-24 shrink-0">
               <Slider
                 min={6}
-                max={120}
+                max={240}
                 step={2}
                 value={[eraser.brushSize]}
                 onValueChange={(vals) => {
@@ -931,7 +1071,7 @@ export function EdgeEraserToolbar({
             </div>
             <button
               type="button"
-              onClick={() => eraser.setBrushSize((s) => Math.min(120, s + 4))}
+              onClick={() => eraser.setBrushSize((s) => Math.min(240, s + 6))}
               className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
               title="Increase brush size"
             >
@@ -939,6 +1079,25 @@ export function EdgeEraserToolbar({
             </button>
             <span className="w-9 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
           </div>
+
+          {eraser.mode === "blend" && (
+            <div className="flex h-7 items-center gap-2 rounded-md border bg-muted/40 px-2">
+              <span className="text-[11px] text-muted-foreground">Flow</span>
+              <div className="w-20 shrink-0">
+                <Slider
+                  min={10}
+                  max={100}
+                  step={5}
+                  value={[eraser.blendStrength]}
+                  onValueChange={(vals) => {
+                    const next = Array.isArray(vals) ? vals[0] : vals
+                    if (typeof next === "number") eraser.setBlendStrength(next)
+                  }}
+                />
+              </div>
+              <span className="w-8 text-right font-mono text-[11px]">{eraser.blendStrength}%</span>
+            </div>
+          )}
 
           {eraser.isLoading && (
             <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
@@ -1012,23 +1171,6 @@ export function EdgeEraserToolbar({
           </Button>
         </div>
       </div>
-
-      {typeof document !== "undefined" &&
-        eraser.cursorPos &&
-        !eraser.isPanTool &&
-        !eraser.isLoading &&
-        createPortal(
-          <div
-            className="pointer-events-none fixed z-50 rounded-full border border-white/90 shadow-[0_0_0_1px_rgba(0,0,0,0.65)]"
-            style={{
-              width: eraser.brushSize,
-              height: eraser.brushSize,
-              left: eraser.cursorPos.x - eraser.brushSize / 2,
-              top: eraser.cursorPos.y - eraser.brushSize / 2,
-            }}
-          />,
-          document.body
-        )}
     </>
   )
 }

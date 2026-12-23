@@ -453,6 +453,7 @@ export async function harmonizeSubjectWithBackground(
   ])
 
   let fgCanvas: OffscreenCanvas | null = null
+  let alignedFgCanvas: OffscreenCanvas | null = null
   let compCanvas: OffscreenCanvas | null = null
   let wrapCanvas: OffscreenCanvas | null = null
   let fgClosed = false
@@ -523,8 +524,17 @@ export async function harmonizeSubjectWithBackground(
       const a = 500 * (fx0 - fy0)
       const b = 200 * (fy0 - fz0)
 
-      // Protect deep blacks (L < 10) and bright speculars (L > 92) from washing out.
-      const lProtect = L < 10 ? L / 10 : L > 92 ? (100 - L) / 8 : 1
+      // Protect deep blacks (L < 10) and pure catchlights (L > 98), while allowing
+      // flash hotspots (L 85..98) to gently absorb scene warmth & tone down when target is darker.
+      const highlightProtect =
+        L > 98
+          ? (100 - L) / 2
+          : L > 85
+            ? deltaL < 0
+              ? Math.max(0.35, (100 - L) / 15)
+              : Math.max(0.15, (100 - L) / 15)
+            : 1
+      const lProtect = L < 10 ? L / 10 : highlightProtect
       const nL = Math.max(0, Math.min(100, fgMeanL + (L - fgMeanL) * scaleL + deltaL * lProtect))
       const na = a + deltaA * lProtect
       const nb = b + deltaB * lProtect
@@ -591,7 +601,6 @@ export async function harmonizeSubjectWithBackground(
     compCtx.imageSmoothingQuality = "high"
 
     let finalSubjectCanvas: OffscreenCanvas = fgCanvas
-    let alignedFgCanvas: OffscreenCanvas | null = null
     let appliedSubjectFit: ForegroundFit | null = null
 
     if (!bgFit) {
@@ -686,6 +695,10 @@ export async function harmonizeSubjectWithBackground(
     if (fgCanvas) {
       fgCanvas.width = 0
       fgCanvas.height = 0
+    }
+    if (alignedFgCanvas) {
+      alignedFgCanvas.width = 0
+      alignedFgCanvas.height = 0
     }
     if (compCanvas) {
       compCanvas.width = 0
