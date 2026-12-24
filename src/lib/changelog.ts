@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.18",
+    title: "Tone-Matched Subject Restore",
+    items: [
+      "Sumber Restore pada Subject di Edge Eraser sekarang otomatis disamakan ke tone terakhir Subject yang sudah di-harmonize (Lab color transfer) agar area yang dikembalikan tidak belang.",
+    ],
+  },
+  {
     version: "1.0.17",
     title: "Bundle BiRefNet_HR-matting in GitHub Releases",
     items: [

@@ -710,3 +710,163 @@ export async function harmonizeSubjectWithBackground(
     }
   }
 }
+
+/**
+ * Matches a full-frame restore canvas to the already-harmonized Subject canvas in Lab space
+ * so manually restored limbs/hair/edges seamlessly share the same tone without two-tone seams.
+ */
+export function matchRestoreCanvasTone(
+  sourceCanvas: HTMLCanvasElement,
+  targetCanvas: HTMLCanvasElement
+): void {
+  const w = sourceCanvas.width
+  const h = sourceCanvas.height
+  if (w <= 0 || h <= 0 || targetCanvas.width !== w || targetCanvas.height !== h) return
+
+  const maxSample = 256
+  const scale = Math.min(1, maxSample / Math.max(w, h))
+  const sw = Math.max(16, Math.round(w * scale))
+  const sh = Math.max(16, Math.round(h * scale))
+
+  let sCanvas: OffscreenCanvas | null = null
+  let tCanvas: OffscreenCanvas | null = null
+  try {
+    sCanvas = new OffscreenCanvas(sw, sh)
+    tCanvas = new OffscreenCanvas(sw, sh)
+    const sCtx = sCanvas.getContext("2d", { willReadFrequently: true })
+    const tCtx = tCanvas.getContext("2d", { willReadFrequently: true })
+    if (!sCtx || !tCtx) return
+    sCtx.drawImage(sourceCanvas, 0, 0, sw, sh)
+    tCtx.drawImage(targetCanvas, 0, 0, sw, sh)
+
+    const sData = sCtx.getImageData(0, 0, sw, sh).data
+    const tData = tCtx.getImageData(0, 0, sw, sh).data
+
+    let sumSL = 0
+    let sumSA = 0
+    let sumSB = 0
+    let sumTL = 0
+    let sumTA = 0
+    let sumTB = 0
+    let count = 0
+    const sLabs: number[] = []
+    const tLabs: number[] = []
+
+    for (let i = 0; i < tData.length; i += 4) {
+      if (tData[i + 3] < 40) continue
+      const [sL, sa, sb] = rgbToLab(sData[i], sData[i + 1], sData[i + 2])
+      const [tL, ta, tb] = rgbToLab(tData[i], tData[i + 1], tData[i + 2])
+      sumSL += sL
+      sumSA += sa
+      sumSB += sb
+      sumTL += tL
+      sumTA += ta
+      sumTB += tb
+      sLabs.push(sL)
+      tLabs.push(tL)
+      count += 1
+    }
+
+    if (count < 16) return
+    const meanSL = sumSL / count
+    const meanSA = sumSA / count
+    const meanSB = sumSB / count
+    const meanTL = sumTL / count
+    const meanTA = sumTA / count
+    const meanTB = sumTB / count
+
+    let varSL = 0
+    let varTL = 0
+    for (let i = 0; i < count; i += 1) {
+      varSL += (sLabs[i] - meanSL) ** 2
+      varTL += (tLabs[i] - meanTL) ** 2
+    }
+    const stdSL = Math.max(1e-3, Math.sqrt(varSL / count))
+    const stdTL = Math.max(1e-3, Math.sqrt(varTL / count))
+    const scaleL = Math.max(0.85, Math.min(1.2, stdTL / stdSL))
+    const deltaL = Math.max(-20, Math.min(20, meanTL - meanSL))
+    const deltaA = Math.max(-16, Math.min(16, meanTA - meanSA))
+    const deltaB = Math.max(-18, Math.min(18, meanTB - meanSB))
+
+    if (
+      Math.abs(deltaL) < 0.25 &&
+      Math.abs(deltaA) < 0.25 &&
+      Math.abs(deltaB) < 0.25 &&
+      Math.abs(scaleL - 1) < 0.015
+    ) {
+      return
+    }
+
+    const srcCtx = sourceCanvas.getContext("2d", { willReadFrequently: true })
+    if (!srcCtx) return
+    const imgData = srcCtx.getImageData(0, 0, w, h)
+    const data = imgData.data
+
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 5) continue
+      const r0 = data[i]
+      const g0 = data[i + 1]
+      const b0 = data[i + 2]
+
+      const lr0 = SRGB_TO_LINEAR_LUT[r0]
+      const lg0 = SRGB_TO_LINEAR_LUT[g0]
+      const lb0 = SRGB_TO_LINEAR_LUT[b0]
+
+      const x0 = (0.4124564 * lr0 + 0.3575761 * lg0 + 0.1804375 * lb0) / 0.95047
+      const y0 = 0.2126729 * lr0 + 0.7151522 * lg0 + 0.072175 * lb0
+      const z0 = (0.0193339 * lr0 + 0.119192 * lg0 + 0.9503041 * lb0) / 1.08883
+
+      const fx0 = x0 > 0.008856 ? Math.cbrt(x0) : 7.787 * x0 + 16 / 116
+      const fy0 = y0 > 0.008856 ? Math.cbrt(y0) : 7.787 * y0 + 16 / 116
+      const fz0 = z0 > 0.008856 ? Math.cbrt(z0) : 7.787 * z0 + 16 / 116
+
+      const L = 116 * fy0 - 16
+      const a = 500 * (fx0 - fy0)
+      const b = 200 * (fy0 - fz0)
+
+      const highlightProtect =
+        L > 98
+          ? (100 - L) / 2
+          : L > 85
+            ? deltaL < 0
+              ? Math.max(0.35, (100 - L) / 15)
+              : Math.max(0.15, (100 - L) / 15)
+            : 1
+      const lProtect = L < 10 ? L / 10 : highlightProtect
+      const nL = Math.max(0, Math.min(100, meanSL + (L - meanSL) * scaleL + deltaL * lProtect))
+      const na = a + deltaA * lProtect
+      const nb = b + deltaB * lProtect
+
+      const fy1 = (nL + 16) / 116
+      const fx1 = na / 500 + fy1
+      const fz1 = fy1 - nb / 200
+
+      const fx3 = fx1 * fx1 * fx1
+      const fy3 = fy1 * fy1 * fy1
+      const fz3 = fz1 * fz1 * fz1
+
+      const x1 = 0.95047 * (fx3 > 0.008856 ? fx3 : (fx1 - 16 / 116) / 7.787)
+      const y1 = fy3 > 0.008856 ? fy3 : (fy1 - 16 / 116) / 7.787
+      const z1 = 1.08883 * (fz3 > 0.008856 ? fz3 : (fz1 - 16 / 116) / 7.787)
+
+      const lr1 = 3.2404542 * x1 - 1.5371385 * y1 - 0.4985314 * z1
+      const lg1 = -0.969266 * x1 + 1.8760108 * y1 + 0.041556 * z1
+      const lb1 = 0.0556434 * x1 - 0.2040259 * y1 + 1.0572252 * z1
+
+      data[i] = linearToSrgb(lr1)
+      data[i + 1] = linearToSrgb(lg1)
+      data[i + 2] = linearToSrgb(lb1)
+    }
+
+    srcCtx.putImageData(imgData, 0, 0)
+  } finally {
+    if (sCanvas) {
+      sCanvas.width = 0
+      sCanvas.height = 0
+    }
+    if (tCanvas) {
+      tCanvas.width = 0
+      tCanvas.height = 0
+    }
+  }
+}

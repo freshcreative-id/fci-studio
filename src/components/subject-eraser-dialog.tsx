@@ -3,7 +3,7 @@
 import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
-import type { ForegroundFit } from "@/lib/color-harmonize"
+import { matchRestoreCanvasTone, type ForegroundFit } from "@/lib/color-harmonize"
 import {
   BlendIcon,
   CheckIcon,
@@ -642,6 +642,7 @@ export function useInlineEdgeEraser({
                 } else {
                   restoreCtx.drawImage(fullOrigBitmap, 0, 0, w, h)
                 }
+                matchRestoreCanvasTone(restoreCanvas, origCanvas)
                 restoreCtx.drawImage(origCanvas, 0, 0, w, h)
               }
               fullOrigBitmap.close()
