@@ -6,6 +6,17 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.13",
+    title: "Clone Brush, Shadow Copy Sliders, Realtime Preview & Per-Photo Cache",
+    items: [
+      "Menambahkan tool Clone Brush (Alt+Klik / klik area bersih) + Flow di Edge Eraser untuk menambal noda, tangkai, atau rumput.",
+      "Perbaikan slider Direction, Length, Wall reach, dan Width di Shadow Copy serta Shadow manual agar aktif dan responsif real-time.",
+      "Optimasi coalescing queue & preview 420px saat menggeser slider agar ringan di laptop kentang (full-res otomatis saat dilepas).",
+      "Perbaikan bug layer Shadow yang dimatikan masih muncul di Edge Eraser.",
+      "Penyimpanan cache IndexedDB sekarang dipecah per foto (result-item) agar batch 15–20 foto tidak hilang saat reload.",
+    ],
+  },
+  {
     version: "1.0.12",
     title: "Shadow Blending, Live Sliders, Layer Rename & Laptop Upscale Fix",
     items: [

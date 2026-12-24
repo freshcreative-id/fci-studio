@@ -1011,11 +1011,12 @@ export async function renderCastShadowFast(
 export async function renderBlurredShadowDataUrl(
   shadowSrc: string,
   blur: number,
-  quality: "preview" | "full" = "preview"
+  quality: "preview" | "full" = "preview",
+  transform?: { skewDeg?: number; scaleX?: number; scaleY?: number }
 ): Promise<string | null> {
   const bitmap = await loadImageBitmap(shadowSrc)
   try {
-    const maxDim = quality === "preview" ? 720 : Math.max(bitmap.width, bitmap.height)
+    const maxDim = quality === "preview" ? 420 : Math.max(bitmap.width, bitmap.height)
     const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height))
     const w = Math.max(32, Math.round(bitmap.width * scale))
     const h = Math.max(32, Math.round(bitmap.height * scale))
@@ -1026,7 +1027,22 @@ export async function renderBlurredShadowDataUrl(
     if (blurPx > 0.2) {
       ctx.filter = `blur(${blurPx.toFixed(1)}px)`
     }
-    ctx.drawImage(bitmap, 0, 0, w, h)
+    const skewDeg = transform?.skewDeg ?? 0
+    const sx = Math.max(0.3, Math.min(2, transform?.scaleX ?? 1))
+    const sy = Math.max(0.2, Math.min(2.5, transform?.scaleY ?? 1))
+    if (Math.abs(skewDeg) > 0.1 || Math.abs(sx - 1) > 0.005 || Math.abs(sy - 1) > 0.005) {
+      const anchorX = w * 0.5
+      const anchorY = h * 0.72
+      const skewX = Math.tan((skewDeg * Math.PI) / 180)
+      ctx.save()
+      ctx.translate(anchorX, anchorY)
+      ctx.transform(sx, 0, skewX, sy, 0, 0)
+      ctx.translate(-anchorX, -anchorY)
+      ctx.drawImage(bitmap, 0, 0, w, h)
+      ctx.restore()
+    } else {
+      ctx.drawImage(bitmap, 0, 0, w, h)
+    }
     ctx.filter = "none"
     const blob = await out.convertToBlob(
       quality === "preview" ? { type: "image/webp", quality: 0.78 } : { type: "image/png" }

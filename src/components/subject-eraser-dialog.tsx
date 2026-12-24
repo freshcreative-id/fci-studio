@@ -11,6 +11,7 @@ import {
   HandIcon,
   LoaderCircleIcon,
   PaintbrushIcon,
+  PipetteIcon,
   Redo2Icon,
   RotateCcwIcon,
   Undo2Icon,
@@ -21,7 +22,7 @@ import { Button } from "@/components/ui/button"
 import { Slider } from "@/components/ui/slider"
 import { cn } from "@/lib/utils"
 
-type BrushMode = "erase" | "blend" | "restore" | "pan"
+type BrushMode = "erase" | "blend" | "restore" | "clone" | "pan"
 
 type StrokePoint = {
   x: number
@@ -29,9 +30,10 @@ type StrokePoint = {
 }
 
 type BrushStroke = {
-  mode: "erase" | "blend" | "restore"
+  mode: "erase" | "blend" | "restore" | "clone"
   size: number
   strength?: number
+  cloneOffset?: { dx: number; dy: number }
   points: StrokePoint[]
 }
 
@@ -170,12 +172,69 @@ function estimateOriginalToSubjectFit(
   }
 }
 
+let cloneStampCanvas: HTMLCanvasElement | null = null
+
+function getCloneStampCanvas(diam: number): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null
+  if (!cloneStampCanvas) {
+    cloneStampCanvas = document.createElement("canvas")
+  }
+  const size = Math.max(4, Math.ceil(diam))
+  if (cloneStampCanvas.width !== size) cloneStampCanvas.width = size
+  if (cloneStampCanvas.height !== size) cloneStampCanvas.height = size
+  return cloneStampCanvas
+}
+
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   origSubject: HTMLCanvasElement,
   stroke: BrushStroke
 ) {
   if (stroke.points.length === 0) return
+
+  if (stroke.mode === "clone" && stroke.cloneOffset) {
+    const radius = stroke.size / 2
+    const diam = Math.max(4, Math.ceil(stroke.size))
+    const strength = Math.max(10, Math.min(100, stroke.strength ?? 80)) / 100
+    const stamp = getCloneStampCanvas(diam)
+    const sCtx = stamp?.getContext("2d")
+    if (!stamp || !sCtx) return
+    const { dx, dy } = stroke.cloneOffset
+    const stepSpacing = Math.max(1.5, radius * 0.2)
+
+    ctx.save()
+    ctx.globalCompositeOperation = "source-over"
+    for (let i = 0; i < stroke.points.length; i += 1) {
+      const a = stroke.points[i]
+      const prev = i > 0 ? stroke.points[i - 1] : a
+      const dist = Math.hypot(a.x - prev.x, a.y - prev.y)
+      const steps = Math.max(1, Math.ceil(dist / stepSpacing))
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps
+        const cx = prev.x + (a.x - prev.x) * t
+        const cy = prev.y + (a.y - prev.y) * t
+        const sx = cx + dx - radius
+        const sy = cy + dy - radius
+
+        sCtx.clearRect(0, 0, diam, diam)
+        sCtx.globalCompositeOperation = "source-over"
+        sCtx.drawImage(origSubject, sx, sy, diam, diam, 0, 0, diam, diam)
+
+        sCtx.globalCompositeOperation = "destination-in"
+        const r = diam / 2
+        const grad = sCtx.createRadialGradient(r, r, 0, r, r, r)
+        grad.addColorStop(0, `rgba(0,0,0,${strength.toFixed(3)})`)
+        grad.addColorStop(0.55, `rgba(0,0,0,${(strength * 0.72).toFixed(3)})`)
+        grad.addColorStop(1, "rgba(0,0,0,0)")
+        sCtx.fillStyle = grad
+        sCtx.fillRect(0, 0, diam, diam)
+
+        ctx.drawImage(stamp, cx - radius, cy - radius, diam, diam)
+      }
+    }
+    ctx.restore()
+    return
+  }
 
   if (stroke.mode === "erase" || stroke.mode === "blend") {
     const isBlend = stroke.mode === "blend"
@@ -284,6 +343,8 @@ export function useInlineEdgeEraser({
     onRequestShadowRestoreRef.current = onRequestShadowRestoreSrc
   }, [onRequestShadowRestoreSrc])
   const panStateRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
+  const cloneSourceRef = useRef<StrokePoint | null>(null)
+  const [hasCloneSource, setHasCloneSource] = useState(false)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
   const strokesRef = useRef<BrushStroke[]>([])
   const redoStackRef = useRef<BrushStroke[]>([])
@@ -398,7 +459,7 @@ export function useInlineEdgeEraser({
           ? (shadowRestoreSourceRef.current ?? orig)
           : (restoreSourceRef.current ?? orig)
       for (const stroke of strokes) {
-        paintStroke(ctx, restoreSrc, stroke)
+        paintStroke(ctx, stroke.mode === "clone" ? orig : restoreSrc, stroke)
       }
       syncDisplayCanvas(layer)
     },
@@ -444,6 +505,10 @@ export function useInlineEdgeEraser({
     redoStackRef.current = []
     shadowStrokesRef.current = []
     shadowRedoStackRef.current = []
+    cloneSourceRef.current = null
+    queueMicrotask(() => {
+      if (!cancelled) setHasCloneSource(false)
+    })
 
     Promise.all([
       loadBitmap(backgroundSrc),
@@ -703,12 +768,36 @@ export function useInlineEdgeEraser({
       const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
       if (!pt || !workCanvas || !orig) return
 
+      if (mode === "clone") {
+        if (event.altKey || !cloneSourceRef.current) {
+          cloneSourceRef.current = pt
+          setHasCloneSource(true)
+          return
+        }
+      }
+
       event.currentTarget.setPointerCapture(event.pointerId)
 
+      const cloneOffset =
+        mode === "clone" && cloneSourceRef.current
+          ? {
+              dx: cloneSourceRef.current.x - pt.x,
+              dy: cloneSourceRef.current.y - pt.y,
+            }
+          : undefined
+
       const stroke: BrushStroke = {
-        mode: mode === "restore" ? "restore" : mode === "blend" ? "blend" : "erase",
+        mode:
+          mode === "restore"
+            ? "restore"
+            : mode === "blend"
+              ? "blend"
+              : mode === "clone"
+                ? "clone"
+                : "erase",
         size: getImageBrushSize(),
-        strength: mode === "blend" ? blendStrength : undefined,
+        strength: mode === "blend" || mode === "clone" ? blendStrength : undefined,
+        cloneOffset,
         points: [pt],
       }
       activeStrokeRef.current = stroke
@@ -716,10 +805,11 @@ export function useInlineEdgeEraser({
         editTarget === "shadow"
           ? (shadowRestoreSourceRef.current ?? orig)
           : (restoreSourceRef.current ?? orig)
+      const strokeSrc = stroke.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
-      if (workCtx) paintStroke(workCtx, restoreSrc, stroke)
+      if (workCtx) paintStroke(workCtx, strokeSrc, stroke)
       const displayCtx = displayCanvas?.getContext("2d")
-      if (displayCtx) paintStroke(displayCtx, restoreSrc, stroke)
+      if (displayCtx) paintStroke(displayCtx, strokeSrc, stroke)
     },
     [
       blendStrength,
@@ -761,16 +851,18 @@ export function useInlineEdgeEraser({
         mode: active.mode,
         size: active.size,
         strength: active.strength,
+        cloneOffset: active.cloneOffset,
         points: [prev, pt],
       }
       const restoreSrc =
         editTarget === "shadow"
           ? (shadowRestoreSourceRef.current ?? orig)
           : (restoreSourceRef.current ?? orig)
+      const strokeSrc = segment.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
-      if (workCtx) paintStroke(workCtx, restoreSrc, segment)
+      if (workCtx) paintStroke(workCtx, strokeSrc, segment)
       const displayCtx = displayCanvas?.getContext("2d")
-      if (displayCtx) paintStroke(displayCtx, restoreSrc, segment)
+      if (displayCtx) paintStroke(displayCtx, strokeSrc, segment)
     },
     [editTarget, getScaledPoint, onPanChange, updateCursorOverlay]
   )
@@ -964,6 +1056,11 @@ export function useInlineEdgeEraser({
     setBrushSize,
     blendStrength,
     setBlendStrength,
+    hasCloneSource,
+    clearCloneSource: () => {
+      cloneSourceRef.current = null
+      setHasCloneSource(false)
+    },
     strokeCount,
     redoCount,
     isLoading,
@@ -1033,6 +1130,20 @@ export function EdgeEraserToolbar({
             </button>
             <button
               type="button"
+              onClick={() => eraser.setMode("clone")}
+              title="Clone / Patch Brush: klik area bersih (atau Alt+Klik), lalu sapu untuk menutup noda/rumput"
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                eraser.mode === "clone"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <PipetteIcon className="size-3" />
+              Clone
+            </button>
+            <button
+              type="button"
               onClick={() => eraser.setMode("pan")}
               title="Drag to pan (or hold Space)"
               className={cn(
@@ -1080,7 +1191,7 @@ export function EdgeEraserToolbar({
             <span className="w-9 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
           </div>
 
-          {eraser.mode === "blend" && (
+          {(eraser.mode === "blend" || eraser.mode === "clone") && (
             <div className="flex h-7 items-center gap-2 rounded-md border bg-muted/40 px-2">
               <span className="text-[11px] text-muted-foreground">Flow</span>
               <div className="w-20 shrink-0">
@@ -1097,6 +1208,23 @@ export function EdgeEraserToolbar({
               </div>
               <span className="w-8 text-right font-mono text-[11px]">{eraser.blendStrength}%</span>
             </div>
+          )}
+
+          {eraser.mode === "clone" && (
+            <button
+              type="button"
+              onClick={eraser.clearCloneSource}
+              title="Klik untuk ambil sampel area bersih baru (atau tahan Alt+Klik)"
+              className={cn(
+                "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition",
+                eraser.hasCloneSource
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+              )}
+            >
+              <PipetteIcon className="size-3" />
+              {eraser.hasCloneSource ? "Re-pick Source" : "Klik area bersih dulu"}
+            </button>
           )}
 
           {eraser.isLoading && (

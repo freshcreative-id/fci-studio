@@ -2758,6 +2758,74 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     )
   }
 
+  const extraShadowLiveBusyRef = useRef(false)
+  const extraShadowLivePendingRef = useRef<{
+    layerId: string
+    historyKey: string
+    nextSettings: ShadowSettings
+    subjectSrc?: string
+    bgSrc?: string
+    shadowEditedManually?: boolean
+    baseSrc: string
+    origSettings: ShadowSettings
+  } | null>(null)
+
+  async function runLiveExtraShadow(
+    first: NonNullable<typeof extraShadowLivePendingRef.current>
+  ) {
+    if (extraShadowLiveBusyRef.current) {
+      extraShadowLivePendingRef.current = first
+      return
+    }
+    extraShadowLiveBusyRef.current = true
+    try {
+      let job: typeof extraShadowLivePendingRef.current = first
+      while (job) {
+        let nextSrc: string | null = null
+        if (job.shadowEditedManually) {
+          nextSrc = await renderBlurredShadowDataUrl(
+            job.baseSrc,
+            job.nextSettings.blur,
+            "preview",
+            {
+              skewDeg: (job.nextSettings.directionDeg ?? 0) - (job.origSettings.directionDeg ?? 0),
+              scaleX:
+                (job.nextSettings.widthPct ?? 100) / Math.max(1, job.origSettings.widthPct ?? 100),
+              scaleY:
+                (job.nextSettings.depth ?? 0.36) / Math.max(0.05, job.origSettings.depth ?? 0.36),
+            }
+          ).catch(() => null)
+        } else if (job.subjectSrc) {
+          if (hasCastShadowCache(job.subjectSrc)) {
+            nextSrc = await renderCastShadowFast(job.subjectSrc, job.nextSettings, "preview").catch(
+              () => null
+            )
+          } else if (job.bgSrc) {
+            const res = await generateSubjectShadowLayer(job.subjectSrc, job.bgSrc, {
+              ...job.nextSettings,
+              autoFit: false,
+            }).catch(() => null)
+            nextSrc = res?.shadowLayerSrc ?? null
+          }
+        }
+        if (nextSrc) {
+          const done = job
+          setLiveExtraLayer((prev) =>
+            prev &&
+            prev.historyKey === done.historyKey &&
+            prev.layer.id === done.layerId
+              ? { ...prev, layer: { ...prev.layer, src: nextSrc } }
+              : prev
+          )
+        }
+        job = extraShadowLivePendingRef.current
+        extraShadowLivePendingRef.current = null
+      }
+    } finally {
+      extraShadowLiveBusyRef.current = false
+    }
+  }
+
   async function handleUpdateExtraShadowLayer(
     layerId: string,
     patch: Partial<ShadowSettings>,
@@ -2785,38 +2853,60 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       patch.widthPct !== undefined ||
       patch.blur !== undefined
     const subjectSrc = selectedImage?.subjectLayerSrc
+    const bgSrc = selectedImage?.backgroundLayerSrc
 
-    let nextSrc = currentLayer.src
-    if (currentLayer.shadowEditedManually) {
-      if (patch.blur !== undefined) {
-        const baseSrc = currentLayer.shadowUnblurredSrc ?? currentLayer.src
-        const blurred = await renderBlurredShadowDataUrl(
-          baseSrc,
-          nextSettings.blur,
-          commit ? "full" : "preview"
-        )
-        if (blurred) nextSrc = blurred
-      }
-    } else if (geomChanged && subjectSrc && hasCastShadowCache(subjectSrc)) {
-      const rendered = await renderCastShadowFast(
-        subjectSrc,
-        nextSettings,
-        commit ? "full" : "preview"
-      )
-      if (rendered) nextSrc = rendered
-    }
-
-    const nextLayer: ExtraImageLayer = {
+    const immediateLayer: ExtraImageLayer = {
       ...currentLayer,
-      src: nextSrc,
       opacity: nextSettings.opacity,
       offsetX: nextSettings.offsetX ?? 0,
       offsetY: nextSettings.offsetY ?? 0,
       shadowSettings: nextSettings,
     }
     if (!commit) {
-      setLiveExtraLayer({ historyKey: activeHistoryKey, layer: nextLayer })
+      setLiveExtraLayer({ historyKey: activeHistoryKey, layer: immediateLayer })
+      if (geomChanged) {
+        void runLiveExtraShadow({
+          layerId,
+          historyKey: activeHistoryKey,
+          nextSettings,
+          subjectSrc,
+          bgSrc,
+          shadowEditedManually: currentLayer.shadowEditedManually,
+          baseSrc: currentLayer.shadowUnblurredSrc ?? currentLayer.src,
+          origSettings: selectedImage?.shadowSettings ?? DEFAULT_SHADOW_SETTINGS,
+        })
+      }
       return
+    }
+
+    let nextSrc = currentLayer.src
+    if (geomChanged) {
+      if (currentLayer.shadowEditedManually) {
+        const baseSrc = currentLayer.shadowUnblurredSrc ?? currentLayer.src
+        const origSettings = selectedImage?.shadowSettings ?? DEFAULT_SHADOW_SETTINGS
+        const rendered = await renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "full", {
+          skewDeg: (nextSettings.directionDeg ?? 0) - (origSettings.directionDeg ?? 0),
+          scaleX: (nextSettings.widthPct ?? 100) / Math.max(1, origSettings.widthPct ?? 100),
+          scaleY: (nextSettings.depth ?? 0.36) / Math.max(0.05, origSettings.depth ?? 0.36),
+        })
+        if (rendered) nextSrc = rendered
+      } else if (subjectSrc) {
+        if (hasCastShadowCache(subjectSrc)) {
+          const rendered = await renderCastShadowFast(subjectSrc, nextSettings, "full")
+          if (rendered) nextSrc = rendered
+        } else if (bgSrc) {
+          const res = await generateSubjectShadowLayer(subjectSrc, bgSrc, {
+            ...nextSettings,
+            autoFit: false,
+          }).catch(() => null)
+          if (res?.shadowLayerSrc) nextSrc = res.shadowLayerSrc
+        }
+      }
+    }
+
+    const nextLayer: ExtraImageLayer = {
+      ...immediateLayer,
+      src: nextSrc,
     }
     setLiveExtraLayer(null)
     updateSelectedImageExtraLayers((layers) =>
@@ -3641,6 +3731,45 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }, 650)
   }
 
+  const manualShadowLiveBusyRef = useRef(false)
+  const manualShadowLivePendingRef = useRef<{
+    subjectSrc: string
+    baseSrc: string
+    nextSettings: ShadowSettings
+    origSettings: ShadowSettings
+  } | null>(null)
+
+  async function runLiveManualShadow(
+    first: NonNullable<typeof manualShadowLivePendingRef.current>
+  ) {
+    if (manualShadowLiveBusyRef.current) {
+      manualShadowLivePendingRef.current = first
+      return
+    }
+    manualShadowLiveBusyRef.current = true
+    try {
+      let job: typeof manualShadowLivePendingRef.current = first
+      while (job) {
+        const url = await renderBlurredShadowDataUrl(job.baseSrc, job.nextSettings.blur, "preview", {
+          skewDeg: (job.nextSettings.directionDeg ?? 0) - (job.origSettings.directionDeg ?? 0),
+          scaleX:
+            (job.nextSettings.widthPct ?? 100) / Math.max(1, job.origSettings.widthPct ?? 100),
+          scaleY: (job.nextSettings.depth ?? 0.36) / Math.max(0.05, job.origSettings.depth ?? 0.36),
+        }).catch(() => null)
+        if (url) {
+          const done = job
+          setLiveShadow((prev) =>
+            prev && prev.subjectSrc === done.subjectSrc ? { ...prev, previewSrc: url } : prev
+          )
+        }
+        job = manualShadowLivePendingRef.current
+        manualShadowLivePendingRef.current = null
+      }
+    } finally {
+      manualShadowLiveBusyRef.current = false
+    }
+  }
+
   async function runLiveShadow(first: ShadowLiveJob) {
     if (shadowLiveBusyRef.current) {
       shadowLivePendingRef.current = first
@@ -3701,26 +3830,42 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         previewSrc: prev && prev.subjectSrc === subjectSrc ? prev.previewSrc : undefined,
       }))
       if (selectedImage.shadowEditedManually) {
-        if (patch.blur !== undefined) {
+        if (geomChanged) {
           const baseSrc = selectedImage.shadowUnblurredSrc ?? selectedImage.shadowLayerSrc
+          const origSettings = selectedImage.shadowSettings ?? DEFAULT_SHADOW_SETTINGS
           if (baseSrc) {
-            void renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "preview").then((url) => {
-              if (!url) return
-              setLiveShadow((prev) =>
-                prev && prev.subjectSrc === subjectSrc ? { ...prev, previewSrc: url } : prev
-              )
+            void runLiveManualShadow({
+              subjectSrc,
+              baseSrc,
+              nextSettings,
+              origSettings,
             })
           }
         }
         return
       }
-      if (geomChanged && hasCastShadowCache(subjectSrc)) {
-        void runLiveShadow({
-          subjectSrc,
-          settings: nextSettings,
-          historyKey: activeHistoryKey,
-          imageIndex: selectedImageIndex,
-        })
+      if (geomChanged) {
+        if (hasCastShadowCache(subjectSrc)) {
+          void runLiveShadow({
+            subjectSrc,
+            settings: nextSettings,
+            historyKey: activeHistoryKey,
+            imageIndex: selectedImageIndex,
+          })
+        } else if (selectedImage.backgroundLayerSrc) {
+          void generateSubjectShadowLayer(subjectSrc, selectedImage.backgroundLayerSrc, {
+            ...nextSettings,
+            autoFit: false,
+          })
+            .then((res) => {
+              setLiveShadow((prev) =>
+                prev && prev.subjectSrc === subjectSrc
+                  ? { ...prev, previewSrc: res.shadowLayerSrc }
+                  : prev
+              )
+            })
+            .catch(() => {})
+        }
       }
       return
     }
@@ -3737,12 +3882,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         (liveShadow && liveShadow.subjectSrc === subjectSrc && liveShadow.previewSrc) ||
         selectedImage.shadowLayerSrc
       if (selectedImage.shadowEditedManually) {
-        if (patch.blur !== undefined) {
+        if (geomChanged) {
           const baseSrc = selectedImage.shadowUnblurredSrc ?? selectedImage.shadowLayerSrc
+          const origSettings = selectedImage.shadowSettings ?? DEFAULT_SHADOW_SETTINGS
           if (baseSrc) {
             nextShadowSrc =
-              (await renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "full")) ??
-              nextShadowSrc
+              (await renderBlurredShadowDataUrl(baseSrc, nextSettings.blur, "full", {
+                skewDeg: (nextSettings.directionDeg ?? 0) - (origSettings.directionDeg ?? 0),
+                scaleX: (nextSettings.widthPct ?? 100) / Math.max(1, origSettings.widthPct ?? 100),
+                scaleY: (nextSettings.depth ?? 0.36) / Math.max(0.05, origSettings.depth ?? 0.36),
+              })) ?? nextShadowSrc
           }
         }
       } else if (geomChanged && hasCastShadowCache(subjectSrc)) {
@@ -8158,7 +8307,7 @@ function ZoomableImage({
                         ? editingExtra.opacity / 100
                         : shadowSrc
                           ? shadowOpacity
-                          : 1,
+                          : 0,
                       mixBlendMode: eraser.shadowBlendMode,
                       transform:
                         ex || ey || es !== 1
