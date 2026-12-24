@@ -209,7 +209,7 @@ function getAutoUpdaterIfConfigured() {
   if (!updaterInitialized) {
     updaterInitialized = true
     autoUpdater.autoDownload = false
-    autoUpdater.autoInstallOnAppQuit = true
+    autoUpdater.autoInstallOnAppQuit = false
 
     autoUpdater.on("checking-for-update", () => {
       setUpdaterState({ status: "checking", percent: 0, message: null })

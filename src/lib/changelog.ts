@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.16",
+    title: "Safe Deferred Auto-Update Fix",
+    items: [
+      "Menonaktifkan autoInstallOnAppQuit agar menutup aplikasi setelah download update tanpa klik Install tidak menghapus .exe lama.",
+    ],
+  },
+  {
     version: "1.0.15",
     title: "BiRefNet_HR-matting (2048x2048) & Generative Fill Optimization",
     items: [
