@@ -5,15 +5,11 @@ import * as ort from "onnxruntime-node"
 import { NextResponse } from "next/server"
 
 export const runtime = "nodejs"
-export const maxDuration = 120
+export const maxDuration = 300
 
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
-const PRIMARY_MODEL_PATH = path.join(MODELS_DIR, "ben2-fp16.onnx")
-const PORTRAIT_FP16_PATH = path.join(MODELS_DIR, "birefnet-portrait-fp16.onnx")
-const LEGACY_FP32_PATH = path.join(MODELS_DIR, "model.onnx")
-const LEGACY_FP16_PATH = path.join(MODELS_DIR, "model_fp16.onnx")
-const SIZE = 1024
-const PIXEL_COUNT = SIZE * SIZE
+const HR_MATTING_FP16_PATH = path.join(MODELS_DIR, "birefnet-hr-matting-fp16.onnx")
+const SIZE = 2048
 const IDLE_UNLOAD_MS = 120_000
 const MEAN = [0.485, 0.456, 0.406] as const
 const STD = [0.229, 0.224, 0.225] as const
@@ -24,6 +20,7 @@ interface CutoutGlobalState {
   sessionPromise: Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> | null
   queue: Promise<void>
   idleTimer: ReturnType<typeof setTimeout> | null
+  bufferSize: number
   tensorBuffer: Float32Array
   outputBuffer: Uint8Array
 }
@@ -38,11 +35,21 @@ function getState(): CutoutGlobalState {
       sessionPromise: null,
       queue: Promise.resolve(),
       idleTimer: null,
-      tensorBuffer: new Float32Array(3 * PIXEL_COUNT),
-      outputBuffer: new Uint8Array(PIXEL_COUNT),
+      bufferSize: 0,
+      tensorBuffer: new Float32Array(0),
+      outputBuffer: new Uint8Array(0),
     }
   }
   return globalForCutout.__fciCutoutState
+}
+
+function ensureBuffers(state: CutoutGlobalState, size: number) {
+  const pixelCount = size * size
+  if (state.bufferSize !== size || state.tensorBuffer.length !== 3 * pixelCount) {
+    state.bufferSize = size
+    state.tensorBuffer = new Float32Array(3 * pixelCount)
+    state.outputBuffer = new Uint8Array(pixelCount)
+  }
 }
 
 function scheduleIdleUnload(state: CutoutGlobalState) {
@@ -81,12 +88,11 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function ensureCutoutModel(): Promise<string> {
-  if (await fileExists(PORTRAIT_FP16_PATH)) return PORTRAIT_FP16_PATH
-  if (await fileExists(PRIMARY_MODEL_PATH)) return PRIMARY_MODEL_PATH
-  if (await fileExists(LEGACY_FP16_PATH)) return LEGACY_FP16_PATH
-  if (await fileExists(LEGACY_FP32_PATH)) return LEGACY_FP32_PATH
-  throw new Error(`Missing cutout ONNX model in ${MODELS_DIR}.`)
+async function ensureCutoutModel(): Promise<{ modelPath: string; size: number }> {
+  if (await fileExists(HR_MATTING_FP16_PATH)) {
+    return { modelPath: HR_MATTING_FP16_PATH, size: SIZE }
+  }
+  throw new Error(`Missing cutout ONNX model (${HR_MATTING_FP16_PATH}).`)
 }
 
 async function createCpuSession(
@@ -109,7 +115,7 @@ async function createCpuSession(
 async function createPreferredSession(
   forceCpu = false
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
-  const modelPath = await ensureCutoutModel()
+  const { modelPath } = await ensureCutoutModel()
   if (!forceCpu) {
     try {
       const session = await ort.InferenceSession.create(modelPath, {
@@ -123,10 +129,7 @@ async function createPreferredSession(
       // DirectML unavailable or OOM on this host; fall back to CPU with same model.
     }
   }
-  const cpuFallbackPath = (await fileExists(LEGACY_FP32_PATH)) && modelPath === LEGACY_FP16_PATH
-    ? LEGACY_FP32_PATH
-    : modelPath
-  return createCpuSession(cpuFallbackPath)
+  return createCpuSession(modelPath)
 }
 
 async function getSession(forceCpu = false): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
@@ -149,8 +152,10 @@ async function getSession(forceCpu = false): Promise<{ session: ort.InferenceSes
 async function inferMask(
   tensorData: Float32Array,
   out: Uint8Array,
+  size: number,
   forceCpu = false
 ): Promise<Uint8Array> {
+  const pixelCount = size * size
   const state = getState()
   if (state.idleTimer) {
     clearTimeout(state.idleTimer)
@@ -159,14 +164,14 @@ async function inferMask(
   const { session, provider } = await getSession(forceCpu)
   const inputName = session.inputNames[0] ?? "input_image"
   const outputName = session.outputNames[0] ?? "output_image"
-  const inputTensor = new ort.Tensor("float32", tensorData, [1, 3, SIZE, SIZE])
+  const inputTensor = new ort.Tensor("float32", tensorData, [1, 3, size, size])
   let results: ort.InferenceSession.OnnxValueMapType | null = null
 
   try {
     results = await session.run({ [inputName]: inputTensor })
   } catch (error) {
     if (provider === "dml" && !forceCpu) {
-      return inferMask(tensorData, out, true)
+      return inferMask(tensorData, out, size, true)
     }
     throw error
   } finally {
@@ -190,12 +195,12 @@ async function inferMask(
     }
 
     if (needsSigmoid) {
-      for (let i = 0; i < PIXEL_COUNT; i += 1) {
+      for (let i = 0; i < pixelCount; i += 1) {
         const prob = 1 / (1 + Math.exp(-raw[i]))
         out[i] = prob <= 0 ? 0 : prob >= 1 ? 255 : Math.round(prob * 255)
       }
     } else {
-      for (let i = 0; i < PIXEL_COUNT; i += 1) {
+      for (let i = 0; i < pixelCount; i += 1) {
         const v = raw[i]
         out[i] = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255)
       }
@@ -210,36 +215,51 @@ async function inferMask(
   }
 }
 
+export async function GET() {
+  try {
+    const { modelPath, size } = await ensureCutoutModel()
+    return NextResponse.json({ size, model: path.basename(modelPath) })
+  } catch (error) {
+    return NextResponse.json(
+      { size: SIZE, error: error instanceof Error ? error.message : "Cutout model not found." },
+      { status: 500 }
+    )
+  }
+}
+
 export async function POST(request: Request) {
   try {
+    const { size } = await ensureCutoutModel()
+    const pixelCount = size * size
     const bodyBuffer = await request.arrayBuffer()
     const rgb = new Uint8Array(bodyBuffer)
-    if (rgb.byteLength !== PIXEL_COUNT * 3) {
+    if (rgb.byteLength !== pixelCount * 3) {
       return NextResponse.json(
-        { error: `Expected ${PIXEL_COUNT * 3} RGB bytes, got ${rgb.byteLength}.` },
+        { error: `Expected ${pixelCount * 3} RGB bytes, got ${rgb.byteLength}.` },
         { status: 400 }
       )
     }
 
     const maskBytes = await runSerializedCutout(async () => {
       const state = getState()
+      ensureBuffers(state, size)
       const tensorData = state.tensorBuffer
       const inv255 = 1 / 255
       const rOffset = 0
-      const gOffset = PIXEL_COUNT
-      const bOffset = PIXEL_COUNT * 2
+      const gOffset = pixelCount
+      const bOffset = pixelCount * 2
       const invStdR = 1 / STD[0]
       const invStdG = 1 / STD[1]
       const invStdB = 1 / STD[2]
 
-      for (let i = 0; i < PIXEL_COUNT; i += 1) {
+      for (let i = 0; i < pixelCount; i += 1) {
         const p = i * 3
         tensorData[rOffset + i] = (rgb[p] * inv255 - MEAN[0]) * invStdR
         tensorData[gOffset + i] = (rgb[p + 1] * inv255 - MEAN[1]) * invStdG
         tensorData[bOffset + i] = (rgb[p + 2] * inv255 - MEAN[2]) * invStdB
       }
 
-      return inferMask(tensorData, state.outputBuffer)
+      return inferMask(tensorData, state.outputBuffer, size)
     })
 
     return new Response(maskBytes.buffer as ArrayBuffer, {

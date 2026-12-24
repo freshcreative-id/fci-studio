@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.15",
+    title: "BiRefNet_HR-matting (2048x2048) & Generative Fill Optimization",
+    items: [
+      "Upgrade model cutout ke BiRefNet_HR-matting FP16 (2048x2048, alpha matting) untuk potongan rambut, kain tipis, dan foto grup jauh lebih tajam dan halus.",
+      "Perbaikan Generative Fill / Region Edit dengan adaptive feather (6–40px) lebih mulus serta cleanup penuh seluruh OffscreenCanvas sementara.",
+    ],
+  },
+  {
     version: "1.0.14",
     title: "Restore Brush Anti-Ring Fix on Laptop GPUs",
     items: [

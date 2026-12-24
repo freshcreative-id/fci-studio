@@ -175,7 +175,7 @@ function computeBackgroundFitToSubject(
   sw: number,
   sh: number
 ): ForegroundFit | null {
-  const MASK_SIZE = 1024
+  const MASK_SIZE = Math.max(1, Math.round(Math.sqrt(aiMask.length)))
   if (sw < 32 || sh < 32 || fgData.length === 0 || aiMask.length !== MASK_SIZE * MASK_SIZE) {
     return null
   }

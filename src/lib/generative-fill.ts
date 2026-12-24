@@ -156,6 +156,12 @@ function dilateBinary(src: Uint8Array, w: number, h: number, r: number) {
   return out
 }
 
+function disposeCanvas(canvas: OffscreenCanvas | null | undefined) {
+  if (!canvas) return
+  canvas.width = 0
+  canvas.height = 0
+}
+
 function createCanvas(width: number, height: number) {
   const canvas = new OffscreenCanvas(width, height)
   const ctx = canvas.getContext("2d")
@@ -167,16 +173,19 @@ function createCanvas(width: number, height: number) {
 
 async function normalizeReferenceFile(file: File, index: number): Promise<File> {
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" })
+  let canvas: OffscreenCanvas | null = null
   try {
     const scale = Math.min(1, SCENE_SIDE / Math.max(bitmap.width, bitmap.height))
     const width = Math.max(1, Math.round(bitmap.width * scale))
     const height = Math.max(1, Math.round(bitmap.height * scale))
-    const { canvas, ctx } = createCanvas(width, height)
-    ctx.drawImage(bitmap, 0, 0, width, height)
-    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })
+    const created = createCanvas(width, height)
+    canvas = created.canvas
+    created.ctx.drawImage(bitmap, 0, 0, width, height)
+    const blob = await created.canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })
     return new File([blob], `fci-fill-ref-${index + 1}.jpg`, { type: "image/jpeg" })
   } finally {
     bitmap.close()
+    disposeCanvas(canvas)
   }
 }
 
@@ -221,8 +230,13 @@ export async function createFillSession({
     const sw = Math.max(1, Math.round(maskBitmap.width * k))
     const sh = Math.max(1, Math.round(maskBitmap.height * k))
     const small = createCanvas(sw, sh)
-    small.ctx.drawImage(maskBitmap, 0, 0, sw, sh)
-    const smallData = small.ctx.getImageData(0, 0, sw, sh).data
+    let smallData: Uint8ClampedArray
+    try {
+      small.ctx.drawImage(maskBitmap, 0, 0, sw, sh)
+      smallData = small.ctx.getImageData(0, 0, sw, sh).data
+    } finally {
+      disposeCanvas(small.canvas)
+    }
     let minX = sw
     let minY = sh
     let maxX = -1
@@ -256,24 +270,35 @@ export async function createFillSession({
 
     // 3. The original pixels of the area, at the size sent.
     const orig = createCanvas(inp.width, inp.height)
-    orig.ctx.drawImage(baseBitmap, crop.left, crop.top, cropW, cropH, 0, 0, inp.width, inp.height)
-    const origData = orig.ctx.getImageData(0, 0, inp.width, inp.height).data
-    const imageBlob = await orig.canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+    let origData: Uint8ClampedArray
+    let imageBlob: Blob
+    try {
+      orig.ctx.drawImage(baseBitmap, crop.left, crop.top, cropW, cropH, 0, 0, inp.width, inp.height)
+      origData = orig.ctx.getImageData(0, 0, inp.width, inp.height).data
+      imageBlob = await orig.canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+    } finally {
+      disposeCanvas(orig.canvas)
+    }
 
     // 4. Selection at that size, and the model's mask: the selection with a little room to blend.
     const selCanvas = createCanvas(inp.width, inp.height)
-    selCanvas.ctx.drawImage(
-      maskBitmap,
-      crop.left * maskScaleX,
-      crop.top * maskScaleY,
-      cropW * maskScaleX,
-      cropH * maskScaleY,
-      0,
-      0,
-      inp.width,
-      inp.height
-    )
-    const selAlpha = selCanvas.ctx.getImageData(0, 0, inp.width, inp.height).data
+    let selAlpha: Uint8ClampedArray
+    try {
+      selCanvas.ctx.drawImage(
+        maskBitmap,
+        crop.left * maskScaleX,
+        crop.top * maskScaleY,
+        cropW * maskScaleX,
+        cropH * maskScaleY,
+        0,
+        0,
+        inp.width,
+        inp.height
+      )
+      selAlpha = selCanvas.ctx.getImageData(0, 0, inp.width, inp.height).data
+    } finally {
+      disposeCanvas(selCanvas.canvas)
+    }
     const selection8 = new Uint8Array(inp.width * inp.height)
     for (let i = 0; i < selection8.length; i++) selection8[i] = 255 - selAlpha[i * 4 + 3]
 
@@ -282,8 +307,13 @@ export async function createFillSession({
     const maskImage = new ImageData(inp.width, inp.height)
     for (let i = 0; i < modelSel.length; i++) maskImage.data[i * 4 + 3] = modelSel[i] > 127 ? 0 : 255
     const maskCanvas = createCanvas(inp.width, inp.height)
-    maskCanvas.ctx.putImageData(maskImage, 0, 0)
-    const maskPng = await maskCanvas.canvas.convertToBlob({ type: "image/png" })
+    let maskPng: Blob
+    try {
+      maskCanvas.ctx.putImageData(maskImage, 0, 0)
+      maskPng = await maskCanvas.canvas.convertToBlob({ type: "image/png" })
+    } finally {
+      disposeCanvas(maskCanvas.canvas)
+    }
 
     // 5. The whole photo, reduced, so the model can judge scale, light and perspective.
     let sceneFile: File | null = null
@@ -291,10 +321,14 @@ export async function createFillSession({
     if (share < SCENE_MAX_SHARE) {
       const sk = Math.min(1, SCENE_SIDE / Math.max(docW, docH))
       const scene = createCanvas(Math.max(1, Math.round(docW * sk)), Math.max(1, Math.round(docH * sk)))
-      scene.ctx.drawImage(baseBitmap, 0, 0, scene.canvas.width, scene.canvas.height)
-      sceneFile = new File([await scene.canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })], "fci-fill-scene.jpg", {
-        type: "image/jpeg",
-      })
+      try {
+        scene.ctx.drawImage(baseBitmap, 0, 0, scene.canvas.width, scene.canvas.height)
+        sceneFile = new File([await scene.canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })], "fci-fill-scene.jpg", {
+          type: "image/jpeg",
+        })
+      } finally {
+        disposeCanvas(scene.canvas)
+      }
     }
 
     const normalizedRefs =
@@ -316,6 +350,12 @@ export async function createFillSession({
       close: closeBitmaps,
       place: async (resultSrc) => {
         const resultBitmap = await loadBitmap(resultSrc)
+        let measCanvas: OffscreenCanvas | null = null
+        let tileCanvas: OffscreenCanvas | null = null
+        let selBufCanvas: OffscreenCanvas | null = null
+        let softCanvas: OffscreenCanvas | null = null
+        let layerCanvas: OffscreenCanvas | null = null
+        let outCanvas: OffscreenCanvas | null = null
         try {
           const want = target.width / target.height
           const got = resultBitmap.width / resultBitmap.height
@@ -327,8 +367,11 @@ export async function createFillSession({
 
           // Tone matching: compare the result with the original around the selection.
           const meas = createCanvas(inp.width, inp.height)
+          measCanvas = meas.canvas
           meas.ctx.drawImage(resultBitmap, 0, 0, inp.width, inp.height)
           const measData = meas.ctx.getImageData(0, 0, inp.width, inp.height).data
+          disposeCanvas(measCanvas)
+          measCanvas = null
           const area = {
             orig: origData,
             tile: measData,
@@ -341,6 +384,7 @@ export async function createFillSession({
           const local = localTone({ ...area, gap: room + 1, fit })
 
           const tile = createCanvas(resultBitmap.width, resultBitmap.height)
+          tileCanvas = tile.canvas
           tile.ctx.drawImage(resultBitmap, 0, 0)
           if (fit || local) {
             const tileImage = tile.ctx.getImageData(0, 0, tile.canvas.width, tile.canvas.height)
@@ -348,10 +392,11 @@ export async function createFillSession({
             tile.ctx.putImageData(tileImage, 0, 0)
           }
 
-          // Feathered selection mask at the crop's own resolution (Fulla auto feather: 0.4% of crop long edge, 2..24px).
-          const feather = Math.max(2, Math.min(24, Math.round(Math.max(cropW, cropH) * 0.004)))
+          // Smooth adaptive feathered selection mask (0.8% of crop long edge, 6..40px) for seamless transitions.
+          const feather = Math.max(6, Math.min(40, Math.round(Math.max(cropW, cropH) * 0.008)))
           const pad = Math.ceil(feather * 3)
           const sel = createCanvas(cropW + pad * 2, cropH + pad * 2)
+          selBufCanvas = sel.canvas
           sel.ctx.fillStyle = "#fff"
           sel.ctx.fillRect(pad, pad, cropW, cropH)
           sel.ctx.globalCompositeOperation = "destination-out"
@@ -375,22 +420,40 @@ export async function createFillSession({
             if (crop.bottom === docH) sel.ctx.drawImage(c, 0, pad + cropH - 1, c.width, 1, 0, pad + cropH, c.width, pad)
           }
           const soft = createCanvas(sel.canvas.width, sel.canvas.height)
+          softCanvas = soft.canvas
           if (feather > 0) soft.ctx.filter = `blur(${feather}px)`
           soft.ctx.drawImage(sel.canvas, 0, 0)
+          soft.ctx.filter = "none"
+          disposeCanvas(selBufCanvas)
+          selBufCanvas = null
 
           // Result scaled to the crop, clipped by the soft selection, over the untouched original.
           const layer = createCanvas(cropW, cropH)
+          layerCanvas = layer.canvas
           layer.ctx.drawImage(tile.canvas, 0, 0, cropW, cropH)
+          disposeCanvas(tileCanvas)
+          tileCanvas = null
           layer.ctx.globalCompositeOperation = "destination-in"
           layer.ctx.drawImage(soft.canvas, pad, pad, cropW, cropH, 0, 0, cropW, cropH)
           layer.ctx.globalCompositeOperation = "source-over"
+          disposeCanvas(softCanvas)
+          softCanvas = null
 
           const out = createCanvas(docW, docH)
+          outCanvas = out.canvas
           out.ctx.drawImage(baseBitmap, 0, 0)
           out.ctx.drawImage(layer.canvas, crop.left, crop.top)
+          disposeCanvas(layerCanvas)
+          layerCanvas = null
           return blobToDataUrl(await out.canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 }))
         } finally {
           resultBitmap.close()
+          disposeCanvas(measCanvas)
+          disposeCanvas(tileCanvas)
+          disposeCanvas(selBufCanvas)
+          disposeCanvas(softCanvas)
+          disposeCanvas(layerCanvas)
+          disposeCanvas(outCanvas)
         }
       },
     }

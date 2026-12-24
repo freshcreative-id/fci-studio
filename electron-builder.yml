@@ -15,8 +15,8 @@ extraResources:
     filter:
       - "**/*"
       - "!node_modules/**"
-  - from: tools/birefnet/birefnet-portrait-fp16.onnx
-    to: models/birefnet-portrait-fp16.onnx
+  - from: tools/birefnet/birefnet-hr-matting-fp16.onnx
+    to: models/birefnet-hr-matting-fp16.onnx
   - from: tools/upscayl-ncnn
     to: upscayl-ncnn
 win:

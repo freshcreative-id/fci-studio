@@ -1,8 +1,20 @@
 import { blobToDataUrl } from "@/lib/utils"
 
-const MODEL_INPUT_SIZE = 1024
-const PIXEL_COUNT = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
 const MAX_CUTOUT_CACHE = 4
+
+let cachedCutoutInputSize: Promise<number> | null = null
+
+function getCutoutInputSize(): Promise<number> {
+  if (!cachedCutoutInputSize) {
+    cachedCutoutInputSize = fetch("/api/cutout")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { size?: number } | null) =>
+        data?.size === 2048 || data?.size === 1024 ? data.size : 2048
+      )
+      .catch(() => 2048)
+  }
+  return cachedCutoutInputSize
+}
 
 const cutoutBlobCache = new Map<string, Blob>()
 
@@ -11,12 +23,12 @@ function refineAlphaMask(src: Uint8Array, mw: number, mh: number): Uint8Array {
   const out = new Uint8Array(pixelCount)
   for (let i = 0; i < pixelCount; i += 1) {
     const a = src[i] ?? 0
-    if (a <= 14) {
+    if (a <= 8) {
       out[i] = 0
-    } else if (a >= 244) {
+    } else if (a >= 248) {
       out[i] = 255
     } else {
-      out[i] = Math.round(((a - 14) / (244 - 14)) * 255)
+      out[i] = Math.round(((a - 8) / (248 - 8)) * 255)
     }
   }
   return out
@@ -81,19 +93,21 @@ export function preloadBiRefNet(_onProgress?: (progress: number) => void): Promi
 /**
  * Runs the server-side cutout model on a bitmap (squashed to 1024x1024) and returns the sealed alpha mask.
  */
-async function inferSealedMask(bitmap: ImageBitmap): Promise<Uint8Array> {
+async function inferSealedMask(bitmap: ImageBitmap): Promise<{ mask: Uint8Array; size: number }> {
+  const modelSize = await getCutoutInputSize()
+  const pixelCount = modelSize * modelSize
   let inputCanvas: OffscreenCanvas | null = null
   try {
-    inputCanvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+    inputCanvas = new OffscreenCanvas(modelSize, modelSize)
     const inputCtx = inputCanvas.getContext("2d", { willReadFrequently: true })
     if (!inputCtx) throw new Error("Canvas 2D context unavailable.")
     inputCtx.imageSmoothingEnabled = true
     inputCtx.imageSmoothingQuality = "high"
-    inputCtx.drawImage(bitmap, 0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+    inputCtx.drawImage(bitmap, 0, 0, modelSize, modelSize)
 
-    const rgba = inputCtx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE).data
-    const rgbBytes = new Uint8Array(PIXEL_COUNT * 3)
-    for (let i = 0; i < PIXEL_COUNT; i += 1) {
+    const rgba = inputCtx.getImageData(0, 0, modelSize, modelSize).data
+    const rgbBytes = new Uint8Array(pixelCount * 3)
+    for (let i = 0; i < pixelCount; i += 1) {
       const s = i * 4
       const d = i * 3
       rgbBytes[d] = rgba[s]
@@ -112,10 +126,10 @@ async function inferSealedMask(bitmap: ImageBitmap): Promise<Uint8Array> {
     }
 
     const rawMask = new Uint8Array(await res.arrayBuffer())
-    if (rawMask.byteLength !== PIXEL_COUNT) {
+    if (rawMask.byteLength !== pixelCount) {
       throw new Error("Unexpected mask size from cutout server.")
     }
-    return refineAlphaMask(rawMask, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+    return { mask: refineAlphaMask(rawMask, modelSize, modelSize), size: modelSize }
   } finally {
     if (inputCanvas) {
       inputCanvas.width = 0
@@ -125,12 +139,13 @@ async function inferSealedMask(bitmap: ImageBitmap): Promise<Uint8Array> {
 }
 
 /**
- * Returns the subject silhouette (1024x1024 alpha) for any image blob.
+ * Returns the subject silhouette (modelSize x modelSize alpha) for any image blob.
  */
 export async function computeSubjectSilhouette(source: Blob): Promise<Uint8Array> {
   const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" })
   try {
-    return await inferSealedMask(bitmap)
+    const { mask } = await inferSealedMask(bitmap)
+    return mask
   } finally {
     bitmap.close()
   }
@@ -165,12 +180,13 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     const origWidth = bitmap.width
     const origHeight = bitmap.height
 
-    const sealedMask = await inferSealedMask(bitmap)
+    const { mask: sealedMask, size: modelSize } = await inferSealedMask(bitmap)
     if (!hasNonEmptyMask(sealedMask)) {
       throw new Error("Subject cutout failed: empty mask (no subject detected).")
     }
-    const maskRgba = new Uint8ClampedArray(PIXEL_COUNT * 4)
-    for (let i = 0; i < PIXEL_COUNT; i += 1) {
+    const pixelCount = modelSize * modelSize
+    const maskRgba = new Uint8ClampedArray(pixelCount * 4)
+    for (let i = 0; i < pixelCount; i += 1) {
       const o = i * 4
       maskRgba[o] = 255
       maskRgba[o + 1] = 255
@@ -178,11 +194,11 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
       maskRgba[o + 3] = sealedMask[i]
     }
 
-    smallMaskCanvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+    smallMaskCanvas = new OffscreenCanvas(modelSize, modelSize)
     const smallMaskCtx = smallMaskCanvas.getContext("2d", { willReadFrequently: true })
     if (!smallMaskCtx) throw new Error("Mask canvas context unavailable.")
     smallMaskCtx.putImageData(
-      new ImageData(maskRgba, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
+      new ImageData(maskRgba, modelSize, modelSize),
       0,
       0
     )
