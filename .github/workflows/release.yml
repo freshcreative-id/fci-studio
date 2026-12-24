@@ -34,7 +34,7 @@ jobs:
       - name: Download BiRefNet-Portrait cutout model
         run: |
           New-Item -ItemType Directory -Force -Path tools/birefnet | Out-Null
-          curl.exe -fL --retry 3 -o tools/birefnet/birefnet-portrait-fp16.onnx https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model_fp16.onnx
+          curl.exe -fL --retry 3 -o tools/birefnet/birefnet-hr-matting-fp16.onnx https://huggingface.co/PinkPixel/birefnet-hr-matting-onnx/resolve/main/model_fp16.onnx
 
       - name: Ensure GitHub Release exists
         env:

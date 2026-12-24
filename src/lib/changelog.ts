@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.17",
+    title: "Bundle BiRefNet_HR-matting in GitHub Releases",
+    items: [
+      "Perbaikan GitHub Actions release workflow agar file model birefnet-hr-matting-fp16.onnx ikut ter-download dan ter-bundle otomatis di installer auto-update.",
+    ],
+  },
+  {
     version: "1.0.16",
     title: "Safe Deferred Auto-Update Fix",
     items: [
