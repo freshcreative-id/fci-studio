@@ -277,33 +277,42 @@ function paintStroke(
     return
   }
 
-  // Restore mode: clear clipped circle first so semi-transparent pixels never stack.
+  // Restore mode: stamp feathered circular patches from origSubject without ctx.clip()/clearRect()
+  // so anti-aliased clip boundaries never leave semi-transparent circular rings on laptop GPUs.
   const radius = stroke.size / 2
-  const srcW = origSubject.width
-  const srcH = origSubject.height
+  const diam = Math.max(4, Math.ceil(stroke.size))
+  const stamp = getCloneStampCanvas(diam)
+  const sCtx = stamp?.getContext("2d")
+  if (!stamp || !sCtx) return
+  const stepSpacing = Math.max(2, radius * 0.25)
+
   ctx.save()
   ctx.globalCompositeOperation = "source-over"
   for (let i = 0; i < stroke.points.length; i += 1) {
     const a = stroke.points[i]
     const prev = i > 0 ? stroke.points[i - 1] : a
     const dist = Math.hypot(a.x - prev.x, a.y - prev.y)
-    const steps = Math.max(1, Math.ceil(dist / Math.max(2, radius * 0.35)))
+    const steps = Math.max(1, Math.ceil(dist / stepSpacing))
     for (let s = 0; s <= steps; s += 1) {
       const t = s / steps
       const cx = prev.x + (a.x - prev.x) * t
       const cy = prev.y + (a.y - prev.y) * t
-      const sx = Math.max(0, Math.floor(cx - radius))
-      const sy = Math.max(0, Math.floor(cy - radius))
-      const sw = Math.min(srcW, Math.ceil(cx + radius)) - sx
-      const sh = Math.min(srcH, Math.ceil(cy + radius)) - sy
-      if (sw <= 0 || sh <= 0) continue
-      ctx.save()
-      ctx.beginPath()
-      ctx.arc(cx, cy, radius, 0, Math.PI * 2)
-      ctx.clip()
-      ctx.clearRect(sx, sy, sw, sh)
-      ctx.drawImage(origSubject, sx, sy, sw, sh, sx, sy, sw, sh)
-      ctx.restore()
+      const sx = cx - radius
+      const sy = cy - radius
+
+      sCtx.clearRect(0, 0, diam, diam)
+      sCtx.globalCompositeOperation = "source-over"
+      sCtx.drawImage(origSubject, sx, sy, diam, diam, 0, 0, diam, diam)
+
+      sCtx.globalCompositeOperation = "destination-in"
+      const r = diam / 2
+      const grad = sCtx.createRadialGradient(r, r, r * 0.72, r, r, r)
+      grad.addColorStop(0, "rgba(0,0,0,1)")
+      grad.addColorStop(1, "rgba(0,0,0,0)")
+      sCtx.fillStyle = grad
+      sCtx.fillRect(0, 0, diam, diam)
+
+      ctx.drawImage(stamp, sx, sy, diam, diam)
     }
   }
   ctx.restore()

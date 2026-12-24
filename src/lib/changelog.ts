@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.14",
+    title: "Restore Brush Anti-Ring Fix on Laptop GPUs",
+    items: [
+      "Perbaikan mode Restore di Edge Eraser agar tidak lagi meninggalkan garis tepi lingkaran-lingkaran pada driver GPU laptop (mengganti ctx.clip + clearRect dengan feathered stamp).",
+    ],
+  },
+  {
     version: "1.0.13",
     title: "Clone Brush, Shadow Copy Sliders, Realtime Preview & Per-Photo Cache",
     items: [
