@@ -1285,11 +1285,49 @@ export type ExtraImageLayer = {
   contrast?: number
   saturation?: number
   warmth?: number
+  highlights?: number
   kind?: "shadow" | "subject" | "background" | "image"
   shadowSettings?: ShadowSettings
   shadowEditedManually?: boolean
   shadowUnblurredSrc?: string
   shadowOriginalSrc?: string
+}
+
+export function computeHighlightTransfer(t: number, highlights: number): number {
+  if (highlights === 0 || t <= 0.45) return t
+  const u = (t - 0.45) / 0.55
+  const delta = (highlights / 100) * 0.28 * Math.pow(u, 1.5)
+  return Math.max(0, Math.min(1, t + delta))
+}
+
+export function buildHighlightTableValues(highlights: number): string {
+  const pts: string[] = []
+  for (let i = 0; i <= 16; i += 1) {
+    pts.push(computeHighlightTransfer(i / 16, highlights).toFixed(4))
+  }
+  return pts.join(" ")
+}
+
+export function applyHighlightsToCanvas(
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  highlights: number
+) {
+  if (!highlights) return
+  const lut = new Uint8ClampedArray(256)
+  for (let i = 0; i < 256; i += 1) {
+    lut[i] = Math.round(computeHighlightTransfer(i / 255, highlights) * 255)
+  }
+  const imgData = ctx.getImageData(0, 0, width, height)
+  const data = imgData.data
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue
+    data[i] = lut[data[i]]
+    data[i + 1] = lut[data[i + 1]]
+    data[i + 2] = lut[data[i + 2]]
+  }
+  ctx.putImageData(imgData, 0, 0)
 }
 
 function drawExtraLayerOnCtx(
@@ -1310,10 +1348,31 @@ function drawExtraLayerOnCtx(
   const c = layer.contrast ?? 100
   const s = layer.saturation ?? 100
   const wrm = layer.warmth ?? 0
+  const hl = layer.highlights ?? 0
   ctx.save()
   ctx.globalCompositeOperation =
     layer.blendMode === "normal" ? "source-over" : layer.blendMode
   ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity / 100))
+  if (hl !== 0) {
+    const temp = new OffscreenCanvas(w, h)
+    const tCtx = temp.getContext("2d", { willReadFrequently: true })
+    if (tCtx) {
+      if (b !== 100 || c !== 100 || s !== 100 || wrm !== 0) {
+        const parts = [`brightness(${b}%)`, `contrast(${c}%)`, `saturate(${s}%)`]
+        if (wrm > 0) parts.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)
+        if (wrm < 0) parts.push(`hue-rotate(${(wrm * 0.25).toFixed(1)}deg)`)
+        tCtx.filter = parts.join(" ")
+      }
+      tCtx.drawImage(bitmap, cx - drawW / 2, cy - drawH / 2, drawW, drawH)
+      tCtx.filter = "none"
+      applyHighlightsToCanvas(tCtx, w, h, hl)
+      ctx.drawImage(temp, 0, 0)
+      temp.width = 0
+      temp.height = 0
+      ctx.restore()
+      return
+    }
+  }
   if (b !== 100 || c !== 100 || s !== 100 || wrm !== 0) {
     const parts = [`brightness(${b}%)`, `contrast(${c}%)`, `saturate(${s}%)`]
     if (wrm > 0) parts.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)

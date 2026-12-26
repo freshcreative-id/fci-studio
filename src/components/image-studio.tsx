@@ -107,6 +107,8 @@ import {
 import { cutoutOriginalSubjectDataUrl } from "@/lib/subject-composite"
 import { harmonizeSubjectWithBackground, type ForegroundFit } from "@/lib/color-harmonize"
 import {
+  applyHighlightsToCanvas,
+  buildHighlightTableValues,
   compositeLayeredResult,
   DEFAULT_SHADOW_SETTINGS,
   generateSubjectShadowLayer,
@@ -610,6 +612,7 @@ function formatGenerationCost(usage?: ImageUsage): string {
 
 type LayerAdjustments = {
   brightness: number
+  highlights: number
   contrast: number
   saturation: number
   warmth: number
@@ -619,6 +622,7 @@ type LayerAdjustments = {
 
 const DEFAULT_ADJUSTMENTS: LayerAdjustments = {
   brightness: 100,
+  highlights: 0,
   contrast: 100,
   saturation: 100,
   warmth: 0,
@@ -658,9 +662,14 @@ function applyTemperatureToCanvas(
   ctx.putImageData(imgData, 0, 0)
 }
 
-function buildCssFilter(adj: LayerAdjustments, tempFilterId?: string): string | undefined {
+function buildCssFilter(
+  adj: LayerAdjustments,
+  tempFilterId?: string,
+  hlFilterId?: string
+): string | undefined {
   if (
     adj.brightness === 100 &&
+    adj.highlights === 0 &&
     adj.contrast === 100 &&
     adj.saturation === 100 &&
     adj.warmth === 0 &&
@@ -673,6 +682,9 @@ function buildCssFilter(adj: LayerAdjustments, tempFilterId?: string): string | 
     `contrast(${adj.contrast}%)`,
     `saturate(${adj.saturation}%)`,
   ]
+  if (adj.highlights !== 0 && hlFilterId) {
+    parts.push(`url(#${hlFilterId})`)
+  }
   if (adj.warmth !== 0 && tempFilterId) {
     parts.push(`url(#${tempFilterId})`)
   }
@@ -707,6 +719,7 @@ type StudioResponse = {
     layerNames?: Record<string, string>
     subjectEnabled?: boolean
     backgroundEnabled?: boolean
+    layerAdjustments?: typeof DEFAULT_LAYER_ADJUSTMENTS
     isDraft?: boolean
     draftReason?: string
   })[]
@@ -1167,19 +1180,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
     return next
   }, [historyByRefId])
-  const stepResultHistory = useCallback((key: string, direction: -1 | 1) => {
-    setHistoryByRefId((current) => {
-      const entry = current[key]
-      if (!entry) {
-        return current
-      }
-      const nextIndex = Math.min(Math.max(entry.index + direction, 0), entry.items.length - 1)
-      if (nextIndex === entry.index) {
-        return current
-      }
-      return { ...current, [key]: { ...entry, index: nextIndex } }
-    })
-  }, [])
   const [hasLoadedResultCache, setHasLoadedResultCache] = useState(false)
   const [selectedImageIndex, setSelectedImageIndex] = useState(0)
   const [canvasViewMode, setCanvasViewMode] = useState<CanvasViewMode>("result")
@@ -1224,7 +1224,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [renameDraft, setRenameDraft] = useState("")
   const addLayerInputRef = useRef<HTMLInputElement | null>(null)
   const [isPreparingLayers, setIsPreparingLayers] = useState(false)
-  const [isApplyingAdjustments, setIsApplyingAdjustments] = useState(false)
   const [isHarmonizing, setIsHarmonizing] = useState(false)
   const [isExportingPsd, setIsExportingPsd] = useState(false)
   const [actualImageSize, setActualImageSize] = useState<string | null>(null)
@@ -1272,6 +1271,28 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       }
     >
   >({})
+  const stepResultHistory = useCallback((key: string, direction: -1 | 1) => {
+    setLiveShadow(null)
+    setLiveSubjectOffset(null)
+    setLiveExtraLayer(null)
+    setHistoryByRefId((current) => {
+      const entry = current[key]
+      if (!entry) {
+        return current
+      }
+      const nextIndex = Math.min(Math.max(entry.index + direction, 0), entry.items.length - 1)
+      if (nextIndex === entry.index) {
+        return current
+      }
+      const nextAdj =
+        entry.items[nextIndex]?.images?.[0]?.layerAdjustments ?? DEFAULT_LAYER_ADJUSTMENTS
+      setLayerAdjustmentsByRefId((prevAdj) => ({
+        ...prevAdj,
+        [key]: nextAdj,
+      }))
+      return { ...current, [key]: { ...entry, index: nextIndex } }
+    })
+  }, [])
   const [canvasPan, setCanvasPan] = useState({ x: 0, y: 0 })
   const [startFresh, setStartFresh] = useState(false)
   const [skipGeneratedInBatch, setSkipGeneratedInBatch] = useState(true)
@@ -1407,19 +1428,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     adjustLayer === "shadow" || adjustLayer.startsWith("extra:")
       ? layerAdjustments.all
       : layerAdjustments[adjustLayer as "all" | "subject" | "background"]
-  const allCssFilter = buildCssFilter(layerAdjustments.all, "fci-temp-all")
-  const subjectCssFilter = buildCssFilter(layerAdjustments.subject, "fci-temp-subject")
-  const backgroundCssFilter = buildCssFilter(layerAdjustments.background, "fci-temp-background")
+  const allCssFilter = buildCssFilter(layerAdjustments.all, "fci-temp-all", "fci-hl-all")
+  const subjectCssFilter = buildCssFilter(layerAdjustments.subject, "fci-temp-subject", "fci-hl-subject")
+  const backgroundCssFilter = buildCssFilter(layerAdjustments.background, "fci-temp-background", "fci-hl-background")
   const allVignette = layerAdjustments.all.vignette
   const backgroundVignette = layerAdjustments.background.vignette
-  const hasActiveAdjustments = Boolean(
-    allCssFilter ||
-      subjectCssFilter ||
-      backgroundCssFilter ||
-      allVignette > 0 ||
-      backgroundVignette > 0 ||
-      layerAdjustments.subject.vignette > 0
-  )
   const activeHistory = historyByRefId[activeHistoryKey] ?? null
   const effectiveCanvasViewMode: CanvasViewMode =
     canvasViewMode === "original" && displayReferencePreviews.length === 0 && hasGeneratedImages
@@ -2568,14 +2581,19 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setHistoryByRefId((current) => {
       const entry = current[activeHistoryKey]
       if (!entry) return current
-      const items = [...entry.items]
-      const active = items[entry.index]
+      const active = entry.items[entry.index]
       if (!active || !active.images[selectedImageIndex]) return current
       const nextImages = active.images.map((img, idx) =>
         idx === selectedImageIndex ? { ...img, ...updater(img) } : img
       )
-      items[entry.index] = { ...active, images: nextImages }
-      return { ...current, [activeHistoryKey]: { ...entry, items } }
+      const nextItem: StudioResponse = {
+        ...active,
+        generation: active.generation + 1,
+        images: nextImages,
+      }
+      const kept = entry.items.slice(0, entry.index + 1)
+      const items = [...kept, nextItem].slice(-12)
+      return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
     })
   }
 
@@ -3156,8 +3174,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }
 
-  async function exportImageFormats(
-    image: GeneratedImage & {
+  async function bakeLayerAdjustmentsToImage<
+    T extends GeneratedImage & {
       backgroundLayerSrc?: string
       subjectLayerSrc?: string
       shadowLayerSrc?: string
@@ -3168,11 +3186,199 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       layerNames?: Record<string, string>
       subjectEnabled?: boolean
       backgroundEnabled?: boolean
+      layerAdjustments?: typeof DEFAULT_LAYER_ADJUSTMENTS
+    },
+  >(image: T): Promise<T> {
+    const layerAdj = image.layerAdjustments
+    if (!layerAdj) return image
+    const hasLayerAdj = (["all", "subject", "background"] as const).some((k) => {
+      const a = layerAdj[k]
+      return (
+        a.brightness !== 100 ||
+        a.highlights !== 0 ||
+        a.contrast !== 100 ||
+        a.saturation !== 100 ||
+        a.warmth !== 0 ||
+        a.blur !== 0 ||
+        a.vignette !== 0
+      )
+    })
+    if (!hasLayerAdj) return image
+
+    const bgFilter = [buildCssFilter(layerAdj.background), buildCssFilter(layerAdj.all)]
+      .filter(Boolean)
+      .join(" ")
+    const fgFilter = [buildCssFilter(layerAdj.subject), buildCssFilter(layerAdj.all)]
+      .filter(Boolean)
+      .join(" ")
+    const allVignette = layerAdj.all.vignette
+    const backgroundVignette = layerAdj.background.vignette
+    const useLayerSplit = Boolean(
+      image.backgroundLayerSrc &&
+        image.subjectLayerSrc &&
+        (fgFilter ||
+          bgFilter ||
+          backgroundVignette > 0 ||
+          layerAdj.subject.highlights !== 0 ||
+          layerAdj.background.highlights !== 0 ||
+          layerAdj.all.highlights !== 0 ||
+          layerAdj.subject.warmth !== 0 ||
+          layerAdj.background.warmth !== 0 ||
+          layerAdj.all.warmth !== 0)
+    )
+
+    const bgBitmap = await loadImageBitmap(useLayerSplit ? image.backgroundLayerSrc! : image.src)
+    const fgBitmap = useLayerSplit ? await loadImageBitmap(image.subjectLayerSrc!) : null
+    const shBitmap =
+      useLayerSplit && image.shadowLayerSrc && image.shadowSettings?.enabled !== false
+        ? await loadImageBitmap(image.shadowLayerSrc)
+        : null
+    let canvas: OffscreenCanvas | null = null
+    let bgCanvas: OffscreenCanvas | null = null
+    let fgCanvas: OffscreenCanvas | null = null
+    try {
+      const drawVignette = (
+        targetCtx: OffscreenCanvasRenderingContext2D,
+        width: number,
+        height: number,
+        strength: number
+      ) => {
+        if (strength <= 0) return
+        const cx = width / 2
+        const cy = height / 2
+        const radius = Math.hypot(cx, cy)
+        const grad = targetCtx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
+        grad.addColorStop(0, "rgba(0,0,0,0)")
+        grad.addColorStop(1, `rgba(0,0,0,${(strength / 100) * 0.85})`)
+        targetCtx.fillStyle = grad
+        targetCtx.fillRect(0, 0, width, height)
+      }
+
+      canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+      const ctx = canvas.getContext("2d", { willReadFrequently: true })
+      if (!ctx) return image
+
+      let nextBackgroundLayerSrc = image.backgroundLayerSrc
+      let nextSubjectLayerSrc = image.subjectLayerSrc
+
+      if (useLayerSplit && fgBitmap) {
+        bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true })
+        if (bgCtx) {
+          bgCtx.filter = bgFilter || "none"
+          bgCtx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+          bgCtx.filter = "none"
+          applyHighlightsToCanvas(
+            bgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            Math.max(-100, Math.min(100, layerAdj.background.highlights + layerAdj.all.highlights))
+          )
+          applyTemperatureToCanvas(
+            bgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            layerAdj.background.warmth + layerAdj.all.warmth
+          )
+          drawVignette(bgCtx, bgBitmap.width, bgBitmap.height, backgroundVignette)
+          nextBackgroundLayerSrc = await blobToDataUrl(
+            await bgCanvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+          )
+        }
+        fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
+        const fgCtx = fgCanvas.getContext("2d", { willReadFrequently: true })
+        if (fgCtx) {
+          fgCtx.filter = fgFilter || "none"
+          fgCtx.drawImage(fgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+          fgCtx.filter = "none"
+          applyHighlightsToCanvas(
+            fgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            Math.max(-100, Math.min(100, layerAdj.subject.highlights + layerAdj.all.highlights))
+          )
+          applyTemperatureToCanvas(
+            fgCtx,
+            bgBitmap.width,
+            bgBitmap.height,
+            layerAdj.subject.warmth + layerAdj.all.warmth
+          )
+          nextSubjectLayerSrc = await blobToDataUrl(
+            await fgCanvas.convertToBlob({ type: "image/png" })
+          )
+        }
+        ctx.drawImage(bgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
+        if (shBitmap) {
+          const shOp = (image.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity) / 100
+          const shDx = Math.round(((image.shadowSettings?.offsetX ?? 0) / 100) * bgBitmap.width)
+          const shDy = Math.round(((image.shadowSettings?.offsetY ?? 0) / 100) * bgBitmap.height)
+          if (shOp > 0) {
+            ctx.save()
+            ctx.globalCompositeOperation = "multiply"
+            ctx.globalAlpha = shOp
+            ctx.drawImage(shBitmap, shDx, shDy, bgBitmap.width, bgBitmap.height)
+            ctx.restore()
+          }
+          shBitmap.close()
+        }
+        const fgDx = Math.round(((image.subjectOffset?.x ?? 0) / 100) * bgBitmap.width)
+        const fgDy = Math.round(((image.subjectOffset?.y ?? 0) / 100) * bgBitmap.height)
+        ctx.drawImage(fgCanvas, fgDx, fgDy, bgBitmap.width, bgBitmap.height)
+        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
+      } else {
+        ctx.filter = buildCssFilter(layerAdj.all) || "none"
+        ctx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
+        ctx.filter = "none"
+        applyHighlightsToCanvas(ctx, bgBitmap.width, bgBitmap.height, layerAdj.all.highlights)
+        applyTemperatureToCanvas(ctx, bgBitmap.width, bgBitmap.height, layerAdj.all.warmth)
+        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
+      }
+      ctx.filter = "none"
+      const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
+      const dataUrl = await blobToDataUrl(outBlob)
+      return {
+        ...image,
+        src: dataUrl,
+        backgroundLayerSrc: nextBackgroundLayerSrc,
+        subjectLayerSrc: nextSubjectLayerSrc,
+      }
+    } finally {
+      bgBitmap.close()
+      fgBitmap?.close()
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      if (bgCanvas) {
+        bgCanvas.width = 0
+        bgCanvas.height = 0
+      }
+      if (fgCanvas) {
+        fgCanvas.width = 0
+        fgCanvas.height = 0
+      }
+    }
+  }
+
+  async function exportImageFormats(
+    rawImage: GeneratedImage & {
+      backgroundLayerSrc?: string
+      subjectLayerSrc?: string
+      shadowLayerSrc?: string
+      shadowSettings?: ShadowSettings
+      subjectOffset?: { x: number; y: number }
+      extraLayers?: ExtraImageLayer[]
+      layerOrder?: string[]
+      layerNames?: Record<string, string>
+      subjectEnabled?: boolean
+      backgroundEnabled?: boolean
+      layerAdjustments?: typeof DEFAULT_LAYER_ADJUSTMENTS
     },
     baseName: string,
     chosen: readonly ("jpeg" | "png" | "webp" | "psd")[],
     originalFile?: File
   ) {
+    const image = await bakeLayerAdjustmentsToImage(rawImage)
     const rasterFormats = chosen.filter((f): f is "jpeg" | "png" | "webp" => f !== "psd")
     if (rasterFormats.length > 0) {
       // Ensure raster exports always include the latest live/unbaked shadow & subject settings.
@@ -3279,8 +3485,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 shadowSettings: activeShadowSettings,
                 subjectOffset: activeSubjectOffset,
                 extraLayers: liveExtras,
+                layerAdjustments: layerAdjustmentsByRefId[upload.id] ?? image.layerAdjustments,
               }
-            : image
+            : {
+                ...image,
+                layerAdjustments: layerAdjustmentsByRefId[upload.id] ?? image.layerAdjustments,
+              }
         await exportImageFormats(imageToExport, uniqueBase, chosen, upload.file)
       }
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
@@ -3322,6 +3532,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         shadowSettings: activeShadowSettings,
         subjectOffset: activeSubjectOffset,
         extraLayers: liveSelectedExtras,
+        layerAdjustments: layerAdjustmentsByRefId[activeHistoryKey] ?? selectedImage.layerAdjustments,
       }
       await exportImageFormats(imageToExport, baseName, chosen, originalFile)
       const targetNote = saveDirectoryHandle ? ` to "${saveDirectoryHandle.name}"` : ""
@@ -3609,6 +3820,34 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       selectedImage?.subjectLayerSrc &&
       (selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout")
   )
+
+  useEffect(() => {
+    if (isInlineEraserActive || isGenerating) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const k = event.key.toLowerCase()
+        if (k === "z" && !event.shiftKey) {
+          event.preventDefault()
+          stepResultHistory(activeHistoryKey, -1)
+        } else if ((k === "z" && event.shiftKey) || k === "y") {
+          event.preventDefault()
+          stepResultHistory(activeHistoryKey, 1)
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [activeHistoryKey, isGenerating, isInlineEraserActive, stepResultHistory])
   const eraserTargetExtra = eraserTargetExtraId
     ? activeExtraLayers.find((l) => l.id === eraserTargetExtraId)
     : undefined
@@ -3902,8 +4141,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
         if (!entry) return current
-        const items = [...entry.items]
-        const active = items[entry.index]
+        const active = entry.items[entry.index]
         if (!active || !active.images[selectedImageIndex]) return current
         const nextImages = [...active.images]
         nextImages[selectedImageIndex] = {
@@ -3911,8 +4149,14 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           shadowLayerSrc: nextShadowSrc,
           shadowSettings: nextSettings,
         }
-        items[entry.index] = { ...active, images: nextImages }
-        return { ...current, [activeHistoryKey]: { ...entry, items } }
+        const nextItem: StudioResponse = {
+          ...active,
+          generation: active.generation + 1,
+          images: nextImages,
+        }
+        const kept = entry.items.slice(0, entry.index + 1)
+        const items = [...kept, nextItem].slice(-12)
+        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
       })
       if (nextShadowSrc) {
         scheduleQuietShadowBake(
@@ -4079,179 +4323,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       )
     } finally {
       setIsExtractingStyle(false)
-    }
-  }
-
-  async function applyAdjustmentsToResult() {
-    const sourceTargetSrc =
-      selectedImage?.src ??
-      (displayReferencePreviews.length === 1 ? displayReferencePreviews[0].url : null)
-    if (!sourceTargetSrc || !hasActiveAdjustments || isApplyingAdjustments) {
-      return
-    }
-    setIsApplyingAdjustments(true)
-    const useLayerSplit = Boolean(
-      selectedImage?.backgroundLayerSrc &&
-        selectedImage?.subjectLayerSrc &&
-        (subjectCssFilter || backgroundCssFilter || backgroundVignette > 0)
-    )
-    const bgBitmap = await loadImageBitmap(
-      useLayerSplit ? selectedImage!.backgroundLayerSrc! : sourceTargetSrc
-    )
-    const fgBitmap = useLayerSplit ? await loadImageBitmap(selectedImage!.subjectLayerSrc!) : null
-    const shBitmap =
-      useLayerSplit && selectedImage?.shadowLayerSrc && showShadowLayer
-        ? await loadImageBitmap(selectedImage.shadowLayerSrc)
-        : null
-    let canvas: OffscreenCanvas | null = null
-    let bgCanvas: OffscreenCanvas | null = null
-    let fgCanvas: OffscreenCanvas | null = null
-    try {
-      canvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-      const ctx = canvas.getContext("2d", { willReadFrequently: true })
-      if (!ctx) return
-      const drawVignette = (
-        targetCtx: OffscreenCanvasRenderingContext2D,
-        width: number,
-        height: number,
-        strength: number
-      ) => {
-        if (strength <= 0) return
-        const cx = width / 2
-        const cy = height / 2
-        const radius = Math.hypot(cx, cy)
-        const grad = targetCtx.createRadialGradient(cx, cy, radius * 0.35, cx, cy, radius)
-        grad.addColorStop(0, "rgba(0,0,0,0)")
-        grad.addColorStop(1, `rgba(0,0,0,${(strength / 100) * 0.85})`)
-        targetCtx.fillStyle = grad
-        targetCtx.fillRect(0, 0, width, height)
-      }
-      let nextBackgroundLayerSrc = selectedImage?.backgroundLayerSrc
-      let nextSubjectLayerSrc = selectedImage?.subjectLayerSrc
-      if (useLayerSplit && fgBitmap) {
-        const bgFilter = [buildCssFilter(layerAdjustments.background), buildCssFilter(layerAdjustments.all)]
-          .filter(Boolean)
-          .join(" ")
-        const fgFilter = [buildCssFilter(layerAdjustments.subject), buildCssFilter(layerAdjustments.all)]
-          .filter(Boolean)
-          .join(" ")
-        bgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-        const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true })
-        if (bgCtx) {
-          bgCtx.filter = bgFilter || "none"
-          bgCtx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
-          bgCtx.filter = "none"
-          applyTemperatureToCanvas(
-            bgCtx,
-            bgBitmap.width,
-            bgBitmap.height,
-            layerAdjustments.background.warmth + layerAdjustments.all.warmth
-          )
-          drawVignette(bgCtx, bgBitmap.width, bgBitmap.height, backgroundVignette)
-          nextBackgroundLayerSrc = await blobToDataUrl(
-            await bgCanvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
-          )
-        }
-        fgCanvas = new OffscreenCanvas(bgBitmap.width, bgBitmap.height)
-        const fgCtx = fgCanvas.getContext("2d", { willReadFrequently: true })
-        if (fgCtx) {
-          fgCtx.filter = fgFilter || "none"
-          fgCtx.drawImage(fgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
-          fgCtx.filter = "none"
-          applyTemperatureToCanvas(
-            fgCtx,
-            bgBitmap.width,
-            bgBitmap.height,
-            layerAdjustments.subject.warmth + layerAdjustments.all.warmth
-          )
-          nextSubjectLayerSrc = await blobToDataUrl(
-            await fgCanvas.convertToBlob({ type: "image/png" })
-          )
-        }
-        ctx.drawImage(bgCanvas, 0, 0, bgBitmap.width, bgBitmap.height)
-        if (shBitmap) {
-          const shOp = (selectedImage?.shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity) / 100
-          const shDx = Math.round(((selectedImage?.shadowSettings?.offsetX ?? 0) / 100) * bgBitmap.width)
-          const shDy = Math.round(((selectedImage?.shadowSettings?.offsetY ?? 0) / 100) * bgBitmap.height)
-          if (shOp > 0) {
-            ctx.save()
-            ctx.globalCompositeOperation = "multiply"
-            ctx.globalAlpha = shOp
-            ctx.drawImage(shBitmap, shDx, shDy, bgBitmap.width, bgBitmap.height)
-            ctx.restore()
-          }
-          shBitmap.close()
-        }
-        const fgDx = Math.round(((selectedImage?.subjectOffset?.x ?? 0) / 100) * bgBitmap.width)
-        const fgDy = Math.round(((selectedImage?.subjectOffset?.y ?? 0) / 100) * bgBitmap.height)
-        ctx.drawImage(fgCanvas, fgDx, fgDy, bgBitmap.width, bgBitmap.height)
-        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
-      } else {
-        ctx.filter = buildCssFilter(layerAdjustments.all) || "none"
-        ctx.drawImage(bgBitmap, 0, 0, bgBitmap.width, bgBitmap.height)
-        ctx.filter = "none"
-        applyTemperatureToCanvas(ctx, bgBitmap.width, bgBitmap.height, layerAdjustments.all.warmth)
-        drawVignette(ctx, bgBitmap.width, bgBitmap.height, allVignette)
-      }
-      ctx.filter = "none"
-      const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 })
-      const dataUrl = await blobToDataUrl(outBlob)
-      const adjustedResponse: StudioResponse = result && selectedImage
-        ? {
-            ...result,
-            generation: result.generation + 1,
-            images: [
-              {
-                ...selectedImage,
-                src: dataUrl,
-                backgroundLayerSrc: nextBackgroundLayerSrc,
-                subjectLayerSrc: nextSubjectLayerSrc,
-              },
-            ],
-          }
-        : {
-            endpoint: "",
-            generation: 1,
-            images: [{ src: dataUrl }],
-            model: "local-adjust",
-            outputFormat: "jpeg",
-            prompt: "",
-            quality: "high",
-            requestedCount: 1,
-            size: `${bgBitmap.width}x${bgBitmap.height}`,
-          }
-      setHistoryByRefId((current) => {
-        const entry = current[activeHistoryKey]
-        const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-        const items = [...kept, adjustedResponse].slice(-5)
-        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
-      })
-      setLayerAdjustmentsByRefId((current) => ({
-        ...current,
-        [activeHistoryKey]: {
-          all: { ...DEFAULT_ADJUSTMENTS },
-          subject: { ...DEFAULT_ADJUSTMENTS },
-          background: { ...DEFAULT_ADJUSTMENTS },
-        },
-      }))
-      setCanvasViewMode("result")
-      toast.success("Adjustments applied")
-    } finally {
-      bgBitmap.close()
-      fgBitmap?.close()
-      if (canvas) {
-        canvas.width = 0
-        canvas.height = 0
-      }
-      if (bgCanvas) {
-        bgCanvas.width = 0
-        bgCanvas.height = 0
-      }
-      if (fgCanvas) {
-        fgCanvas.width = 0
-        fgCanvas.height = 0
-      }
-      setIsApplyingAdjustments(false)
     }
   }
 
@@ -4473,6 +4544,25 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                   type="matrix"
                   values={`${r} 0 0 0 0  0 ${g} 0 0 0  0 0 ${b} 0 0  0 0 0 1 0`}
                 />
+              </filter>
+            )
+          })}
+          {[
+            { id: "fci-hl-all", highlights: layerAdjustments.all.highlights },
+            { id: "fci-hl-subject", highlights: layerAdjustments.subject.highlights },
+            { id: "fci-hl-background", highlights: layerAdjustments.background.highlights },
+            ...activeExtraLayers
+              .filter((l) => (l.highlights ?? 0) !== 0)
+              .map((l) => ({ id: `fci-hl-extra-${l.id}`, highlights: l.highlights ?? 0 })),
+          ].map(({ id, highlights }) => {
+            const table = buildHighlightTableValues(highlights)
+            return (
+              <filter key={id} id={id} colorInterpolationFilters="sRGB">
+                <feComponentTransfer>
+                  <feFuncR type="table" tableValues={table} />
+                  <feFuncG type="table" tableValues={table} />
+                  <feFuncB type="table" tableValues={table} />
+                </feComponentTransfer>
               </filter>
             )
           })}
@@ -5616,6 +5706,59 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
                               <span>Shadow Layer</span>
                             </div>
+                            <div className="space-y-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={isUpdatingShadow}
+                                  onClick={() =>
+                                    void handleUpdateShadowSettings(
+                                      { autoFit: true },
+                                      { regenerateTexture: true }
+                                    )
+                                  }
+                                  className="h-7 flex-1 text-xs"
+                                >
+                                  <SparklesIcon data-icon="inline-start" />
+                                  {isUpdatingShadow ? "Matching..." : "Auto Match Shadow"}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() =>
+                                    void handleUpdateShadowSettings(
+                                      {
+                                        ...DEFAULT_SHADOW_SETTINGS,
+                                        enabled: true,
+                                        autoFit: false,
+                                      },
+                                      { bakeComposite: true }
+                                    )
+                                  }
+                                  className="h-7 shrink-0 px-2.5 text-[11px]"
+                                >
+                                  Reset
+                                </Button>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => {
+                                  setEraserTargetExtraId(null)
+                                  setEraserInitialTarget("shadow")
+                                  if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                                  setIsSubjectEraserOpen(true)
+                                }}
+                                className="h-7 w-full text-xs"
+                              >
+                                <EraserIcon data-icon="inline-start" />
+                                Clean Shadow Edge (Eraser)
+                              </Button>
+                            </div>
                             <div className="space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-muted-foreground">Opacity</span>
@@ -5640,19 +5783,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 }}
                               />
                             </div>
-                            <button
-                              type="button"
-                              disabled={isUpdatingShadow}
-                              onClick={() =>
-                                void handleUpdateShadowSettings(
-                                  { autoFit: true },
-                                  { regenerateTexture: true }
-                                )
-                              }
-                              className="w-full rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-primary/20 disabled:opacity-50"
-                            >
-                              {isUpdatingShadow ? "Matching..." : "Auto-match original shadow"}
-                            </button>
                             <div className="space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-muted-foreground">Direction</span>
@@ -5848,21 +5978,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 }}
                               />
                             </div>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                setEraserTargetExtraId(null)
-                                setEraserInitialTarget("shadow")
-                                if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
-                                setIsSubjectEraserOpen(true)
-                              }}
-                              className="h-7 w-full text-xs"
-                            >
-                              <EraserIcon data-icon="inline-start" />
-                              Clean Shadow Edge (Eraser)
-                            </Button>
                           </div>
                         )}
                       </div>
@@ -5899,6 +6014,55 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               Delete
                             </button>
                           </div>
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={isUpdatingShadow}
+                                onClick={() => void handleAutoMatchExtraShadowLayer(activeExtra.id)}
+                                className="h-7 flex-1 text-xs"
+                              >
+                                <SparklesIcon data-icon="inline-start" />
+                                {isUpdatingShadow ? "Matching..." : "Auto Match Shadow"}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  void handleUpdateExtraShadowLayer(
+                                    activeExtra.id,
+                                    {
+                                      ...DEFAULT_SHADOW_SETTINGS,
+                                      enabled: true,
+                                      autoFit: false,
+                                    },
+                                    true
+                                  )
+                                }
+                                className="h-7 shrink-0 px-2.5 text-[11px]"
+                              >
+                                Reset
+                              </Button>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setEraserTargetExtraId(activeExtra.id)
+                                setEraserInitialTarget("shadow")
+                                if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                                setIsSubjectEraserOpen(true)
+                              }}
+                              className="h-7 w-full text-xs"
+                            >
+                              <EraserIcon data-icon="inline-start" />
+                              Clean Shadow Edge (Eraser)
+                            </Button>
+                          </div>
                           <div className="space-y-1">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="text-muted-foreground">Opacity</span>
@@ -5923,14 +6087,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               }}
                             />
                           </div>
-                          <button
-                            type="button"
-                            disabled={isUpdatingShadow}
-                            onClick={() => void handleAutoMatchExtraShadowLayer(activeExtra.id)}
-                            className="w-full rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px] font-medium text-foreground transition hover:bg-primary/20 disabled:opacity-50"
-                          >
-                            {isUpdatingShadow ? "Matching..." : "Auto-match original shadow"}
-                          </button>
                           <div className="space-y-1">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="text-muted-foreground">Direction</span>
@@ -6099,21 +6255,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               }}
                             />
                           </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setEraserTargetExtraId(activeExtra.id)
-                              setEraserInitialTarget("shadow")
-                              if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
-                              setIsSubjectEraserOpen(true)
-                            }}
-                            className="h-7 w-full text-xs"
-                          >
-                            <EraserIcon data-icon="inline-start" />
-                            Clean Shadow Edge (Eraser)
-                          </Button>
                         </div>
                       )
                     }
@@ -6129,6 +6270,48 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             <Trash2Icon className="h-3 w-3" />
                             Delete
                           </button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setEraserTargetExtraId(activeExtra.id)
+                              setEraserInitialTarget("shadow")
+                              if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                              setIsSubjectEraserOpen(true)
+                            }}
+                            className="h-7 flex-1 text-xs"
+                          >
+                            <EraserIcon data-icon="inline-start" />
+                            Clean Layer Edge
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              handleUpdateExtraLayer(
+                                activeExtra.id,
+                                {
+                                  opacity: 100,
+                                  scale: 100,
+                                  offsetX: 0,
+                                  offsetY: 0,
+                                  brightness: 100,
+                                  highlights: 0,
+                                  contrast: 100,
+                                  saturation: 100,
+                                  warmth: 0,
+                                },
+                                true
+                              )
+                            }
+                            className="h-7 shrink-0 px-2.5 text-[11px]"
+                          >
+                            Reset
+                          </Button>
                         </div>
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[11px]">
@@ -6157,6 +6340,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         {(
                           [
                             { key: "brightness", label: "Brightness", min: 50, max: 150, unit: "%", def: 100 },
+                            { key: "highlights", label: "Highlights", min: -100, max: 100, unit: "%", def: 0 },
                             { key: "contrast", label: "Contrast", min: 50, max: 150, unit: "%", def: 100 },
                             { key: "saturation", label: "Saturation", min: 0, max: 200, unit: "%", def: 100 },
                             { key: "warmth", label: "Warmth", min: -60, max: 60, unit: "%", def: 0 },
@@ -6324,29 +6508,168 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             }}
                           />
                         </div>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => {
-                            setEraserTargetExtraId(activeExtra.id)
-                            setEraserInitialTarget("shadow")
-                            if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
-                            setIsSubjectEraserOpen(true)
-                          }}
-                          className="h-7 w-full text-xs"
-                        >
-                          <EraserIcon data-icon="inline-start" />
-                          Clean Layer Edge (Eraser)
-                        </Button>
                       </div>
                     )
                   })()}
                   {adjustLayer !== "shadow" && !adjustLayer.startsWith("extra:") && (
                   <FieldGroup className="gap-2">
+                    <div className="space-y-1.5">
+                      {selectedImage?.subjectLayerSrc &&
+                        (result?.model === "ben2-cutout" ||
+                          (adjustLayer === "subject" && selectedImage?.backgroundLayerSrc)) && (
+                          <>
+                            {selectedImage?.backgroundLayerSrc && adjustLayer === "subject" ? (
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={isHarmonizing}
+                                  onClick={() => void handleAutoMatchSubject()}
+                                  className="h-7 flex-1 text-xs"
+                                >
+                                  <SparklesIcon data-icon="inline-start" />
+                                  {isHarmonizing ? "Matching..." : "Auto Match Background"}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 shrink-0 px-2.5 text-[11px]"
+                                  disabled={
+                                    activeAdjustments.brightness === DEFAULT_ADJUSTMENTS.brightness &&
+                                    activeAdjustments.highlights === DEFAULT_ADJUSTMENTS.highlights &&
+                                    activeAdjustments.contrast === DEFAULT_ADJUSTMENTS.contrast &&
+                                    activeAdjustments.saturation === DEFAULT_ADJUSTMENTS.saturation &&
+                                    activeAdjustments.warmth === DEFAULT_ADJUSTMENTS.warmth &&
+                                    activeAdjustments.blur === DEFAULT_ADJUSTMENTS.blur &&
+                                    activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette
+                                  }
+                                  onClick={() => {
+                                    const prev =
+                                      layerAdjustmentsByRefId[activeHistoryKey] ??
+                                      DEFAULT_LAYER_ADJUSTMENTS
+                                    const nextAdj = {
+                                      ...prev,
+                                      subject: { ...DEFAULT_ADJUSTMENTS },
+                                    }
+                                    setLayerAdjustmentsByRefId((current) => ({
+                                      ...current,
+                                      [activeHistoryKey]: nextAdj,
+                                    }))
+                                    updateSelectedImageLayersState(() => ({
+                                      layerAdjustments: nextAdj,
+                                    }))
+                                  }}
+                                >
+                                  Reset
+                                </Button>
+                              </div>
+                            ) : null}
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => {
+                                  setEraserTargetExtraId(null)
+                                  setEraserInitialTarget("subject")
+                                  if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
+                                  setIsSubjectEraserOpen(true)
+                                }}
+                                className="h-7 flex-1 text-xs"
+                              >
+                                <EraserIcon data-icon="inline-start" />
+                                Clean Subject Edge (Eraser)
+                              </Button>
+                              {!(selectedImage?.backgroundLayerSrc && adjustLayer === "subject") && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 shrink-0 px-2.5 text-[11px]"
+                                  disabled={
+                                    activeAdjustments.brightness === DEFAULT_ADJUSTMENTS.brightness &&
+                                    activeAdjustments.highlights === DEFAULT_ADJUSTMENTS.highlights &&
+                                    activeAdjustments.contrast === DEFAULT_ADJUSTMENTS.contrast &&
+                                    activeAdjustments.saturation === DEFAULT_ADJUSTMENTS.saturation &&
+                                    activeAdjustments.warmth === DEFAULT_ADJUSTMENTS.warmth &&
+                                    activeAdjustments.blur === DEFAULT_ADJUSTMENTS.blur &&
+                                    activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette
+                                  }
+                                  onClick={() => {
+                                    const prev =
+                                      layerAdjustmentsByRefId[activeHistoryKey] ??
+                                      DEFAULT_LAYER_ADJUSTMENTS
+                                    const targetLayer =
+                                      adjustLayer === "subject" || adjustLayer === "background"
+                                        ? adjustLayer
+                                        : "all"
+                                    const nextAdj = {
+                                      ...prev,
+                                      [targetLayer]: { ...DEFAULT_ADJUSTMENTS },
+                                    }
+                                    setLayerAdjustmentsByRefId((current) => ({
+                                      ...current,
+                                      [activeHistoryKey]: nextAdj,
+                                    }))
+                                    updateSelectedImageLayersState(() => ({
+                                      layerAdjustments: nextAdj,
+                                    }))
+                                  }}
+                                >
+                                  Reset
+                                </Button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      {!(
+                        selectedImage?.subjectLayerSrc &&
+                        (result?.model === "ben2-cutout" ||
+                          (adjustLayer === "subject" && selectedImage?.backgroundLayerSrc))
+                      ) && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 w-full text-xs"
+                          disabled={
+                            activeAdjustments.brightness === DEFAULT_ADJUSTMENTS.brightness &&
+                            activeAdjustments.highlights === DEFAULT_ADJUSTMENTS.highlights &&
+                            activeAdjustments.contrast === DEFAULT_ADJUSTMENTS.contrast &&
+                            activeAdjustments.saturation === DEFAULT_ADJUSTMENTS.saturation &&
+                            activeAdjustments.warmth === DEFAULT_ADJUSTMENTS.warmth &&
+                            activeAdjustments.blur === DEFAULT_ADJUSTMENTS.blur &&
+                            activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette
+                          }
+                          onClick={() => {
+                            const prev =
+                              layerAdjustmentsByRefId[activeHistoryKey] ??
+                              DEFAULT_LAYER_ADJUSTMENTS
+                            const targetLayer =
+                              adjustLayer === "subject" || adjustLayer === "background"
+                                ? adjustLayer
+                                : "all"
+                            const nextAdj = {
+                              ...prev,
+                              [targetLayer]: { ...DEFAULT_ADJUSTMENTS },
+                            }
+                            setLayerAdjustmentsByRefId((current) => ({
+                              ...current,
+                              [activeHistoryKey]: nextAdj,
+                            }))
+                            updateSelectedImageLayersState(() => ({ layerAdjustments: nextAdj }))
+                          }}
+                        >
+                          Reset
+                        </Button>
+                      )}
+                    </div>
                     {(
                       [
                         { key: "brightness", label: "Brightness", min: 50, max: 150, unit: "%" },
+                        { key: "highlights", label: "Highlights", min: -100, max: 100, unit: "%" },
                         { key: "contrast", label: "Contrast", min: 50, max: 150, unit: "%" },
                         { key: "saturation", label: "Saturation", min: 0, max: 200, unit: "%" },
                         { key: "warmth", label: "Warmth", min: -60, max: 60, unit: "%" },
@@ -6364,25 +6687,27 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         <div className="flex items-center justify-between">
                           <FieldLabel
                             title="Double-click to reset"
-                            onDoubleClick={() =>
-                              setLayerAdjustmentsByRefId((current) => {
-                                const prev = current[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
-                                const targetLayer =
-                                  adjustLayer === "subject" || adjustLayer === "background"
-                                    ? adjustLayer
-                                    : "all"
-                                return {
-                                  ...current,
-                                  [activeHistoryKey]: {
-                                    ...prev,
-                                    [targetLayer]: {
-                                      ...prev[targetLayer],
-                                      [item.key]: DEFAULT_ADJUSTMENTS[item.key],
-                                    },
-                                  },
-                                }
-                              })
-                            }
+                            onDoubleClick={() => {
+                              const prev =
+                                layerAdjustmentsByRefId[activeHistoryKey] ??
+                                DEFAULT_LAYER_ADJUSTMENTS
+                              const targetLayer =
+                                adjustLayer === "subject" || adjustLayer === "background"
+                                  ? adjustLayer
+                                  : "all"
+                              const nextAdj = {
+                                ...prev,
+                                [targetLayer]: {
+                                  ...prev[targetLayer],
+                                  [item.key]: DEFAULT_ADJUSTMENTS[item.key],
+                                },
+                              }
+                              setLayerAdjustmentsByRefId((current) => ({
+                                ...current,
+                                [activeHistoryKey]: nextAdj,
+                              }))
+                              updateSelectedImageLayersState(() => ({ layerAdjustments: nextAdj }))
+                            }}
                             className="cursor-pointer text-xs font-semibold text-muted-foreground select-none hover:text-foreground"
                           >
                             {item.label}
@@ -6416,6 +6741,26 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   },
                                 }
                               })
+                            }
+                          }}
+                          onValueCommitted={(vals) => {
+                            const nextVal = Array.isArray(vals) ? vals[0] : vals
+                            if (typeof nextVal === "number") {
+                              const prev =
+                                layerAdjustmentsByRefId[activeHistoryKey] ??
+                                DEFAULT_LAYER_ADJUSTMENTS
+                              const targetLayer =
+                                adjustLayer === "subject" || adjustLayer === "background"
+                                  ? adjustLayer
+                                  : "all"
+                              const nextAdj = {
+                                ...prev,
+                                [targetLayer]: {
+                                  ...prev[targetLayer],
+                                  [item.key]: nextVal,
+                                },
+                              }
+                              updateSelectedImageLayersState(() => ({ layerAdjustments: nextAdj }))
                             }
                           }}
                         />
@@ -6492,70 +6837,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               </div>
                             </div>
                           )}
-                          {selectedImage?.backgroundLayerSrc && adjustLayer === "subject" && (
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="sm"
-                              disabled={isHarmonizing}
-                              onClick={() => void handleAutoMatchSubject()}
-                              className="h-7 w-full text-xs"
-                            >
-                              <SparklesIcon data-icon="inline-start" />
-                              {isHarmonizing ? "Matching..." : "Auto Match Background"}
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setEraserTargetExtraId(null)
-                              setEraserInitialTarget("subject")
-                              if (effectiveCanvasViewMode === "original") setCanvasViewMode("compare")
-                              setIsSubjectEraserOpen(true)
-                            }}
-                            className="h-7 w-full text-xs"
-                          >
-                            <EraserIcon data-icon="inline-start" />
-                            Clean Subject Edge (Eraser)
-                          </Button>
                         </div>
                       )}
-                    <div className="grid grid-cols-2 gap-2 pt-0.5">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 text-xs"
-                        disabled={!hasActiveAdjustments}
-                        onClick={() =>
-                          setLayerAdjustmentsByRefId((current) => ({
-                            ...current,
-                            [activeHistoryKey]: {
-                              all: { ...DEFAULT_ADJUSTMENTS },
-                              subject: { ...DEFAULT_ADJUSTMENTS },
-                              background: { ...DEFAULT_ADJUSTMENTS },
-                            },
-                          }))
-                        }
-                      >
-                        Reset
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="h-7 text-xs"
-                        disabled={
-                          isApplyingAdjustments ||
-                          !hasActiveAdjustments ||
-                          (!selectedImage && displayReferencePreviews.length !== 1)
-                        }
-                        onClick={() => void applyAdjustmentsToResult()}
-                      >
-                        {isApplyingAdjustments ? "Applying..." : "Apply"}
-                      </Button>
-                    </div>
                   </FieldGroup>
                   )}
                   </div>
@@ -6921,7 +7204,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       <button
                         type="button"
                         aria-label="Undo"
-                        title="Undo"
+                        title="Undo (Ctrl+Z)"
                         disabled={!activeHistory || activeHistory.index <= 0 || isGenerating}
                         onClick={() => stepResultHistory(activeHistoryKey, -1)}
                         className="inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
@@ -6934,7 +7217,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       <button
                         type="button"
                         aria-label="Redo"
-                        title="Redo"
+                        title="Redo (Ctrl+Y)"
                         disabled={!activeHistory || activeHistory.index >= activeHistory.items.length - 1 || isGenerating}
                         onClick={() => stepResultHistory(activeHistoryKey, 1)}
                         className="inline-flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
@@ -8363,11 +8646,13 @@ function ZoomableImage({
                 .filter((l) => l.visible && l.opacity > 0 && l.id !== eraser?.editingExtraId)
                 .map((l) => {
                   const b = l.brightness ?? 100
+                  const hl = l.highlights ?? 0
                   const c = l.contrast ?? 100
                   const s = l.saturation ?? 100
                   const wrm = l.warmth ?? 0
                   const filterParts: string[] = []
                   if (b !== 100) filterParts.push(`brightness(${b}%)`)
+                  if (hl !== 0) filterParts.push(`url(#fci-hl-extra-${l.id})`)
                   if (c !== 100) filterParts.push(`contrast(${c}%)`)
                   if (s !== 100) filterParts.push(`saturate(${s}%)`)
                   if (wrm > 0) filterParts.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)

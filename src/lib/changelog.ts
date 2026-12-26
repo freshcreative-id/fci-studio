@@ -6,6 +6,15 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.19",
+    title: "Non-Destructive Adjust, Highlights Slider & Edge Eraser UX",
+    items: [
+      "Menambahkan slider Highlights (-100%..+100%) real-time di All, Subject, Background, dan Extra Layers (preview GPU SVG + auto-bake saat Save/PSD).",
+      "Adjust slider kini non-destructive (tanpa tombol Apply terpisah) dengan auto-bake saat Save, Undo/Redo (Ctrl+Z / Ctrl+Y), serta tombol Reset per layer di bagian atas panel.",
+      "Toolbar Edge Eraser dibuat satu baris kompak (tidak bergeser saat klik Blend/Clone) dan mendukung shortcut Ctrl+Z / Ctrl+Y.",
+    ],
+  },
+  {
     version: "1.0.18",
     title: "Tone-Matched Subject Restore",
     items: [

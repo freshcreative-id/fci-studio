@@ -1,6 +1,6 @@
 import { writePsd } from "ag-psd"
 import { loadImageBitmap } from "@/lib/utils"
-import { resolveLayerOrder, type ExtraImageLayer } from "@/lib/shadow-layer"
+import { applyHighlightsToCanvas, resolveLayerOrder, type ExtraImageLayer } from "@/lib/shadow-layer"
 
 async function loadImageToCanvas(
   src: string,
@@ -55,6 +55,9 @@ async function extraLayerToCanvas(
     }
     ctx.drawImage(bitmap, cx - drawW / 2, cy - drawH / 2, drawW, drawH)
     ctx.filter = "none"
+    if (layer.highlights) {
+      applyHighlightsToCanvas(ctx, width, height, layer.highlights)
+    }
     return canvas
   } finally {
     bitmap.close()

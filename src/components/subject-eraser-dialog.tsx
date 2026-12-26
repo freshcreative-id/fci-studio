@@ -355,6 +355,10 @@ export function useInlineEdgeEraser({
   const cloneSourceRef = useRef<StrokePoint | null>(null)
   const [hasCloneSource, setHasCloneSource] = useState(false)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
+  const undoRedoRef = useRef<{ undo: () => void; redo: () => void }>({
+    undo: () => {},
+    redo: () => {},
+  })
   const strokesRef = useRef<BrushStroke[]>([])
   const redoStackRef = useRef<BrushStroke[]>([])
   const shadowStrokesRef = useRef<BrushStroke[]>([])
@@ -711,6 +715,19 @@ export function useInlineEdgeEraser({
       if (event.code === "Space") {
         event.preventDefault()
         if (!event.repeat) setIsSpaceDown(true)
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const k = event.key.toLowerCase()
+        if (k === "z" && !event.shiftKey) {
+          event.preventDefault()
+          event.stopPropagation()
+          undoRedoRef.current.undo()
+        } else if ((k === "z" && event.shiftKey) || k === "y") {
+          event.preventDefault()
+          event.stopPropagation()
+          undoRedoRef.current.redo()
+        }
       }
     }
     const onKeyUp = (event: KeyboardEvent) => {
@@ -927,6 +944,10 @@ export function useInlineEdgeEraser({
     redrawLayer(editTarget)
   }, [editTarget, redrawLayer, syncCounts])
 
+  useEffect(() => {
+    undoRedoRef.current = { undo: handleUndo, redo: handleRedo }
+  }, [handleUndo, handleRedo])
+
   const handleReset = useCallback(() => {
     const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
     const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
@@ -1092,17 +1113,17 @@ export function EdgeEraserToolbar({
 }) {
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card/90 px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex h-6 items-center rounded border border-primary/40 bg-primary/10 px-2 text-[11px] font-semibold text-foreground">
+      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b bg-card/90 px-3 py-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="inline-flex h-6 items-center rounded border border-primary/40 bg-primary/10 px-1.5 text-[11px] font-semibold text-foreground">
             {eraser.editTarget === "shadow" ? "Shadow" : "Subject"}
           </span>
-          <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+          <div className="inline-flex shrink-0 rounded-md border bg-muted/40 p-0.5">
             <button
               type="button"
               onClick={() => eraser.setMode("erase")}
               className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.mode === "erase"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
@@ -1116,7 +1137,7 @@ export function EdgeEraserToolbar({
               onClick={() => eraser.setMode("blend")}
               title="Softly blend edge into the background underneath"
               className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.mode === "blend"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
@@ -1129,7 +1150,7 @@ export function EdgeEraserToolbar({
               type="button"
               onClick={() => eraser.setMode("restore")}
               className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.mode === "restore"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
@@ -1143,7 +1164,7 @@ export function EdgeEraserToolbar({
               onClick={() => eraser.setMode("clone")}
               title="Clone / Patch Brush: klik area bersih (atau Alt+Klik), lalu sapu untuk menutup noda/rumput"
               className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.mode === "clone"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
@@ -1157,7 +1178,7 @@ export function EdgeEraserToolbar({
               onClick={() => eraser.setMode("pan")}
               title="Drag to pan (or hold Space)"
               className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.mode === "pan"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
@@ -1168,7 +1189,7 @@ export function EdgeEraserToolbar({
             </button>
           </div>
 
-          <div className="flex h-7 items-center gap-2 rounded-md border bg-muted/40 px-2">
+          <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
             <span className="text-[11px] text-muted-foreground">Size</span>
             <button
               type="button"
@@ -1178,7 +1199,7 @@ export function EdgeEraserToolbar({
             >
               −
             </button>
-            <div className="w-24 shrink-0">
+            <div className="w-16 shrink-0">
               <Slider
                 min={6}
                 max={240}
@@ -1198,13 +1219,13 @@ export function EdgeEraserToolbar({
             >
               +
             </button>
-            <span className="w-9 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
+            <span className="w-8 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
           </div>
 
           {(eraser.mode === "blend" || eraser.mode === "clone") && (
-            <div className="flex h-7 items-center gap-2 rounded-md border bg-muted/40 px-2">
+            <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
               <span className="text-[11px] text-muted-foreground">Flow</span>
-              <div className="w-20 shrink-0">
+              <div className="w-14 shrink-0">
                 <Slider
                   min={10}
                   max={100}
@@ -1226,33 +1247,34 @@ export function EdgeEraserToolbar({
               onClick={eraser.clearCloneSource}
               title="Klik untuk ambil sampel area bersih baru (atau tahan Alt+Klik)"
               className={cn(
-                "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition",
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition",
                 eraser.hasCloneSource
                   ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
                   : "border-amber-500/40 bg-amber-500/10 text-amber-300"
               )}
             >
               <PipetteIcon className="size-3" />
-              {eraser.hasCloneSource ? "Re-pick Source" : "Klik area bersih dulu"}
+              {eraser.hasCloneSource ? "Re-pick" : "Pick Source"}
             </button>
           )}
 
           {eraser.isLoading && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
               <LoaderCircleIcon className="size-3 animate-spin" />
               Loading...
             </span>
           )}
           {eraser.loadError && (
-            <span className="text-[11px] text-destructive">{eraser.loadError}</span>
+            <span className="shrink-0 text-[11px] text-destructive">{eraser.loadError}</span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             type="button"
             variant="outline"
             size="sm"
+            title="Undo (Ctrl+Z)"
             className="h-7 px-2 text-xs"
             disabled={eraser.strokeCount === 0}
             onClick={eraser.handleUndo}
@@ -1264,6 +1286,7 @@ export function EdgeEraserToolbar({
             type="button"
             variant="outline"
             size="sm"
+            title="Redo (Ctrl+Y)"
             className="h-7 px-2 text-xs"
             disabled={eraser.redoCount === 0}
             onClick={eraser.handleRedo}
