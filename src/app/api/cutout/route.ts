@@ -10,7 +10,7 @@ export const maxDuration = 300
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
 const HR_MATTING_FP16_PATH = path.join(MODELS_DIR, "birefnet-hr-matting-fp16.onnx")
 const SIZE = 2048
-const IDLE_UNLOAD_MS = 120_000
+const IDLE_UNLOAD_MS = 60_000
 const MEAN = [0.485, 0.456, 0.406] as const
 const STD = [0.229, 0.224, 0.225] as const
 
@@ -18,6 +18,7 @@ type CutoutProvider = "dml" | "cpu"
 
 interface CutoutGlobalState {
   sessionPromise: Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> | null
+  preferCpu: boolean
   queue: Promise<void>
   idleTimer: ReturnType<typeof setTimeout> | null
   bufferSize: number
@@ -33,6 +34,7 @@ function getState(): CutoutGlobalState {
   if (!globalForCutout.__fciCutoutState) {
     globalForCutout.__fciCutoutState = {
       sessionPromise: null,
+      preferCpu: false,
       queue: Promise.resolve(),
       idleTimer: null,
       bufferSize: 0,
@@ -58,6 +60,9 @@ function scheduleIdleUnload(state: CutoutGlobalState) {
     state.idleTimer = null
     const pending = state.sessionPromise
     state.sessionPromise = null
+    state.bufferSize = 0
+    state.tensorBuffer = new Float32Array(0)
+    state.outputBuffer = new Uint8Array(0)
     if (pending) {
       pending
         .then(({ session }) => session.release())
@@ -99,15 +104,17 @@ async function createCpuSession(
   modelPath: string
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
   const cpuCount = Math.max(2, os.cpus().length)
-  const intraThreads = Math.min(8, Math.max(2, Math.floor(cpuCount / 2)))
+  const isLowRam = os.totalmem() <= 10 * 1024 * 1024 * 1024
+  const maxThreads = isLowRam ? 4 : 8
+  const intraThreads = Math.min(maxThreads, Math.max(2, Math.floor(cpuCount / 2)))
   const session = await ort.InferenceSession.create(modelPath, {
     executionProviders: ["cpu"],
     graphOptimizationLevel: "basic",
     executionMode: "sequential",
     intraOpNumThreads: intraThreads,
     interOpNumThreads: 1,
-    enableCpuMemArena: false,
-    enableMemPattern: false,
+    enableCpuMemArena: true,
+    enableMemPattern: true,
   })
   return { session, provider: "cpu" }
 }
@@ -116,7 +123,8 @@ async function createPreferredSession(
   forceCpu = false
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
   const { modelPath } = await ensureCutoutModel()
-  if (!forceCpu) {
+  const state = getState()
+  if (!forceCpu && !state.preferCpu) {
     try {
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ["dml"],
@@ -126,7 +134,8 @@ async function createPreferredSession(
       })
       return { session, provider: "dml" }
     } catch {
-      // DirectML unavailable or OOM on this host; fall back to CPU with same model.
+      // DirectML unavailable or OOM on this host; remember and fall back to CPU.
+      state.preferCpu = true
     }
   }
   return createCpuSession(modelPath)
@@ -171,6 +180,7 @@ async function inferMask(
     results = await session.run({ [inputName]: inputTensor })
   } catch (error) {
     if (provider === "dml" && !forceCpu) {
+      state.preferCpu = true
       return inferMask(tensorData, out, size, true)
     }
     throw error
@@ -178,6 +188,7 @@ async function inferMask(
     inputTensor.dispose()
   }
 
+  let retryOnCpu = false
   try {
     const outputTensor = results[outputName] ?? Object.values(results)[0]
     if (!outputTensor) {
@@ -185,34 +196,63 @@ async function inferMask(
     }
     const raw = outputTensor.data as Float32Array
     let needsSigmoid = false
+    let nonFiniteCount = 0
     const eps = 1e-5
     for (let i = 0; i < raw.length; i += 1) {
       const v = raw[i]
+      if (!Number.isFinite(v)) {
+        nonFiniteCount += 1
+        continue
+      }
       if (v < -eps || v > 1 + eps) {
         needsSigmoid = true
-        break
       }
     }
 
+    let fgCount = 0
     if (needsSigmoid) {
       for (let i = 0; i < pixelCount; i += 1) {
-        const prob = 1 / (1 + Math.exp(-raw[i]))
-        out[i] = prob <= 0 ? 0 : prob >= 1 ? 255 : Math.round(prob * 255)
+        const v = raw[i]
+        if (!Number.isFinite(v)) {
+          out[i] = 0
+          continue
+        }
+        const prob = 1 / (1 + Math.exp(-v))
+        const alpha = prob <= 0 ? 0 : prob >= 1 ? 255 : Math.round(prob * 255)
+        out[i] = alpha
+        if (alpha >= 40) fgCount += 1
       }
     } else {
       for (let i = 0; i < pixelCount; i += 1) {
         const v = raw[i]
-        out[i] = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255)
+        if (!Number.isFinite(v)) {
+          out[i] = 0
+          continue
+        }
+        const alpha = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255)
+        out[i] = alpha
+        if (alpha >= 40) fgCount += 1
       }
     }
 
-    return new Uint8Array(out)
+    // Some low-end DirectML drivers silently produce NaN/all-zero FP16 output without throwing.
+    if (provider === "dml" && !forceCpu && (nonFiniteCount > pixelCount * 0.05 || fgCount < 16)) {
+      state.preferCpu = true
+      retryOnCpu = true
+    } else {
+      return new Uint8Array(out)
+    }
   } finally {
     for (const tensor of Object.values(results)) {
       tensor.dispose()
     }
     scheduleIdleUnload(getState())
   }
+
+  if (retryOnCpu) {
+    return inferMask(tensorData, out, size, true)
+  }
+  return new Uint8Array(out)
 }
 
 export async function GET() {

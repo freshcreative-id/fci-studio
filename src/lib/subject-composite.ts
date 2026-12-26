@@ -38,13 +38,18 @@ function refineAlphaMask(src: Uint8Array, mw: number, mh: number): Uint8Array {
  * Photoshop-style edge color decontamination: removes old background color spill
  * from semi-transparent hair & clothing fringes using nearest solid foreground pixels.
  */
-function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void {
+async function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): Promise<void> {
   const radius = 3
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, w * h)
+  const yieldEveryRows = w * h > 4_000_000 ? 384 : 0
   for (let y = 0; y < h; y += 1) {
+    if (yieldEveryRows > 0 && y > 0 && y % yieldEveryRows === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
     const rowOffset = y * w
     for (let x = 0; x < w; x += 1) {
-      const idx = (rowOffset + x) * 4
-      const a = data[idx + 3]
+      const p = rowOffset + x
+      const a = u32[p] >>> 24
       if (a === 0 || a >= 242) continue
 
       let bestDistSq = 999
@@ -58,13 +63,13 @@ function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void
         const dy = ny - y
         const nRow = ny * w
         for (let nx = xMin; nx <= xMax; nx += 1) {
-          const nIdx = (nRow + nx) * 4
-          if (data[nIdx + 3] < 245) continue
+          const np = nRow + nx
+          if (u32[np] >>> 24 < 245) continue
           const dx = nx - x
           const d2 = dx * dx + dy * dy
           if (d2 < bestDistSq) {
             bestDistSq = d2
-            bestIdx = nIdx
+            bestIdx = np * 4
             if (d2 <= 1) break
           }
         }
@@ -72,6 +77,7 @@ function decontaminateEdges(data: Uint8ClampedArray, w: number, h: number): void
       }
 
       if (bestIdx !== -1) {
+        const idx = p * 4
         const weight = ((242 - a) / 242) * 0.72
         const keep = 1 - weight
         data[idx] = (data[idx] * keep + data[bestIdx] * weight + 0.5) | 0
@@ -214,7 +220,7 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     cutoutCtx.globalCompositeOperation = "source-over"
 
     const cutoutImg = cutoutCtx.getImageData(0, 0, origWidth, origHeight)
-    decontaminateEdges(cutoutImg.data, origWidth, origHeight)
+    await decontaminateEdges(cutoutImg.data, origWidth, origHeight)
     cutoutCtx.putImageData(cutoutImg, 0, 0)
 
     const cutoutBlob = await cutoutCanvas.convertToBlob({ type: "image/webp", quality: 0.94 })

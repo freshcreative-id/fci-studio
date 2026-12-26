@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.20",
+    title: "Reliable Cutout Fallback & Low-End Laptop Optimization",
+    items: [
+      "Perbaikan cutout agar otomatis fallback & lock ke CPU jika DirectML menghasilkan NaN atau mask kosong (mencegah hasil tersimpan sebagai Draft tanpa subject).",
+      "Optimasi memori & CPU pada laptop low-end (enableCpuMemArena, batas max 4 thread untuk RAM <=10GB, auto-release buffer idle 60 detik, dan optimasi Uint32Array + async yield di decontaminateEdges).",
+    ],
+  },
+  {
     version: "1.0.19",
     title: "Non-Destructive Adjust, Highlights Slider & Edge Eraser UX",
     items: [
