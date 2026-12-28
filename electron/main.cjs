@@ -81,7 +81,7 @@ async function startApp() {
   const baseUrl = `http://127.0.0.1:${port}`
 
   const totalRamGb = os.totalmem() / (1024 * 1024 * 1024)
-  const nodeHeapMb = totalRamGb <= 5.5 ? 1024 : totalRamGb <= 10.5 ? 1536 : 2048
+  const nodeHeapMb = totalRamGb <= 5.5 ? 768 : totalRamGb <= 10.5 ? 1024 : 1536
 
   serverProcess = spawn(process.execPath, [serverEntry], {
     cwd: standaloneDir,
@@ -363,6 +363,7 @@ if (!gotLock) {
 
   app.commandLine.appendSwitch("disk-cache-size", String(128 * 1024 * 1024))
   app.commandLine.appendSwitch("media-cache-size", String(64 * 1024 * 1024))
+  app.commandLine.appendSwitch("js-flags", "--max-old-space-size=1024")
 
   app.whenReady().then(() => {
     cleanupAppliedPendingUpdate()

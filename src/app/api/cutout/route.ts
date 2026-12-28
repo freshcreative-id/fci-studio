@@ -13,7 +13,7 @@ const SIZE = 2048
 const TOTAL_RAM_GB = os.totalmem() / (1024 * 1024 * 1024)
 const IS_VERY_LOW_RAM = TOTAL_RAM_GB <= 5.5
 const IS_LOW_RAM = TOTAL_RAM_GB <= 10.5
-const IDLE_UNLOAD_MS = IS_VERY_LOW_RAM ? 2_000 : IS_LOW_RAM ? 15_000 : 90_000
+const IDLE_UNLOAD_MS = IS_VERY_LOW_RAM ? 2_000 : 10_000
 const MEAN = [0.485, 0.456, 0.406] as const
 const STD = [0.229, 0.224, 0.225] as const
 
@@ -115,8 +115,8 @@ async function createCpuSession(
     executionMode: "sequential",
     intraOpNumThreads: intraThreads,
     interOpNumThreads: 1,
-    enableCpuMemArena: !IS_VERY_LOW_RAM,
-    enableMemPattern: !IS_VERY_LOW_RAM,
+    enableCpuMemArena: false,
+    enableMemPattern: false,
   })
   return { session, provider: "cpu" }
 }

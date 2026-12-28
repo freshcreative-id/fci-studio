@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.28",
+    title: "Strict ONNX & Electron RAM Cap (Fix 7GB Spike)",
+    items: [
+      "Menonaktifkan ONNX CPU memory arena retention dan mempercepat idle unload ke 10 detik (2 detik di RAM <= 5.5GB) untuk mencegah lonjakan native C++ RAM 2-4 GB.",
+      "Membatasi Renderer V8 heap (--max-old-space-size=1024), menurunkan Server V8 heap cap, dan membatasi history foto per item ke 3 slot (.slice(-3)) untuk memangkas pemakaian Blob store hingga 40%.",
+    ],
+  },
+  {
     version: "1.0.27",
     title: "Faster Upscale/Matching/Shadow & Smooth Multitasking",
     items: [

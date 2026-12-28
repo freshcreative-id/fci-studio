@@ -2399,7 +2399,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           setHistoryByRefId((current) => {
             const entry = current[resolvedRefKey]
             const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-            const items = [...kept, compactedResponse].slice(-5)
+            const items = [...kept, compactedResponse].slice(-3)
             return { ...current, [resolvedRefKey]: { items, index: items.length - 1 } }
           })
           setProgress(stepPct(1))
@@ -2556,7 +2556,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         setHistoryByRefId((current) => {
           const entry = current[upload.id]
           const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-          const items = [...kept, compactedCutout].slice(-5)
+          const items = [...kept, compactedCutout].slice(-3)
           return { ...current, [upload.id]: { items, index: items.length - 1 } }
         })
         doneCount += 1
@@ -3694,7 +3694,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
         const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-        const items = [...kept, retriedResponse].slice(-5)
+        const items = [...kept, retriedResponse].slice(-3)
         return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
       })
       toast.success("Subject composite restored.")
@@ -3759,7 +3759,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
         const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-        const items = [...kept, harmonizedResponse].slice(-5)
+        const items = [...kept, harmonizedResponse].slice(-3)
         return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
       })
       toast.success("Subject matched to background")
@@ -3867,7 +3867,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setHistoryByRefId((current) => {
       const entry = current[activeHistoryKey]
       const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-      const items = [...kept, nextResponse].slice(-5)
+      const items = [...kept, nextResponse].slice(-3)
       return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
     })
     if (liveShadow?.subjectSrc === selectedImage.subjectLayerSrc) {
@@ -4606,7 +4606,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setHistoryByRefId((current) => {
       const entry = current[matchedHistoryKey]
       const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-      const items = [...kept, compactedEdited].slice(-5)
+      const items = [...kept, compactedEdited].slice(-3)
       return { ...current, [matchedHistoryKey]: { items, index: items.length - 1 } }
     })
     const targetPosition = displayReferencePreviews.findIndex(
