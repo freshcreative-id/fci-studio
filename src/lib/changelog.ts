@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.26",
+    title: "Off-Main-Thread Web Worker for 26MP Pixel Processing",
+    items: [
+      "Memindahkan olah piksel berat 26 MP (Edge Color Decontamination & Lab Tone Transfer) ke background Web Worker dengan Transferable ArrayBuffer (0% beban UI thread saat batch, auto-terminate setelah 30 detik idle).",
+    ],
+  },
+  {
     version: "1.0.25",
     title: "Lightweight Generate Batch, Dirty-Checked Cache & GPU Bitmap Cap",
     items: [

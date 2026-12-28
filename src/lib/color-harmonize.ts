@@ -5,6 +5,7 @@
 
 import { blobToDataUrl, loadImageBitmap } from "@/lib/utils"
 import { computeSubjectSilhouette } from "@/lib/subject-composite"
+import { runLabTransferInWorker } from "@/lib/pixel-worker"
 
 // Precomputed 8-bit sRGB -> linear LUT & 12-bit linear -> sRGB LUT to avoid Math.pow per pixel on 26MP images.
 const SRGB_TO_LINEAR_LUT = new Float64Array(256)
@@ -500,8 +501,7 @@ export async function harmonizeSubjectWithBackground(
     fgBitmap.close()
     fgClosed = true
 
-    const imgData = fgCtx.getImageData(0, 0, w, h)
-    const data = imgData.data
+    let imgData = fgCtx.getImageData(0, 0, w, h)
 
     // Gentle clamped contrast & luminance matching against the AI-relit subject region,
     // with shadow/highlight roll-off protection so skin and blacks stay rich and alive.
@@ -516,7 +516,21 @@ export async function harmonizeSubjectWithBackground(
     const deltaA = Math.max(-12, Math.min(12, targetStats.meanA - fgMeanA)) * chromaRatio
     const deltaB = Math.max(-14, Math.min(14, targetStats.meanB - fgMeanB)) * chromaRatio
 
-    await applyLabToneTransferAsync(data, fgMeanL, scaleL, deltaL, deltaA, deltaB, alphaBlend)
+    const workerImgData = await runLabTransferInWorker(
+      imgData,
+      fgMeanL,
+      scaleL,
+      deltaL,
+      deltaA,
+      deltaB,
+      alphaBlend
+    )
+    if (workerImgData) {
+      imgData = workerImgData
+    } else {
+      await applyLabToneTransferAsync(imgData.data, fgMeanL, scaleL, deltaL, deltaA, deltaB, alphaBlend)
+    }
+    const data = imgData.data
 
     // Subtle Edge Light-Wrap: softly wrap blurred ambient background light onto
     // semi-transparent / outer edge pixels so the cutout integrates seamlessly.

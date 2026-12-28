@@ -1,4 +1,5 @@
 import { blobToDataUrl } from "@/lib/utils"
+import { runDecontaminateInWorker } from "@/lib/pixel-worker"
 
 const MAX_CUTOUT_CACHE =
   typeof navigator !== "undefined" &&
@@ -225,8 +226,13 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     cutoutCtx.drawImage(smallMaskCanvas, 0, 0, origWidth, origHeight)
     cutoutCtx.globalCompositeOperation = "source-over"
 
-    const cutoutImg = cutoutCtx.getImageData(0, 0, origWidth, origHeight)
-    await decontaminateEdges(cutoutImg.data, origWidth, origHeight)
+    let cutoutImg = cutoutCtx.getImageData(0, 0, origWidth, origHeight)
+    const workerResult = await runDecontaminateInWorker(cutoutImg)
+    if (workerResult) {
+      cutoutImg = workerResult
+    } else {
+      await decontaminateEdges(cutoutImg.data, origWidth, origHeight)
+    }
     cutoutCtx.putImageData(cutoutImg, 0, 0)
 
     const cutoutBlob = await cutoutCanvas.convertToBlob({ type: "image/webp", quality: 0.94 })
