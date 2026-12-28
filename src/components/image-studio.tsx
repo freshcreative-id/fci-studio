@@ -796,7 +796,12 @@ async function upscaleWithBlankGuard(
         outBlob = new Blob([tauriOut.buffer as ArrayBuffer], { type: "image/jpeg" })
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : lastError
+      lastError =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string" && err.trim()
+            ? err
+            : lastError
       continue
     }
 
@@ -1973,11 +1978,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       for (const style of styleUploads) {
         tauriImages.push(await compressStyleReferenceFile(style.file, 512))
       }
+      const tauriPrompt =
+        preserveOriginalSubject && tauriImages.length > 0
+          ? "CAMERA & GEOMETRY LOCK: Keep Image 1's exact camera angle, framing, zoom level, horizon line, and structural stair/floor/wall positions aligned (do NOT zoom, crop, tilt, or shift the steps).\n\n" +
+            `USER EDIT INSTRUCTION (APPLY VISIBLY TO THE SCENE): ${requestPrompt}\n` +
+            "Make sure any requested props, decor, lighting, and atmosphere changes are clearly and tastefully added into the open space without blocking where the subject sits/stands.\n\n" +
+            "CLEAN EMPTY PLATE (BACKGROUND ONLY): COMPLETELY REMOVE all people from Image 1 and seamlessly reconstruct the empty wall, stairs, floor, and background behind where they stood. Output an empty scene with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows."
+          : requestPrompt
       const tauriRes = await tauriProxyOpenAiImages({
         apiKey: apiKey.trim(),
         endpoint: endpoint.trim(),
         model,
-        prompt: requestPrompt,
+        prompt: tauriPrompt,
         quality,
         size,
         background,
@@ -1990,6 +2002,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         return {
           endpoint: tauriRes.endpoint,
           images: tauriRes.images,
+          usage: tauriRes.usage as ImageUsage | undefined,
         }
       }
     }
@@ -2721,12 +2734,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       )
       const nextItem: StudioResponse = {
         ...active,
-        generation: active.generation + 1,
         images: nextImages,
       }
-      const kept = entry.items.slice(0, entry.index + 1)
-      const items = [...kept, nextItem].slice(-12)
-      return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+      const items = [...entry.items]
+      items[entry.index] = nextItem
+      return { ...current, [activeHistoryKey]: { ...entry, items } }
     })
   }
 
@@ -4280,7 +4292,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
         if (!entry) return current
-        const active = entry.items[entry.index]
+        const items = [...entry.items]
+        const active = items[entry.index]
         if (!active || !active.images[selectedImageIndex]) return current
         const nextImages = [...active.images]
         nextImages[selectedImageIndex] = {
@@ -4288,14 +4301,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           shadowLayerSrc: nextShadowSrc,
           shadowSettings: nextSettings,
         }
-        const nextItem: StudioResponse = {
-          ...active,
-          generation: active.generation + 1,
-          images: nextImages,
-        }
-        const kept = entry.items.slice(0, entry.index + 1)
-        const items = [...kept, nextItem].slice(-12)
-        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+        items[entry.index] = { ...active, images: nextImages }
+        return { ...current, [activeHistoryKey]: { ...entry, items } }
       })
       if (nextShadowSrc) {
         scheduleQuietShadowBake(
@@ -7524,10 +7531,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
           <div className={cn("relative flex min-h-0 flex-1 flex-col overflow-y-auto p-4", regionEditorTarget && "xl:pr-[372px]")}>
             {!hasLoadedResultCache || !hasLoadedReferencesCache ? (
-              <div className="flex min-h-0 flex-1 items-center justify-center">
-                <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
-              </div>
-            ) : isGenerating ? (
               <div className="flex min-h-0 flex-1 items-center justify-center">
                 <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
               </div>

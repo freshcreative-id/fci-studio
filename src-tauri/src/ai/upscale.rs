@@ -28,19 +28,41 @@ impl UpscaleEngine {
             .clone()
             .ok_or_else(|| "Upscaler directory not configured".to_string())?;
 
-        let exe_path = base_dir
+        let flat_exe = base_dir.join("upscayl-bin.exe");
+        let nested_exe = base_dir
             .join("upscayl-bin-20251207-174704-windows")
             .join("upscayl-bin.exe");
-        let models_dir = base_dir.join("models");
-
-        if !exe_path.exists() {
-            return Err(format!("Local upscaler binary not found at {}", exe_path.display()));
-        }
+        let exe_path = if flat_exe.exists() { flat_exe } else { nested_exe };
 
         let temp_dir = std::env::temp_dir().join(format!("fci-upscayl-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&temp_dir)
             .await
             .map_err(|e| e.to_string())?;
+
+        let nested_models = base_dir.join("models");
+        let models_dir = if nested_models.join("remacri-4x.bin").exists() {
+            nested_models
+        } else {
+            // upscayl-bin requires the -m directory basename to literally be "models"
+            let temp_models = temp_dir.join("models");
+            tokio::fs::create_dir_all(&temp_models)
+                .await
+                .map_err(|e| e.to_string())?;
+            for fname in ["remacri-4x.bin", "remacri-4x.param"] {
+                let src = base_dir.join(fname);
+                if src.exists() {
+                    tokio::fs::copy(&src, temp_models.join(fname))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            temp_models
+        };
+
+        if !exe_path.exists() {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            return Err(format!("Local upscaler binary not found at {}", exe_path.display()));
+        }
 
         let input_path = temp_dir.join("input.png");
         let output_path = temp_dir.join("output.jpg");
@@ -51,14 +73,22 @@ impl UpscaleEngine {
         let scale_str = if scale == 4 { "4" } else { "2" };
         let tile_str = tile.clamp(32, 512).to_string();
 
+        let strip_unc = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+
         let mut cmd = Command::new(&exe_path);
+        if let Some(exe_dir) = exe_path.parent() {
+            cmd.current_dir(exe_dir);
+        }
         cmd.args([
             "-i",
-            &input_path.to_string_lossy(),
+            &strip_unc(&input_path),
             "-o",
-            &output_path.to_string_lossy(),
+            &strip_unc(&output_path),
             "-m",
-            &models_dir.to_string_lossy(),
+            &strip_unc(&models_dir),
             "-n",
             "remacri-4x",
             "-s",

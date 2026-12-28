@@ -8,9 +8,13 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 }
 
-async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invokeTauri<T>(
+  cmd: string,
+  args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+  options?: { headers: Record<string, string> }
+): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core")
-  return invoke<T>(cmd, args)
+  return invoke<T>(cmd, args, options)
 }
 
 export async function tauriGetSystemStats(): Promise<{
@@ -28,16 +32,17 @@ export async function tauriGetSystemStats(): Promise<{
 
 export async function tauriRunCutout(rgbBytes: Uint8Array): Promise<Uint8Array | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("run_cutout", { rgb: rgbBytes })
+  const buf = await invokeTauri<ArrayBuffer>("run_cutout", rgbBytes)
   return new Uint8Array(buf)
 }
 
 export async function tauriDecontaminateRgba(imgData: ImageData): Promise<ImageData | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("decontaminate_rgba", {
-    width: imgData.width,
-    height: imgData.height,
-    rgba: imgData.data,
+  const buf = await invokeTauri<ArrayBuffer>("decontaminate_rgba", imgData.data.buffer, {
+    headers: {
+      "x-width": String(imgData.width),
+      "x-height": String(imgData.height),
+    },
   })
   return new ImageData(new Uint8ClampedArray(buf), imgData.width, imgData.height)
 }
@@ -53,19 +58,28 @@ export async function tauriHarmonizeRgba(
   wrapSample?: { data: Uint8ClampedArray; width: number; height: number } | null
 ): Promise<ImageData | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("harmonize_rgba", {
-    width: imgData.width,
-    height: imgData.height,
-    rgba: imgData.data,
-    meanL,
-    scaleL,
-    deltaL,
-    deltaA,
-    deltaB,
-    alphaBlend,
-    wrapRgba: wrapSample ? wrapSample.data : null,
-    wrapW: wrapSample?.width ?? 0,
-    wrapH: wrapSample?.height ?? 0,
+  let body: Uint8Array | ArrayBuffer
+  if (wrapSample && wrapSample.data.byteLength > 0) {
+    const merged = new Uint8Array(imgData.data.byteLength + wrapSample.data.byteLength)
+    merged.set(imgData.data, 0)
+    merged.set(wrapSample.data, imgData.data.byteLength)
+    body = merged.buffer
+  } else {
+    body = imgData.data.buffer
+  }
+  const buf = await invokeTauri<ArrayBuffer>("harmonize_rgba", body, {
+    headers: {
+      "x-width": String(imgData.width),
+      "x-height": String(imgData.height),
+      "x-mean-l": String(meanL),
+      "x-scale-l": String(scaleL),
+      "x-delta-l": String(deltaL),
+      "x-delta-a": String(deltaA),
+      "x-delta-b": String(deltaB),
+      "x-alpha-blend": String(alphaBlend),
+      "x-wrap-w": String(wrapSample?.width ?? 0),
+      "x-wrap-h": String(wrapSample?.height ?? 0),
+    },
   })
   return new ImageData(new Uint8ClampedArray(buf), imgData.width, imgData.height)
 }
@@ -76,10 +90,11 @@ export async function tauriRunUpscale(
   tile: number
 ): Promise<Uint8Array | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("run_upscale", {
-    image: imageBytes,
-    scale,
-    tile,
+  const buf = await invokeTauri<ArrayBuffer>("run_upscale", imageBytes, {
+    headers: {
+      "x-scale": String(scale),
+      "x-tile": String(tile),
+    },
   })
   return new Uint8Array(buf)
 }
@@ -96,13 +111,21 @@ export async function tauriProxyOpenAiImages(params: {
   imageCount: number
   images: File[]
   mask?: File | null
-}): Promise<{ endpoint: string; images: Array<{ src: string; b64Json?: string }> } | null> {
+}): Promise<{
+  endpoint: string
+  images: Array<{ src: string; b64Json?: string }>
+  usage?: Record<string, unknown>
+} | null> {
   if (!isTauriRuntime()) return null
   const imageBytes = await Promise.all(
     params.images.map(async (f) => new Uint8Array(await f.arrayBuffer()))
   )
   const maskBytes = params.mask ? new Uint8Array(await params.mask.arrayBuffer()) : null
-  const res = await invokeTauri<{ endpoint: string; imagesB64: string[] }>(
+  const res = await invokeTauri<{
+    endpoint: string
+    imagesB64: string[]
+    usage?: Record<string, unknown>
+  }>(
     "proxy_openai_images",
     {
       payload: {
@@ -132,5 +155,6 @@ export async function tauriProxyOpenAiImages(params: {
       src: `data:${mime};base64,${b64}`,
       b64Json: b64,
     })),
+    usage: res.usage,
   }
 }

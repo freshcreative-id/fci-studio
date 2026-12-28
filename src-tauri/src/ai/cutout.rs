@@ -1,5 +1,5 @@
 use ort::environment::Environment;
-use ort::ep::DirectML;
+use ort::ep::{CPU, DirectML};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-const MODEL_SIZE: usize = 2048;
+const MODEL_SIZE: usize = 1024;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
@@ -56,16 +56,18 @@ impl CutoutEngine {
         let max_threads = if is_very_low_ram {
             2
         } else if is_low_ram {
-            4
+            3
         } else {
-            8
+            4
         };
         let cpu_threads = (cpu_cores / 2).clamp(2, max_threads);
 
         Self {
             inner: Mutex::new(CutoutInner {
                 session: None,
-                prefer_cpu: is_very_low_ram,
+                // DirectML on 2048x2048 BiRefNet spikes ~14-15 GB in process working set;
+                // CPU with arena disabled keeps peak RAM low and stable across 16GB+ PCs.
+                prefer_cpu: true,
                 last_used: Instant::now(),
                 idle_unload,
                 cpu_threads,
@@ -92,25 +94,38 @@ impl CutoutEngine {
         if !force_cpu {
             if let Ok(builder) = Session::builder(env) {
                 if let Ok(builder) = builder.with_optimization_level(GraphOptimizationLevel::Level1) {
-                    if let Ok(mut builder) = builder.with_execution_providers([DirectML::default().build()]) {
-                        if let Ok(sess) = builder.commit_from_file(model_path) {
-                            return Ok((sess, ProviderKind::DirectMl));
+                    if let Ok(builder) = builder.with_parallel_execution(false) {
+                        if let Ok(builder) = builder.with_memory_pattern(false) {
+                            if let Ok(mut builder) = builder.with_execution_providers([DirectML::default().build()]) {
+                                if let Ok(sess) = builder.commit_from_file(model_path) {
+                                    return Ok((sess, ProviderKind::DirectMl));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let sess = Session::builder(env)
+        let mut builder = Session::builder(env)
             .map_err(|e| e.to_string())?
             .with_optimization_level(GraphOptimizationLevel::Level1)
+            .map_err(|e| e.to_string())?
+            .with_parallel_execution(false)
+            .map_err(|e| e.to_string())?
+            .with_memory_pattern(false)
+            .map_err(|e| e.to_string())?
+            .with_config_entry("session.disable_prepacking", "1")
+            .map_err(|e| e.to_string())?
+            .with_config_entry("session.intra_op.allow_spinning", "0")
+            .map_err(|e| e.to_string())?
+            .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
             .map_err(|e| e.to_string())?
             .with_intra_threads(cpu_threads)
             .map_err(|e| e.to_string())?
             .with_inter_threads(1)
-            .map_err(|e| e.to_string())?
-            .commit_from_file(model_path)
             .map_err(|e| e.to_string())?;
+        let sess = builder.commit_from_file(model_path).map_err(|e| e.to_string())?;
         Ok((sess, ProviderKind::Cpu))
     }
 
@@ -144,6 +159,7 @@ impl CutoutEngine {
         let cpu_threads = guard.cpu_threads;
         let mut force_cpu = guard.prefer_cpu;
 
+        let mut tensor_opt = Some(tensor_data);
         for attempt in 0..2 {
             enum StepOutcome {
                 Done(Vec<u8>),
@@ -155,7 +171,12 @@ impl CutoutEngine {
                     .session
                     .as_mut()
                     .ok_or_else(|| "Session unavailable".to_string())?;
-                let input_tensor = Tensor::from_array(([1usize, 3, MODEL_SIZE, MODEL_SIZE], tensor_data.clone()))
+                let input_vec = if *kind == ProviderKind::DirectMl && !force_cpu {
+                    tensor_opt.as_ref().cloned().unwrap_or_default()
+                } else {
+                    tensor_opt.take().unwrap_or_default()
+                };
+                let input_tensor = Tensor::from_array(([1usize, 3, MODEL_SIZE, MODEL_SIZE], input_vec))
                     .map_err(|e| e.to_string())?;
                 let run_res = sess.run(ort::inputs![input_tensor]);
 
@@ -216,6 +237,8 @@ impl CutoutEngine {
             match outcome {
                 StepOutcome::Done(out) => {
                     guard.last_used = Instant::now();
+                    // Free ORT session/weights immediately so Harmonize/Shadow/Generate never hold model RAM.
+                    guard.session = None;
                     return Ok(out);
                 }
                 StepOutcome::RetryCpu => {

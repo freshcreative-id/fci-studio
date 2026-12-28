@@ -1,6 +1,6 @@
 import { blobToDataUrl } from "@/lib/utils"
 import { runDecontaminateInWorker } from "@/lib/pixel-worker"
-import { tauriDecontaminateRgba, tauriRunCutout } from "@/lib/tauri-bridge"
+import { isTauriRuntime, tauriDecontaminateRgba, tauriRunCutout } from "@/lib/tauri-bridge"
 
 const MAX_CUTOUT_CACHE =
   typeof navigator !== "undefined" &&
@@ -13,6 +13,9 @@ const MAX_CUTOUT_CACHE =
 let cachedCutoutInputSize: Promise<number> | null = null
 
 function getCutoutInputSize(): Promise<number> {
+  if (isTauriRuntime()) {
+    return Promise.resolve(1024)
+  }
   if (!cachedCutoutInputSize) {
     cachedCutoutInputSize = fetch("/api/cutout")
       .then((res) => (res.ok ? res.json() : null))

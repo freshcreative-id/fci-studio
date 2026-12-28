@@ -28,6 +28,13 @@ impl SystemMonitorState {
         }
     }
 
+    pub fn hardware_info(&self) -> (f64, usize) {
+        let sys = self.sys.blocking_lock();
+        let total_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let cpu_cores = sys.cpus().len().max(1);
+        (total_gb, cpu_cores)
+    }
+
     pub async fn snapshot(&self) -> SystemStats {
         let mut sys = self.sys.lock().await;
         sys.refresh_memory();

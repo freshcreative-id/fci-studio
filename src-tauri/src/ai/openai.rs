@@ -1,5 +1,6 @@
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,17 +23,74 @@ pub struct OpenAiImagePayload {
 pub struct OpenAiImageResult {
     pub endpoint: String,
     pub images_b64: Vec<String>,
+    pub usage: Option<serde_json::Value>,
 }
 
-pub async fn send_openai_image_request(payload: OpenAiImagePayload) -> Result<OpenAiImageResult, String> {
-    let client = reqwest::Client::new();
-    let base = payload.endpoint.trim().trim_end_matches('/');
-    let is_edit = !payload.images.is_empty();
-    let url = if is_edit {
+fn read_env_local_var(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        let trimmed = v.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let candidates = [
+        std::env::current_dir().ok(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from),
+    ];
+    for base in candidates.into_iter().flatten() {
+        for name in [".env.local", ".env"] {
+            let p = base.join(name);
+            if let Ok(text) = std::fs::read_to_string(p) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once('=') {
+                        if k.trim() == key {
+                            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                            if !val.is_empty() {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_images_url(endpoint: &str, is_edit: bool) -> String {
+    let mut base = endpoint.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        base = read_env_local_var("OPENAI_BASE_URL")
+            .or_else(|| read_env_local_var("OPENAI_ENDPOINT"))
+            .unwrap_or_else(|| "https://api.openai.com".to_string())
+            .trim_end_matches('/')
+            .to_string();
+    }
+    if let Some(stripped) = base.strip_suffix("/v1") {
+        base = stripped.to_string();
+    }
+    if is_edit {
         format!("{}/v1/images/edits", base)
     } else {
         format!("{}/v1/images/generations", base)
+    }
+}
+
+pub async fn send_openai_image_request(payload: OpenAiImagePayload) -> Result<OpenAiImageResult, String> {
+    let resolved_key = if !payload.api_key.trim().is_empty() {
+        payload.api_key.trim().to_string()
+    } else {
+        read_env_local_var("OPENAI_API_KEY")
+            .ok_or_else(|| "Missing OpenAI API key (set in Settings or .env.local)".to_string())?
     };
+
+    let client = reqwest::Client::new();
+    let is_edit = !payload.images.is_empty();
+    let url = normalize_images_url(&payload.endpoint, is_edit);
 
     let response = if is_edit {
         let mut form = Form::new()
@@ -64,7 +122,7 @@ pub async fn send_openai_image_request(payload: OpenAiImagePayload) -> Result<Op
 
         client
             .post(&url)
-            .bearer_auth(payload.api_key.trim())
+            .bearer_auth(&resolved_key)
             .multipart(form)
             .send()
             .await
@@ -80,7 +138,7 @@ pub async fn send_openai_image_request(payload: OpenAiImagePayload) -> Result<Op
         });
         client
             .post(&url)
-            .bearer_auth(payload.api_key.trim())
+            .bearer_auth(&resolved_key)
             .json(&body)
             .send()
             .await
@@ -110,5 +168,6 @@ pub async fn send_openai_image_request(payload: OpenAiImagePayload) -> Result<Op
     Ok(OpenAiImageResult {
         endpoint: url,
         images_b64: out_images,
+        usage: json_val.get("usage").cloned(),
     })
 }

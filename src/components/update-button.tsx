@@ -4,6 +4,8 @@ import { useEffect, useState, useSyncExternalStore } from "react"
 import { ArrowDownToLine, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { isTauriRuntime } from "@/lib/tauri-bridge"
+import packageJson from "../../package.json"
 
 type UpdaterStatus =
   | "idle"
@@ -37,9 +39,39 @@ declare global {
   }
 }
 
+const tauriBridge: FciUpdaterBridge = {
+  getState: async () => {
+    const { invoke } = await import("@tauri-apps/api/core")
+    return invoke<UpdaterState>("updater_get_state")
+  },
+  check: async () => {
+    const { invoke } = await import("@tauri-apps/api/core")
+    return invoke<UpdaterState>("updater_check", { currentVersion: packageJson.version })
+  },
+  download: async () => {
+    const { invoke } = await import("@tauri-apps/api/core")
+    return invoke<UpdaterState>("updater_download")
+  },
+  install: async () => {
+    const { invoke } = await import("@tauri-apps/api/core")
+    return invoke<void>("updater_install")
+  },
+  onStateChange: (callback) => {
+    const timer = window.setInterval(() => {
+      void tauriBridge.getState().then(callback).catch(() => {})
+    }, 1000)
+    return () => window.clearInterval(timer)
+  },
+}
+
 const subscribeNoop = () => () => {}
 const getServerBridge = () => undefined
-const getClientBridge = () => (typeof window !== "undefined" ? window.fciUpdater : undefined)
+const getClientBridge = () => {
+  if (typeof window === "undefined") return undefined
+  if (window.fciUpdater) return window.fciUpdater
+  if (isTauriRuntime()) return tauriBridge
+  return undefined
+}
 
 export function UpdateButton() {
   const bridge = useSyncExternalStore(subscribeNoop, getClientBridge, getServerBridge)

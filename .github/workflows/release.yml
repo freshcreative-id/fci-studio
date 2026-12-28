@@ -28,6 +28,9 @@ jobs:
           node-version: 20
           cache: pnpm
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -53,12 +56,39 @@ jobs:
             Remove-Item -Force release-notes.md -ErrorAction SilentlyContinue
           }
 
-      - name: Build and publish release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm build && pnpm run electron:prepare && pnpm exec electron-builder --win --x64 --publish always && node scripts/clean-electron.mjs
+      - name: Build Tauri release installer and generate latest.yml
+        run: |
+          pnpm run tauri:build
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS setup exe not found" }
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $cleanName = "FCI-Studio-$ver-x64-setup.exe"
+          $destExe = Join-Path $nsisDir $cleanName
+          if ($exe.FullName -ne $destExe) {
+            Copy-Item -Force $exe.FullName $destExe
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($destExe)
+          $sha512 = [Convert]::ToBase64String([System.Security.Cryptography.SHA512]::Create().ComputeHash($bytes))
+          $size = $bytes.Length
+          $releaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          $yml = @"
+          version: $ver
+          files:
+            - url: $cleanName
+              sha512: $sha512
+              size: $size
+          path: $cleanName
+          sha512: $sha512
+          releaseDate: '$releaseDate'
+          "@
+          Set-Content -Path (Join-Path $nsisDir "latest.yml") -Value $yml -Encoding utf8
 
-      - name: Publish GitHub Release
+      - name: Upload assets and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false --latest
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          gh release upload "${{ github.ref_name }}" "$nsisDir/FCI-Studio-$ver-x64-setup.exe" "$nsisDir/latest.yml" --clobber
+          gh release edit "${{ github.ref_name }}" --draft=false --latest
