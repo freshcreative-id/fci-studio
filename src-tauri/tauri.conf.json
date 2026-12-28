@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FCI Studio",
+  "version": "2.0.0",
+  "identifier": "id.freshcreative.fcistudio",
+  "build": {
+    "beforeDevCommand": "pnpm run dev:vite",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "pnpm run build:vite",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "FCI Studio",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 700,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "../public/fci-logo.png"
+    ],
+    "resources": {
+      "../tools/birefnet/*": "models/",
+      "../tools/upscayl-ncnn/**/*": "upscayl-ncnn/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

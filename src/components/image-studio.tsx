@@ -68,6 +68,7 @@ import {
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
+import { tauriRunUpscale } from "@/lib/tauri-bridge"
 import { LogButton } from "@/components/log-button"
 import { SystemMonitorBadge } from "@/components/system-monitor-badge"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
@@ -781,6 +782,7 @@ async function upscaleWithBlankGuard(
   scale: 2 | 4
 ): Promise<{ dataUrl?: string; error?: string }> {
   const inputBlob = await fetch(imageUrl).then((r) => r.blob())
+  const inputBytes = new Uint8Array(await inputBlob.arrayBuffer())
   const isLowMemDevice =
     typeof navigator !== "undefined" &&
     "deviceMemory" in navigator &&
@@ -790,20 +792,33 @@ async function upscaleWithBlankGuard(
   let lastError = "AI enhance skipped."
 
   for (const tile of tiles) {
-    const formData = new FormData()
-    formData.append("image", inputBlob, "input.png")
-    formData.append("scale", String(scale))
-    formData.append("tile", String(tile))
-    const res = await fetch("/api/upscale", {
-      method: "POST",
-      body: formData,
-    })
-    if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string }
-      lastError = errData.error || lastError
+    let outBlob: Blob | null = null
+    try {
+      const tauriOut = await tauriRunUpscale(inputBytes, scale, tile)
+      if (tauriOut) {
+        outBlob = new Blob([tauriOut.buffer as ArrayBuffer], { type: "image/jpeg" })
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : lastError
       continue
     }
-    const outBlob = await res.blob()
+
+    if (!outBlob) {
+      const formData = new FormData()
+      formData.append("image", inputBlob, "input.png")
+      formData.append("scale", String(scale))
+      formData.append("tile", String(tile))
+      const res = await fetch("/api/upscale", {
+        method: "POST",
+        body: formData,
+      })
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string }
+        lastError = errData.error || lastError
+        continue
+      }
+      outBlob = await res.blob()
+    }
     if (outBlob.size === 0) continue
     const objectUrl = URL.createObjectURL(outBlob)
     const blank = await isBlankBlackImage(objectUrl).catch(() => false)

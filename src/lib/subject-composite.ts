@@ -1,5 +1,6 @@
 import { blobToDataUrl } from "@/lib/utils"
 import { runDecontaminateInWorker } from "@/lib/pixel-worker"
+import { tauriDecontaminateRgba, tauriRunCutout } from "@/lib/tauri-bridge"
 
 const MAX_CUTOUT_CACHE =
   typeof navigator !== "undefined" &&
@@ -128,6 +129,14 @@ async function inferSealedMask(bitmap: ImageBitmap): Promise<{ mask: Uint8Array;
       rgbBytes[d + 2] = rgba[s + 2]
     }
 
+    const tauriMask = await tauriRunCutout(rgbBytes)
+    if (tauriMask) {
+      if (tauriMask.byteLength !== pixelCount) {
+        throw new Error("Unexpected mask size from Tauri cutout engine.")
+      }
+      return { mask: refineAlphaMask(tauriMask, modelSize, modelSize), size: modelSize }
+    }
+
     const res = await fetch("/api/cutout", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
@@ -227,7 +236,8 @@ export async function removeBackgroundCutout(originalFile: File): Promise<Blob> 
     cutoutCtx.globalCompositeOperation = "source-over"
 
     let cutoutImg = cutoutCtx.getImageData(0, 0, origWidth, origHeight)
-    const workerResult = await runDecontaminateInWorker(cutoutImg)
+    const workerResult =
+      (await tauriDecontaminateRgba(cutoutImg)) ?? (await runDecontaminateInWorker(cutoutImg))
     if (workerResult) {
       cutoutImg = workerResult
     } else {
