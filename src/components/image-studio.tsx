@@ -781,7 +781,15 @@ async function upscaleWithBlankGuard(
   scale: 2 | 4
 ): Promise<{ dataUrl?: string; error?: string }> {
   const inputBlob = await fetch(imageUrl).then((r) => r.blob())
-  for (const tile of [128, 64]) {
+  const isLowMemDevice =
+    typeof navigator !== "undefined" &&
+    "deviceMemory" in navigator &&
+    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+    ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4
+  const tiles = isLowMemDevice ? [64, 32] : [128, 64, 32]
+  let lastError = "AI enhance skipped."
+
+  for (const tile of tiles) {
     const formData = new FormData()
     formData.append("image", inputBlob, "input.png")
     formData.append("scale", String(scale))
@@ -792,7 +800,8 @@ async function upscaleWithBlankGuard(
     })
     if (!res.ok) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string }
-      return { error: errData.error || "AI enhance skipped." }
+      lastError = errData.error || lastError
+      continue
     }
     const outBlob = await res.blob()
     if (outBlob.size === 0) continue
@@ -802,9 +811,10 @@ async function upscaleWithBlankGuard(
       return { dataUrl: objectUrl }
     }
     URL.revokeObjectURL(objectUrl)
+    lastError = "AI Enhance GPU returned a blank image on this device; kept original background."
   }
   return {
-    error: "AI Enhance GPU returned a blank image on this device; kept original background.",
+    error: lastError,
   }
 }
 

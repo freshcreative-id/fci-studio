@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.24",
+    title: "Low-VRAM Upscaler Tile Auto-Fallback",
+    items: [
+      "Perbaikan AI Enhance Background (upscaler) agar otomatis turun ke tile 64 dan 32 saat VGA mengalami OOM/error Vulkan, serta langsung mulai dari tile 64 pada device RAM <= 4GB.",
+    ],
+  },
+  {
     version: "1.0.23",
     title: "Clean System Monitor Badge",
     items: [
