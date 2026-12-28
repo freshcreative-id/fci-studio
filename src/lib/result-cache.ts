@@ -7,6 +7,7 @@ const REFERENCES_KEY = "reference-uploads"
 const CACHE_DB_VERSION = 1
 
 const managedBlobUrls = new Set<string>()
+const lastPersistedEntryByRefId = new Map<string, unknown>()
 
 async function urlToBlob(url: string): Promise<Blob | null> {
   try {
@@ -233,10 +234,15 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
     const nextSet = new Set(nextRefIds)
     const staleIds = (prevIndex?.refIds ?? []).filter((id) => !nextSet.has(id))
 
-    // Write each photo in its own lightweight transaction so one huge item never blocks others.
+    // Write only modified photos so large batches never re-serialize untouched history items.
     const savedRefIds: string[] = []
     for (const refId of nextRefIds) {
-      const serialized = await serializeBlobsForIdb(historyByRefId[refId])
+      const entry = historyByRefId[refId]
+      if (lastPersistedEntryByRefId.get(refId) === entry) {
+        savedRefIds.push(refId)
+        continue
+      }
+      const serialized = await serializeBlobsForIdb(entry)
       const ok = await new Promise<boolean>((resolve) => {
         const tx = db.transaction(CACHE_STORE_NAME, "readwrite")
         const store = tx.objectStore(CACHE_STORE_NAME)
@@ -245,7 +251,13 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
         tx.onerror = () => resolve(false)
         tx.onabort = () => resolve(false)
       })
-      if (ok) savedRefIds.push(refId)
+      if (ok) {
+        lastPersistedEntryByRefId.set(refId, entry)
+        savedRefIds.push(refId)
+      }
+    }
+    for (const staleId of staleIds) {
+      lastPersistedEntryByRefId.delete(staleId)
     }
 
     await new Promise<void>((resolve) => {
@@ -284,6 +296,7 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
  * Clears all cached studio results from IndexedDB.
  */
 export async function clearCachedStudioResult(): Promise<void> {
+  lastPersistedEntryByRefId.clear()
   revokeAllManagedBlobUrls()
   try {
     const db = await openCacheDatabase()

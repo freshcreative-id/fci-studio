@@ -6,6 +6,15 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.25",
+    title: "Lightweight Generate Batch, Dirty-Checked Cache & GPU Bitmap Cap",
+    items: [
+      "Perbaikan bottleneck IndexedDB saat batch: writeCachedStudioResult kini hanya menulis ulang foto yang berubah (skip foto lain).",
+      "Membatasi pre-decoded GPU/bitmap cache dari 24 menjadi 6 (2 di device RAM <= 4GB) untuk menghemat ~1.5-2 GB memori native saat Generate Batch.",
+      "Mengganti encode base64 originalShadowRefSrc di batch dengan Blob ObjectURL + auto-revoke, mempercepat idle unload ONNX ke 15 detik pada RAM 8GB, serta menambah jeda 80ms antar foto batch agar UI tetap mulus.",
+    ],
+  },
+  {
     version: "1.0.24",
     title: "Low-VRAM Upscaler Tile Auto-Fallback",
     items: [

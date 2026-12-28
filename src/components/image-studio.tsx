@@ -1682,21 +1682,13 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   useEffect(() => {
     if (!activeHistory) return
     const neighbors = [
-      activeHistory.items[activeHistory.index]?.images?.[0],
       activeHistory.items[activeHistory.index - 1]?.images?.[0],
       activeHistory.items[activeHistory.index + 1]?.images?.[0],
     ]
     for (const img of neighbors) {
       if (!img) continue
       predecodeImageUrl(img.src)
-      predecodeImageUrl(img.backgroundLayerSrc)
       predecodeImageUrl(img.subjectLayerSrc)
-      predecodeImageUrl(img.shadowLayerSrc)
-      if (img.extraLayers) {
-        for (const extra of img.extraLayers) {
-          predecodeImageUrl(extra.src)
-        }
-      }
     }
   }, [activeHistory])
 
@@ -2287,46 +2279,50 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 formatStepLabel(targetIndex, "Matching subject color..."),
                 stepPct(0.88)
               )
-              const originalShadowRefSrc = await blobToDataUrl(subjectFile)
-              const {
-                subjectLayerSrc,
-                backgroundLayerSrc: compactBgSrc,
-                subjectFit,
-              } = await harmonizeSubjectWithBackground(
-                rawSubjectLayerSrc,
-                backgroundLayerSrc,
-                0.55,
-                { cleanPlate: true, originalSrc: originalShadowRefSrc }
-              )
-              updateStatus(
-                formatStepLabel(targetIndex, "Generating contact & cast shadow..."),
-                stepPct(0.94)
-              )
-              const { shadowLayerSrc, shadowSettings } = await generateSubjectShadowLayer(
-                subjectLayerSrc,
-                compactBgSrc,
-                undefined,
-                originalShadowRefSrc
-              )
-              const compositedSrc = await compositeLayeredResult({
-                backgroundSrc: compactBgSrc,
-                subjectSrc: subjectLayerSrc,
-                shadowSrc: shadowLayerSrc,
-                shadowOpacity: shadowSettings.opacity,
-                shadowEnabled: shadowSettings.enabled,
-              })
-              singleResponse.images[0] = {
-                ...singleResponse.images[0],
-                src: compositedSrc,
-                backgroundLayerSrc: compactBgSrc,
-                subjectLayerSrc,
-                rawSubjectLayerSrc,
-                shadowLayerSrc,
-                shadowSettings,
-                shadowOriginalSrc: shadowLayerSrc,
-                subjectFit,
-                isDraft: false,
-                draftReason: undefined,
+              const originalShadowRefSrc = URL.createObjectURL(subjectFile)
+              try {
+                const {
+                  subjectLayerSrc,
+                  backgroundLayerSrc: compactBgSrc,
+                  subjectFit,
+                } = await harmonizeSubjectWithBackground(
+                  rawSubjectLayerSrc,
+                  backgroundLayerSrc,
+                  0.55,
+                  { cleanPlate: true, originalSrc: originalShadowRefSrc }
+                )
+                updateStatus(
+                  formatStepLabel(targetIndex, "Generating contact & cast shadow..."),
+                  stepPct(0.94)
+                )
+                const { shadowLayerSrc, shadowSettings } = await generateSubjectShadowLayer(
+                  subjectLayerSrc,
+                  compactBgSrc,
+                  undefined,
+                  originalShadowRefSrc
+                )
+                const compositedSrc = await compositeLayeredResult({
+                  backgroundSrc: compactBgSrc,
+                  subjectSrc: subjectLayerSrc,
+                  shadowSrc: shadowLayerSrc,
+                  shadowOpacity: shadowSettings.opacity,
+                  shadowEnabled: shadowSettings.enabled,
+                })
+                singleResponse.images[0] = {
+                  ...singleResponse.images[0],
+                  src: compositedSrc,
+                  backgroundLayerSrc: compactBgSrc,
+                  subjectLayerSrc,
+                  rawSubjectLayerSrc,
+                  shadowLayerSrc,
+                  shadowSettings,
+                  shadowOriginalSrc: shadowLayerSrc,
+                  subjectFit,
+                  isDraft: false,
+                  draftReason: undefined,
+                }
+              } finally {
+                URL.revokeObjectURL(originalShadowRefSrc)
               }
             } catch (compositeError) {
               const compositeMsg =
@@ -2418,6 +2414,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         if (stopRequestedRef.current) break
         await runTarget(targets[idx], idx)
         if (stopRequestedRef.current) break
+        if (idx + 1 < targets.length) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 80))
+        }
       }
 
       if (stopRequestedRef.current) {
@@ -8404,7 +8403,13 @@ function Section({
   )
 }
 
-const MAX_PREDECODED_IMAGES = 24
+const MAX_PREDECODED_IMAGES =
+  typeof navigator !== "undefined" &&
+  "deviceMemory" in navigator &&
+  typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+  ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4
+    ? 2
+    : 6
 const predecodedImageCache = new Map<string, HTMLImageElement>()
 
 function predecodeImageUrl(src: string | undefined, onDone?: () => void) {
