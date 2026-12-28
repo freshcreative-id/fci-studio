@@ -114,39 +114,56 @@ export async function POST(request: Request) {
       )
     }
 
-    let body: { imageDataUrl?: string; scale?: number; tile?: number }
-    try {
-      body = (await request.json()) as {
-        imageDataUrl?: string
-        scale?: number
-        tile?: number
-      }
-    } catch {
-      return NextResponse.json({ error: "Invalid JSON request body." }, { status: 400 })
-    }
-    const imageDataUrl = body?.imageDataUrl
-    if (!imageDataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageDataUrl)) {
-      return NextResponse.json({ error: "Invalid raster image data URL." }, { status: 400 })
-    }
+    const contentType = request.headers.get("content-type") || ""
+    let inputBuffer: Buffer
+    let scaleVal = 2
+    let tileVal = 128
+    let wantsBinary = false
 
-    const base64Marker = ";base64,"
-    const markerIndex = imageDataUrl.indexOf(base64Marker)
-    if (markerIndex === -1) {
-      return NextResponse.json({ error: "Expected base64 image data URL." }, { status: 400 })
+    if (contentType.includes("multipart/form-data")) {
+      wantsBinary = true
+      const form = await request.formData()
+      const file = form.get("image")
+      if (!(file instanceof File) || file.size === 0) {
+        return NextResponse.json({ error: "Missing image file." }, { status: 400 })
+      }
+      inputBuffer = Buffer.from(await file.arrayBuffer())
+      scaleVal = Number(form.get("scale")) === 4 ? 4 : 2
+      const parsedTile = Number(form.get("tile"))
+      if (Number.isFinite(parsedTile)) tileVal = parsedTile
+    } else {
+      let body: { imageDataUrl?: string; scale?: number; tile?: number }
+      try {
+        body = (await request.json()) as {
+          imageDataUrl?: string
+          scale?: number
+          tile?: number
+        }
+      } catch {
+        return NextResponse.json({ error: "Invalid request body." }, { status: 400 })
+      }
+      const imageDataUrl = body?.imageDataUrl
+      if (!imageDataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageDataUrl)) {
+        return NextResponse.json({ error: "Invalid raster image data URL." }, { status: 400 })
+      }
+      const base64Marker = ";base64,"
+      const markerIndex = imageDataUrl.indexOf(base64Marker)
+      if (markerIndex === -1) {
+        return NextResponse.json({ error: "Expected base64 image data URL." }, { status: 400 })
+      }
+      inputBuffer = Buffer.from(imageDataUrl.slice(markerIndex + base64Marker.length), "base64")
+      scaleVal = body.scale === 4 ? 4 : 2
+      if (typeof body.tile === "number" && Number.isFinite(body.tile)) tileVal = body.tile
     }
-    const base64Payload = imageDataUrl.slice(markerIndex + base64Marker.length)
 
     tempDir = await mkdtemp(path.join(os.tmpdir(), "fci-upscayl-"))
     const inputPath = path.join(tempDir, "input.png")
     const outputPath = path.join(tempDir, "output.png")
 
-    await writeFile(inputPath, Buffer.from(base64Payload, "base64"))
+    await writeFile(inputPath, inputBuffer)
 
-    const scale = body.scale === 4 ? "4" : "2"
-    const tile =
-      typeof body.tile === "number" && Number.isFinite(body.tile)
-        ? String(Math.max(32, Math.min(512, Math.round(body.tile))))
-        : "128"
+    const scale = scaleVal === 4 ? "4" : "2"
+    const tile = String(Math.max(32, Math.min(512, Math.round(tileVal))))
     const modelName = "remacri-4x"
     try {
       await access(path.join(MODELS_DIR, `${modelName}.bin`))
@@ -178,6 +195,15 @@ export async function POST(request: Request) {
     )
 
     const outBuffer = await readFile(outputPath)
+    if (wantsBinary) {
+      return new NextResponse(new Uint8Array(outBuffer), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "no-store",
+        },
+      })
+    }
     const outDataUrl = `data:image/png;base64,${outBuffer.toString("base64")}`
     return NextResponse.json({ dataUrl: outDataUrl })
   } catch (error) {

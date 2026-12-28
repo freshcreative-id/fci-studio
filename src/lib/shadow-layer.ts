@@ -865,30 +865,14 @@ function rememberCastCache(
 
   const old = castCache.get(key)
   if (old) {
-    old.sil.width = 0
-    old.sil.height = 0
-    old.contactSil.width = 0
-    old.contactSil.height = 0
-    old.previewSil.width = 0
-    old.previewSil.height = 0
-    old.previewContactSil.width = 0
-    old.previewContactSil.height = 0
+    disposeCastCacheEntry(old)
     castCache.delete(key)
   }
   if (castCache.size >= MAX_CAST_CACHE) {
     const oldestKey = castCache.keys().next().value
     if (oldestKey !== undefined) {
       const oldest = castCache.get(oldestKey)
-      if (oldest) {
-        oldest.sil.width = 0
-        oldest.sil.height = 0
-        oldest.contactSil.width = 0
-        oldest.contactSil.height = 0
-        oldest.previewSil.width = 0
-        oldest.previewSil.height = 0
-        oldest.previewContactSil.width = 0
-        oldest.previewContactSil.height = 0
-      }
+      if (oldest) disposeCastCacheEntry(oldest)
       castCache.delete(oldestKey)
     }
   }
@@ -901,6 +885,29 @@ function rememberCastCache(
     previewContactSil,
     shadowRgb,
   })
+}
+
+function disposeCastCacheEntry(entry: {
+  sil: OffscreenCanvas
+  contactSil: OffscreenCanvas
+  previewSil: OffscreenCanvas
+  previewContactSil: OffscreenCanvas
+}) {
+  entry.sil.width = 0
+  entry.sil.height = 0
+  entry.contactSil.width = 0
+  entry.contactSil.height = 0
+  entry.previewSil.width = 0
+  entry.previewSil.height = 0
+  entry.previewContactSil.width = 0
+  entry.previewContactSil.height = 0
+}
+
+export function clearCastShadowCache(): void {
+  for (const entry of castCache.values()) {
+    disposeCastCacheEntry(entry)
+  }
+  castCache.clear()
 }
 
 export function hasCastShadowCache(subjectSrc: string): boolean {
@@ -971,38 +978,47 @@ export async function renderCastShadowFast(
   const contactSil = quality === "preview" ? c.previewContactSil : c.contactSil
   const blurPx = Math.max(0.5, (s.blur / 1024) * geom.sh)
   const out = new OffscreenCanvas(geom.sw, geom.sh)
-  const ctx = out.getContext("2d")
-  if (!ctx) return null
-  const scaleX = (s.widthPct ?? 100) / 100
-  if (Math.abs(scaleX - 1) > 1e-3) {
-    ctx.save()
-    ctx.translate(geom.centerX, 0)
-    ctx.scale(scaleX, 1)
-    ctx.translate(-geom.centerX, 0)
+  let cast: OffscreenCanvas | null = null
+  try {
+    const ctx = out.getContext("2d")
+    if (!ctx) return null
+    const scaleX = (s.widthPct ?? 100) / 100
+    if (Math.abs(scaleX - 1) > 1e-3) {
+      ctx.save()
+      ctx.translate(geom.centerX, 0)
+      ctx.scale(scaleX, 1)
+      ctx.translate(-geom.centerX, 0)
+    }
+    cast = buildCastShadowCanvas(
+      sil,
+      geom,
+      s.directionDeg,
+      s.wallReach ?? 0,
+      s.depth ?? 0.36,
+      blurPx
+    )
+    ctx.drawImage(cast, 0, 0)
+    cast.width = 0
+    cast.height = 0
+    cast = null
+    drawContactShadow(ctx, contactSil, blurPx)
+    if (Math.abs(scaleX - 1) > 1e-3) {
+      ctx.restore()
+    }
+    const blob = await out.convertToBlob(
+      quality === "preview"
+        ? { type: "image/webp", quality: 0.78 }
+        : { type: "image/png" }
+    )
+    return await blobToDataUrl(blob)
+  } finally {
+    if (cast) {
+      cast.width = 0
+      cast.height = 0
+    }
+    out.width = 0
+    out.height = 0
   }
-  const cast = buildCastShadowCanvas(
-    sil,
-    geom,
-    s.directionDeg,
-    s.wallReach ?? 0,
-    s.depth ?? 0.36,
-    blurPx
-  )
-  ctx.drawImage(cast, 0, 0)
-  cast.width = 0
-  cast.height = 0
-  drawContactShadow(ctx, contactSil, blurPx)
-  if (Math.abs(scaleX - 1) > 1e-3) {
-    ctx.restore()
-  }
-  const blob = await out.convertToBlob(
-    quality === "preview"
-      ? { type: "image/webp", quality: 0.78 }
-      : { type: "image/png" }
-  )
-  out.width = 0
-  out.height = 0
-  return blobToDataUrl(blob)
 }
 
 /**
@@ -1015,12 +1031,13 @@ export async function renderBlurredShadowDataUrl(
   transform?: { skewDeg?: number; scaleX?: number; scaleY?: number }
 ): Promise<string | null> {
   const bitmap = await loadImageBitmap(shadowSrc)
+  let out: OffscreenCanvas | null = null
   try {
     const maxDim = quality === "preview" ? 420 : Math.max(bitmap.width, bitmap.height)
     const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height))
     const w = Math.max(32, Math.round(bitmap.width * scale))
     const h = Math.max(32, Math.round(bitmap.height * scale))
-    const out = new OffscreenCanvas(w, h)
+    out = new OffscreenCanvas(w, h)
     const ctx = out.getContext("2d", { willReadFrequently: true })
     if (!ctx) return null
     const blurPx = Math.max(0, ((Math.max(2, blur) - 2) / 1024) * h)
@@ -1047,11 +1064,13 @@ export async function renderBlurredShadowDataUrl(
     const blob = await out.convertToBlob(
       quality === "preview" ? { type: "image/webp", quality: 0.78 } : { type: "image/png" }
     )
-    out.width = 0
-    out.height = 0
     return await blobToDataUrl(blob)
   } finally {
     bitmap.close()
+    if (out) {
+      out.width = 0
+      out.height = 0
+    }
   }
 }
 

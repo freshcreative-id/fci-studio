@@ -6,6 +6,16 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.22",
+    title: "Blob ObjectURL Heap Reduction, Graceful Stop & System Monitor",
+    items: [
+      "Mengurangi UI JS Heap hingga >90% (1464 MB -> ~132 MB) dengan menyimpan gambar history sebagai Blob ObjectURL & IndexedDB native Blob (tetap 100% kompatibel dengan kerjaan versi lama).",
+      "Menambahkan tombol Stop saat Generate & Only Cropping (menyelesaikan 1 foto yang sedang berjalan agar credit tidak terbuang, lalu membatalkan sisa antrean).",
+      "Perbaikan Undo/Redo kanvas tanpa remount/kedip (stabilized key, LRU pre-decode 24 slot, dan decoding=sync).",
+      "Menambahkan monitor RAM, CPU %, App Memory, dan status AI di header, serta transfer binary FormData di /api/upscale dan pembersihan cache shadow.",
+    ],
+  },
+  {
     version: "1.0.21",
     title: "Enterprise Memory, Electron V8 Cap & Lab LUT Optimization",
     items: [

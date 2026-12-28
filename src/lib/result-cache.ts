@@ -6,6 +6,113 @@ const RESULT_ITEM_PREFIX = "result-item:"
 const REFERENCES_KEY = "reference-uploads"
 const CACHE_DB_VERSION = 1
 
+const managedBlobUrls = new Set<string>()
+
+async function urlToBlob(url: string): Promise<Blob | null> {
+  try {
+    const res = await fetch(url)
+    if (!res.ok) return null
+    return await res.blob()
+  } catch {
+    return null
+  }
+}
+
+function registerManagedBlobUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob)
+  managedBlobUrls.add(url)
+  return url
+}
+
+/**
+ * Converts `data:image/...` strings and `Blob` values into lightweight `blob:` Object URLs
+ * so multi-MB images live in Chromium's native Blob store instead of V8 JS heap.
+ */
+export async function compactDataUrlsToBlobUrls<T>(value: T): Promise<T> {
+  if (typeof value === "string") {
+    if (value.startsWith("data:image/")) {
+      const blob = await urlToBlob(value)
+      if (blob) return registerManagedBlobUrl(blob) as unknown as T
+    }
+    return value
+  }
+  if (value instanceof Blob) {
+    return registerManagedBlobUrl(value) as unknown as T
+  }
+  if (Array.isArray(value)) {
+    return (await Promise.all(value.map((item) => compactDataUrlsToBlobUrls(item)))) as unknown as T
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = await compactDataUrlsToBlobUrls(v)
+    }
+    return out as T
+  }
+  return value
+}
+
+async function serializeBlobsForIdb<T>(value: T): Promise<T> {
+  if (typeof value === "string") {
+    if (value.startsWith("blob:") || value.startsWith("data:image/")) {
+      const blob = await urlToBlob(value)
+      if (blob) return blob as unknown as T
+    }
+    return value
+  }
+  if (Array.isArray(value)) {
+    return (await Promise.all(value.map((item) => serializeBlobsForIdb(item)))) as unknown as T
+  }
+  if (value && typeof value === "object" && !(value instanceof Blob)) {
+    const obj = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = await serializeBlobsForIdb(v)
+    }
+    return out as T
+  }
+  return value
+}
+
+function collectBlobUrls(value: unknown, active: Set<string>) {
+  if (typeof value === "string") {
+    if (value.startsWith("blob:")) active.add(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectBlobUrls(item, active)
+    return
+  }
+  if (value && typeof value === "object" && !(value instanceof Blob)) {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectBlobUrls(v, active)
+    }
+  }
+}
+
+/**
+ * Revokes managed `blob:` URLs that are no longer referenced in `root` (e.g. evicted history).
+ */
+export function pruneUnusedManagedBlobUrls(root: unknown): void {
+  if (managedBlobUrls.size === 0) return
+  const active = new Set<string>()
+  collectBlobUrls(root, active)
+  for (const url of managedBlobUrls) {
+    if (!active.has(url)) {
+      URL.revokeObjectURL(url)
+      managedBlobUrls.delete(url)
+    }
+  }
+}
+
+function revokeAllManagedBlobUrls(): void {
+  for (const url of managedBlobUrls) {
+    URL.revokeObjectURL(url)
+  }
+  managedBlobUrls.clear()
+}
+
 type ResultIndex = {
   refIds: string[]
   selectedImageIndex?: number
@@ -77,7 +184,7 @@ export async function readCachedStudioResult<T>(): Promise<T | null> {
           )
           for (const { refId, entry } of entries) {
             if (entry !== undefined) {
-              historyByRefId[refId] = entry
+              historyByRefId[refId] = await compactDataUrlsToBlobUrls(entry)
             }
           }
           finish({
@@ -88,7 +195,7 @@ export async function readCachedStudioResult<T>(): Promise<T | null> {
         }
 
         const legacy = await idbGet<T>(store, LATEST_RESULT_KEY)
-        finish(legacy ?? null)
+        finish(legacy ? await compactDataUrlsToBlobUrls(legacy) : null)
       })
     })
   } catch {
@@ -129,10 +236,11 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
     // Write each photo in its own lightweight transaction so one huge item never blocks others.
     const savedRefIds: string[] = []
     for (const refId of nextRefIds) {
+      const serialized = await serializeBlobsForIdb(historyByRefId[refId])
       const ok = await new Promise<boolean>((resolve) => {
         const tx = db.transaction(CACHE_STORE_NAME, "readwrite")
         const store = tx.objectStore(CACHE_STORE_NAME)
-        store.put(historyByRefId[refId], `${RESULT_ITEM_PREFIX}${refId}`)
+        store.put(serialized, `${RESULT_ITEM_PREFIX}${refId}`)
         tx.oncomplete = () => resolve(true)
         tx.onerror = () => resolve(false)
         tx.onabort = () => resolve(false)
@@ -176,6 +284,7 @@ export async function writeCachedStudioResult<T>(value: T): Promise<void> {
  * Clears all cached studio results from IndexedDB.
  */
 export async function clearCachedStudioResult(): Promise<void> {
+  revokeAllManagedBlobUrls()
   try {
     const db = await openCacheDatabase()
     await new Promise<void>((resolve) => {

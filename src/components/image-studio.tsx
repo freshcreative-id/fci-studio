@@ -28,6 +28,7 @@ import {
   ScissorsIcon,
   SettingsIcon,
   SparklesIcon,
+  SquareIcon,
   Trash2Icon,
   UndoIcon,
   WandSparklesIcon,
@@ -68,6 +69,7 @@ import {
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
 import { LogButton } from "@/components/log-button"
+import { SystemMonitorBadge } from "@/components/system-monitor-badge"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
 import {
   Select,
@@ -99,6 +101,8 @@ import {
 } from "@/lib/i18n"
 import {
   clearCachedStudioResult,
+  compactDataUrlsToBlobUrls,
+  pruneUnusedManagedBlobUrls,
   readCachedReferences,
   readCachedStudioResult,
   writeCachedReferences,
@@ -109,6 +113,7 @@ import { harmonizeSubjectWithBackground, type ForegroundFit } from "@/lib/color-
 import {
   applyHighlightsToCanvas,
   buildHighlightTableValues,
+  clearCastShadowCache,
   compositeLayeredResult,
   DEFAULT_SHADOW_SETTINGS,
   generateSubjectShadowLayer,
@@ -772,25 +777,31 @@ async function isBlankBlackImage(dataUrl: string): Promise<boolean> {
 }
 
 async function upscaleWithBlankGuard(
-  imageDataUrl: string,
+  imageUrl: string,
   scale: 2 | 4
 ): Promise<{ dataUrl?: string; error?: string }> {
+  const inputBlob = await fetch(imageUrl).then((r) => r.blob())
   for (const tile of [128, 64]) {
+    const formData = new FormData()
+    formData.append("image", inputBlob, "input.png")
+    formData.append("scale", String(scale))
+    formData.append("tile", String(tile))
     const res = await fetch("/api/upscale", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ imageDataUrl, scale, tile }),
+      body: formData,
     })
     if (!res.ok) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string }
       return { error: errData.error || "AI enhance skipped." }
     }
-    const upData = (await res.json()) as { dataUrl?: string }
-    if (!upData.dataUrl) continue
-    const blank = await isBlankBlackImage(upData.dataUrl).catch(() => false)
+    const outBlob = await res.blob()
+    if (outBlob.size === 0) continue
+    const objectUrl = URL.createObjectURL(outBlob)
+    const blank = await isBlankBlackImage(objectUrl).catch(() => false)
     if (!blank) {
-      return { dataUrl: upData.dataUrl }
+      return { dataUrl: objectUrl }
     }
+    URL.revokeObjectURL(objectUrl)
   }
   return {
     error: "AI Enhance GPU returned a blank image on this device; kept original background.",
@@ -1162,7 +1173,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const shadowLivePendingRef = useRef<ShadowLiveJob | null>(null)
   const shadowWarmingRef = useRef<string | null>(null)
   const shadowBakeTimerRef = useRef<number | null>(null)
+  const stopRequestedRef = useRef(false)
   const [isGenerating, setIsGenerating] = useState(false)
+  const [isStopping, setIsStopping] = useState(false)
   const [croppingOnly, setCroppingOnly] = useState(false)
   const [isCroppingOnly, setIsCroppingOnly] = useState(false)
   const [progress, setProgress] = useState(0)
@@ -1657,16 +1670,39 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }, [hasLoadedReferencesCache, selectedUploadIds, uploads])
 
   useEffect(() => {
+    if (!activeHistory) return
+    const neighbors = [
+      activeHistory.items[activeHistory.index]?.images?.[0],
+      activeHistory.items[activeHistory.index - 1]?.images?.[0],
+      activeHistory.items[activeHistory.index + 1]?.images?.[0],
+    ]
+    for (const img of neighbors) {
+      if (!img) continue
+      predecodeImageUrl(img.src)
+      predecodeImageUrl(img.backgroundLayerSrc)
+      predecodeImageUrl(img.subjectLayerSrc)
+      predecodeImageUrl(img.shadowLayerSrc)
+      if (img.extraLayers) {
+        for (const extra of img.extraLayers) {
+          predecodeImageUrl(extra.src)
+        }
+      }
+    }
+  }, [activeHistory])
+
+  useEffect(() => {
     if (!hasLoadedResultCache) {
       return
     }
 
     if (Object.keys(historyByRefId).length === 0) {
+      clearCastShadowCache()
       void clearCachedStudioResult()
       return
     }
 
     const timer = window.setTimeout(() => {
+      pruneUnusedManagedBlobUrls(historyByRefId)
       void writeCachedStudioResult({ historyByRefId, selectedImageIndex })
     }, 600)
     return () => window.clearTimeout(timer)
@@ -2117,6 +2153,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setCanvasViewMode((current) => (current === "compare" ? "compare" : "result"))
 
     const total = targets.length
+    stopRequestedRef.current = false
+    setIsStopping(false)
     const continuationUrls = continuesResult
       ? targets.flatMap((t) => (t.uploads[0]?.url ? [t.uploads[0].url] : []))
       : []
@@ -2350,11 +2388,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             setActiveUploadId(generatedUpload.id)
           }
 
+          const compactedResponse = await compactDataUrlsToBlobUrls(singleResponse)
           completedCount += 1
           setHistoryByRefId((current) => {
             const entry = current[resolvedRefKey]
             const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-            const items = [...kept, singleResponse].slice(-5)
+            const items = [...kept, compactedResponse].slice(-5)
             return { ...current, [resolvedRefKey]: { items, index: items.length - 1 } }
           })
           setProgress(stepPct(1))
@@ -2366,7 +2405,21 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       }
 
       for (let idx = 0; idx < targets.length; idx += 1) {
+        if (stopRequestedRef.current) break
         await runTarget(targets[idx], idx)
+        if (stopRequestedRef.current) break
+      }
+
+      if (stopRequestedRef.current) {
+        if (completedCount > 0) {
+          toast.info(`Stopped (${completedCount}/${total} generated kept)`)
+          setStartFresh(false)
+        } else {
+          toast.info("Generation stopped")
+        }
+        setProgress(0)
+        setGenerationStatus("")
+        return
       }
 
       if (completedCount === 0) {
@@ -2412,6 +2465,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setProgress(0)
       setGenerationStatus("")
     } finally {
+      stopRequestedRef.current = false
+      setIsStopping(false)
       toast.dismiss(statusToastId)
       window.clearInterval(progressTimer)
       setIsGenerating(false)
@@ -2439,6 +2494,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
 
     setIsCroppingOnly(true)
+    stopRequestedRef.current = false
+    setIsStopping(false)
     setProgress(8)
     setGenerationStatus(
       pool.length > 1 ? `Cropping 1/${pool.length}...` : "Cropping subject..."
@@ -2450,6 +2507,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let doneCount = 0
     try {
       for (let i = 0; i < pool.length; i += 1) {
+        if (stopRequestedRef.current) break
         const upload = pool[i]
         const label = pool.length > 1 ? `[${i + 1}/${pool.length}] Cropping subject...` : "Cropping subject..."
         setGenerationStatus(label)
@@ -2485,14 +2543,25 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           size: dimStr,
         }
 
+        const compactedCutout = await compactDataUrlsToBlobUrls(cutoutResponse)
         setHistoryByRefId((current) => {
           const entry = current[upload.id]
           const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-          const items = [...kept, cutoutResponse].slice(-5)
+          const items = [...kept, compactedCutout].slice(-5)
           return { ...current, [upload.id]: { items, index: items.length - 1 } }
         })
         doneCount += 1
         setProgress(Math.round(((i + 1) / pool.length) * 100))
+      }
+
+      if (stopRequestedRef.current) {
+        toast.dismiss(statusToastId)
+        toast.info(
+          doneCount > 0 ? `Stopped (${doneCount}/${pool.length} cropped kept)` : "Cropping stopped"
+        )
+        setProgress(0)
+        setGenerationStatus("")
+        return
       }
 
       logAppEvent({
@@ -2520,9 +2589,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setProgress(0)
       setGenerationStatus("")
     } finally {
+      stopRequestedRef.current = false
+      setIsStopping(false)
       toast.dismiss(statusToastId)
       setIsCroppingOnly(false)
     }
+  }
+
+  function handleStopGeneration() {
+    stopRequestedRef.current = true
+    setIsStopping(true)
   }
 
   async function handleSelectAdjustLayer(
@@ -3958,7 +4034,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         shadowOffsetY: settings.offsetY ?? 0,
         subjectOffsetX: subjectOffset.x,
         subjectOffsetY: subjectOffset.y,
-      }).then((nextCompositedSrc) => {
+      }).then(async (nextCompositedSrc) => {
+        const compactedSrc = await compactDataUrlsToBlobUrls(nextCompositedSrc)
         setHistoryByRefId((current) => {
           const entry = current[historyKey]
           if (!entry) return current
@@ -3969,7 +4046,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           const nextImages = [...active.images]
           nextImages[imageIndex] = {
             ...nextImages[imageIndex],
-            src: nextCompositedSrc,
+            src: compactedSrc,
           }
           items[entry.index] = { ...active, images: nextImages }
           return { ...current, [historyKey]: { ...entry, items } }
@@ -4516,10 +4593,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         entry.images.some((image) => image.src === target.image.src)
       )?.[0] ?? activeHistoryKey
 
+    const compactedEdited = await compactDataUrlsToBlobUrls(editedResponse)
     setHistoryByRefId((current) => {
       const entry = current[matchedHistoryKey]
       const kept = entry ? entry.items.slice(0, entry.index + 1) : []
-      const items = [...kept, editedResponse].slice(-5)
+      const items = [...kept, compactedEdited].slice(-5)
       return { ...current, [matchedHistoryKey]: { items, index: items.length - 1 } }
     })
     const targetPosition = displayReferencePreviews.findIndex(
@@ -4596,6 +4674,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             <ChangelogButton />
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
+            <SystemMonitorBadge />
             <UpdateButton />
             <LogButton />
             <Select
@@ -7113,53 +7192,69 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 />
               </div>
             </div>
-            <Button
-              type="submit"
-              size="lg"
-              disabled={
-                isGenerating ||
-                isCroppingOnly ||
-                (croppingOnly && selectedUploads.length === 0 && !activePreviewUpload) ||
-                (selectedUploads.length > 1 && effectiveBatchRequestCount === 0)
-              }
-              className="studio-primary-button h-[52px] w-full justify-center rounded-lg text-base font-semibold tracking-tight"
-            >
-              <span
-                aria-hidden="true"
-                data-icon="inline-start"
-                className="relative grid size-4 place-items-center"
+            <div className="flex items-center gap-2">
+              <Button
+                type="submit"
+                size="lg"
+                disabled={
+                  isGenerating ||
+                  isCroppingOnly ||
+                  (croppingOnly && selectedUploads.length === 0 && !activePreviewUpload) ||
+                  (selectedUploads.length > 1 && effectiveBatchRequestCount === 0)
+                }
+                className="studio-primary-button h-[52px] min-w-0 flex-1 justify-center rounded-lg text-base font-semibold tracking-tight"
               >
-                <LoaderCircleIcon
-                  className={cn(
-                    "absolute transition-opacity",
-                    isGenerating || isCroppingOnly ? "animate-spin opacity-100" : "opacity-0"
+                <span
+                  aria-hidden="true"
+                  data-icon="inline-start"
+                  className="relative grid size-4 place-items-center"
+                >
+                  <LoaderCircleIcon
+                    className={cn(
+                      "absolute transition-opacity",
+                      isGenerating || isCroppingOnly ? "animate-spin opacity-100" : "opacity-0"
+                    )}
+                  />
+                  {croppingOnly ? (
+                    <ScissorsIcon
+                      className={cn("transition-opacity", isCroppingOnly ? "opacity-0" : "opacity-100")}
+                    />
+                  ) : (
+                    <PlayIcon
+                      className={cn("transition-opacity", isGenerating ? "opacity-0" : "opacity-100")}
+                    />
                   )}
-                />
-                {croppingOnly ? (
-                  <ScissorsIcon
-                    className={cn("transition-opacity", isCroppingOnly ? "opacity-0" : "opacity-100")}
-                  />
-                ) : (
-                  <PlayIcon
-                    className={cn("transition-opacity", isGenerating ? "opacity-0" : "opacity-100")}
-                  />
-                )}
-              </span>
-              {croppingOnly
-                ? isCroppingOnly
-                  ? "Cropping..."
-                  : "Only Cropping"
-                : isGenerating
-                  ? text.generating
-                  : continuesFromResult
-                    ? workflow.continueGeneration
-                    : text.generateImages}
-              {batchRequestCount > 1 && (
-                <span className="ml-2 text-xs font-medium opacity-80">
-                  ×{batchRequestCount}
                 </span>
+                {croppingOnly
+                  ? isCroppingOnly
+                    ? "Cropping..."
+                    : "Only Cropping"
+                  : isGenerating
+                    ? text.generating
+                    : continuesFromResult
+                      ? workflow.continueGeneration
+                      : text.generateImages}
+                {batchRequestCount > 1 && (
+                  <span className="ml-2 text-xs font-medium opacity-80">
+                    ×{batchRequestCount}
+                  </span>
+                )}
+              </Button>
+              {(isGenerating || isCroppingOnly) && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="lg"
+                  disabled={isStopping}
+                  onClick={handleStopGeneration}
+                  className="h-[52px] shrink-0 rounded-lg px-4 font-semibold"
+                  title="Finish current photo, then stop remaining queue"
+                >
+                  <SquareIcon className="mr-1.5 size-3.5 fill-current" />
+                  {isStopping ? "Stopping..." : "Stop"}
+                </Button>
               )}
-            </Button>
+            </div>
             {selectedUploads.length > 1 && !skipGeneratedInBatch && batchGeneratedCount > 0 && (
               <p className="text-center text-[11px] leading-snug text-muted-foreground">
                 {startFresh
@@ -7644,7 +7739,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
                       return (
                         <article
-                          key={`${image.src}-${index}`}
+                          key={`result-image-${index}`}
                           className={cn(
                             "group relative flex flex-col transition-colors duration-200",
                             isSingleResult
@@ -8299,6 +8394,55 @@ function Section({
   )
 }
 
+const MAX_PREDECODED_IMAGES = 24
+const predecodedImageCache = new Map<string, HTMLImageElement>()
+
+function predecodeImageUrl(src: string | undefined, onDone?: () => void) {
+  if (!src) return
+  const existing = predecodedImageCache.get(src)
+  if (existing) {
+    predecodedImageCache.delete(src)
+    predecodedImageCache.set(src, existing)
+    onDone?.()
+    return
+  }
+  const img = new window.Image()
+  img.src = src
+  const commit = () => {
+    if (predecodedImageCache.size >= MAX_PREDECODED_IMAGES) {
+      const oldest = predecodedImageCache.keys().next().value
+      if (oldest) predecodedImageCache.delete(oldest)
+    }
+    predecodedImageCache.set(src, img)
+    onDone?.()
+  }
+  if (typeof img.decode === "function") {
+    img.decode().then(commit, commit)
+  } else {
+    img.onload = commit
+    img.onerror = commit
+  }
+}
+
+function useDecodedImageSrc(src: string | undefined): string | undefined {
+  const [decodedSrc, setDecodedSrc] = useState(src)
+
+  useEffect(() => {
+    if (!src || predecodedImageCache.has(src)) return
+    let cancelled = false
+    predecodeImageUrl(src, () => {
+      if (!cancelled) setDecodedSrc(src)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [src])
+
+  if (!src) return undefined
+  if (predecodedImageCache.has(src)) return src
+  return decodedSrc ?? src
+}
+
 const ZoomableImage = memo(function ZoomableImage({
   src,
   alt,
@@ -8357,6 +8501,9 @@ const ZoomableImage = memo(function ZoomableImage({
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const eraserSubjectCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const eraserShadowCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const stableSrc = useDecodedImageSrc(src) ?? src
+  const stableShadowSrc = useDecodedImageSrc(shadowSrc)
+  const stableOverlaySrc = useDecodedImageSrc(overlaySrc)
   const dragStateRef = useRef<{
     pointerId: number
     startX: number
@@ -8524,8 +8671,9 @@ const ZoomableImage = memo(function ZoomableImage({
               <img
                 alt={alt}
                 data-region-id={regionId}
+                decoding="sync"
                 draggable={false}
-                src={src}
+                src={stableSrc}
                 onLoad={(event) => {
                   const img = event.currentTarget
                   if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -8562,12 +8710,13 @@ const ZoomableImage = memo(function ZoomableImage({
                   />
                 </div>
               ) : null}
-              {shadowSrc && !(eraser?.active && eraser.hasShadow && !eraser.editingExtraId) && (
+              {stableShadowSrc && !(eraser?.active && eraser.hasShadow && !eraser.editingExtraId) && (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
                   alt={`${alt} shadow`}
+                  decoding="sync"
                   draggable={false}
-                  src={shadowSrc}
+                  src={stableShadowSrc}
                   style={{
                     zIndex: zIndexFor("shadow"),
                     opacity: shadowOpacity,
@@ -8632,12 +8781,13 @@ const ZoomableImage = memo(function ZoomableImage({
                   className="absolute inset-0 h-full w-full touch-none object-contain"
                 />
               ) : (
-                overlaySrc && (
+                stableOverlaySrc && (
                   /* eslint-disable-next-line @next/next/no-img-element */
                   <img
                     alt={`${alt} subject`}
+                    decoding="sync"
                     draggable={false}
-                    src={overlaySrc}
+                    src={stableOverlaySrc}
                     style={{
                       zIndex: zIndexFor("subject"),
                       filter: overlayFilter,
@@ -8670,6 +8820,7 @@ const ZoomableImage = memo(function ZoomableImage({
                     <img
                       key={l.id}
                       alt={l.name}
+                      decoding="sync"
                       draggable={false}
                       src={l.src}
                       style={{
