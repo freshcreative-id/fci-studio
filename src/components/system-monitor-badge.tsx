@@ -78,8 +78,6 @@ export function SystemMonitorBadge() {
     `CPU Load: ${stats.cpuPct}% (${stats.cpuCores} threads)`,
     `App Server RSS: ${stats.serverRssMb} MB${stats.jsHeapMb !== null ? ` | UI Heap: ${stats.jsHeapMb} MB` : ""}`,
     `Profile: ${stats.tier}`,
-    `AI Cutout Model: ${stats.cutoutLoaded ? `Active (${stats.cutoutMode})` : "Idle (Unloaded)"}`,
-    `Click to refresh`,
   ].join("\n")
 
   return (
@@ -98,10 +96,6 @@ export function SystemMonitorBadge() {
       <span>CPU {stats.cpuPct}%</span>
       <span className="opacity-40">·</span>
       <span>App {appTotalMb}M</span>
-      <span className="opacity-40">·</span>
-      <span className={stats.cutoutLoaded ? "text-amber-400" : "text-emerald-400"}>
-        {stats.cutoutLoaded ? "AI Active" : "AI Idle"}
-      </span>
     </button>
   )
 }

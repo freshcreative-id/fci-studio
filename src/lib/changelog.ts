@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.23",
+    title: "Clean System Monitor Badge",
+    items: [
+      "Merapikan pill & tooltip monitor sistem di header (menghilangkan teks AI Idle/Active dan Click to refresh agar tampilan lebih bersih).",
+    ],
+  },
+  {
     version: "1.0.22",
     title: "Blob ObjectURL Heap Reduction, Graceful Stop & System Monitor",
     items: [
