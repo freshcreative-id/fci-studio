@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.3",
+    title: "Fast Guided Filter + Trimap Edge Refinement (1.5GB Peak Cutout)",
+    items: [
+      "Menambahkan Fast Guided Filter (O(W*H) multi-core Rust) dengan panduan RGB 4K asli + Trimap Edge Gate untuk menajamkan tepi rambut & pakaian dari mask BEN2 1024x1024.",
+      "Meningkatkan Edge Color Decontamination adaptif resolusi (radius 3-6 px di 4K) agar bebas halo/spill tanpa menambah RAM berlebih.",
+    ],
+  },
+  {
     version: "1.1.2",
     title: "Tauri v2 + Rust Native Rewrite (Super Lightweight Engine)",
     items: [
