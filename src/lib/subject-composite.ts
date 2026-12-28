@@ -1,6 +1,12 @@
 import { blobToDataUrl } from "@/lib/utils"
 
-const MAX_CUTOUT_CACHE = 4
+const MAX_CUTOUT_CACHE =
+  typeof navigator !== "undefined" &&
+  "deviceMemory" in navigator &&
+  typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+  ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4
+    ? 1
+    : 4
 
 let cachedCutoutInputSize: Promise<number> | null = null
 

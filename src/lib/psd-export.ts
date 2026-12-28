@@ -104,98 +104,110 @@ export async function exportResultAsPsd({
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
   const hasLayers = Boolean(backgroundLayerSrc && subjectLayerSrc)
-  const subjectCanvas = hasLayers ? await loadImageToCanvas(subjectLayerSrc!) : null
-  const bgCanvas = hasLayers
-    ? await loadImageToCanvas(backgroundLayerSrc!, subjectCanvas!.width, subjectCanvas!.height)
-    : await loadImageToCanvas(src)
-  const { width, height } = bgCanvas
-  const shDx = Math.round((shadowOffsetX / 100) * width)
-  const shDy = Math.round((shadowOffsetY / 100) * height)
-  const fgDx = Math.round((subjectOffsetX / 100) * width)
-  const fgDy = Math.round((subjectOffsetY / 100) * height)
-
-  const originalLayer = originalLayerSrc
-    ? [
-        {
-          name: "Original",
-          canvas: await loadImageToCanvas(originalLayerSrc, width, height),
-        },
-      ]
-    : []
-
-  const extraById = new Map(extraLayers.map((l) => [`extra:${l.id}`, l]))
-  const bottomToTop = resolveLayerOrder(Boolean(shadowLayerSrc), extraLayers, layerOrder).reverse()
+  let subjectCanvas: HTMLCanvasElement | null = null
+  let bgCanvas: HTMLCanvasElement | null = null
   let usedSubjectCanvas = false
-  const orderedLayers = hasLayers
-    ? (
-        await Promise.all(
-          bottomToTop.map(async (id) => {
-            if (id === "background") {
-              return {
-                name: layerNames?.background || "Background",
-                canvas: bgCanvas,
-                hidden: !backgroundEnabled,
-              }
-            }
-            if (id === "shadow" && shadowLayerSrc) {
-              return {
-                name: layerNames?.shadow || "Shadow",
-                canvas: await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy),
-                blendMode: "multiply" as const,
-                opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
-                hidden: !shadowEnabled,
-              }
-            }
-            if (id === "subject") {
-              if (fgDx === 0 && fgDy === 0 && subjectCanvas) {
-                usedSubjectCanvas = true
-                return {
-                  name: layerNames?.subject || "Subject",
-                  canvas: subjectCanvas,
-                  hidden: !subjectEnabled,
-                }
-              }
-              return {
-                name: layerNames?.subject || "Subject",
-                canvas: await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy),
-                hidden: !subjectEnabled,
-              }
-            }
-            if (id.startsWith("extra:")) {
-              const l = extraById.get(id)
-              if (l) {
-                return {
-                  name: l.name,
-                  canvas: await extraLayerToCanvas(l, width, height),
-                  blendMode: l.blendMode,
-                  opacity: Math.max(0, Math.min(1, l.opacity / 100)),
-                  hidden: !l.visible,
-                }
-              }
-            }
-            return null
-          })
-        )
-      ).filter((x): x is NonNullable<typeof x> => x !== null)
-    : []
-
-  const children = hasLayers
-    ? [...originalLayer, ...orderedLayers]
-    : [...originalLayer, { name: "Result", canvas: bgCanvas }]
-
+  const createdCanvases: HTMLCanvasElement[] = []
   let buffer: ArrayBuffer
+
   try {
+    subjectCanvas = hasLayers ? await loadImageToCanvas(subjectLayerSrc!) : null
+    bgCanvas = hasLayers
+      ? await loadImageToCanvas(backgroundLayerSrc!, subjectCanvas!.width, subjectCanvas!.height)
+      : await loadImageToCanvas(src)
+    createdCanvases.push(bgCanvas)
+    const { width, height } = bgCanvas
+    const shDx = Math.round((shadowOffsetX / 100) * width)
+    const shDy = Math.round((shadowOffsetY / 100) * height)
+    const fgDx = Math.round((subjectOffsetX / 100) * width)
+    const fgDy = Math.round((subjectOffsetY / 100) * height)
+
+    const originalLayer = originalLayerSrc
+      ? (() => {
+          return loadImageToCanvas(originalLayerSrc, width, height).then((c) => {
+            createdCanvases.push(c)
+            return [{ name: "Original", canvas: c }]
+          })
+        })()
+      : Promise.resolve([])
+    const resolvedOriginalLayer = await originalLayer
+
+    const extraById = new Map(extraLayers.map((l) => [`extra:${l.id}`, l]))
+    const bottomToTop = resolveLayerOrder(Boolean(shadowLayerSrc), extraLayers, layerOrder).reverse()
+    const orderedLayers: Array<{
+      name: string
+      canvas: HTMLCanvasElement
+      blendMode?: ExtraImageLayer["blendMode"] | "multiply"
+      opacity?: number
+      hidden?: boolean
+    }> = []
+
+    if (hasLayers) {
+      for (const id of bottomToTop) {
+        if (id === "background") {
+          orderedLayers.push({
+            name: layerNames?.background || "Background",
+            canvas: bgCanvas,
+            hidden: !backgroundEnabled,
+          })
+        } else if (id === "shadow" && shadowLayerSrc) {
+          const c = await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy)
+          createdCanvases.push(c)
+          orderedLayers.push({
+            name: layerNames?.shadow || "Shadow",
+            canvas: c,
+            blendMode: "multiply",
+            opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
+            hidden: !shadowEnabled,
+          })
+        } else if (id === "subject") {
+          if (fgDx === 0 && fgDy === 0 && subjectCanvas) {
+            usedSubjectCanvas = true
+            createdCanvases.push(subjectCanvas)
+            orderedLayers.push({
+              name: layerNames?.subject || "Subject",
+              canvas: subjectCanvas,
+              hidden: !subjectEnabled,
+            })
+          } else {
+            const c = await loadImageToCanvas(subjectLayerSrc!, width, height, fgDx, fgDy)
+            createdCanvases.push(c)
+            orderedLayers.push({
+              name: layerNames?.subject || "Subject",
+              canvas: c,
+              hidden: !subjectEnabled,
+            })
+          }
+        } else if (id.startsWith("extra:")) {
+          const l = extraById.get(id)
+          if (l) {
+            const c = await extraLayerToCanvas(l, width, height)
+            createdCanvases.push(c)
+            orderedLayers.push({
+              name: l.name,
+              canvas: c,
+              blendMode: l.blendMode,
+              opacity: Math.max(0, Math.min(1, l.opacity / 100)),
+              hidden: !l.visible,
+            })
+          }
+        }
+      }
+    }
+
+    const children = hasLayers
+      ? [...resolvedOriginalLayer, ...orderedLayers]
+      : [...resolvedOriginalLayer, { name: "Result", canvas: bgCanvas }]
+
     buffer = writePsd({
       width,
       height,
       children,
     })
   } finally {
-    for (const child of children) {
-      if (child.canvas) {
-        child.canvas.width = 0
-        child.canvas.height = 0
-      }
+    for (const c of createdCanvases) {
+      c.width = 0
+      c.height = 0
     }
     if (subjectCanvas && !usedSubjectCanvas) {
       subjectCanvas.width = 0

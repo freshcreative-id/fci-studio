@@ -27,6 +27,21 @@ function linearToSrgb(v: number): number {
   return LINEAR_TO_SRGB_LUT[(v * LINEAR_LUT_MAX + 0.5) | 0]
 }
 
+const LAB_F_LUT_MAX = 4096
+const LAB_F_LUT_RANGE = 1.05
+const LAB_F_LUT_SCALE = LAB_F_LUT_MAX / LAB_F_LUT_RANGE
+const LAB_F_LUT = new Float64Array(LAB_F_LUT_MAX + 1)
+for (let i = 0; i <= LAB_F_LUT_MAX; i += 1) {
+  const t = i / LAB_F_LUT_SCALE
+  LAB_F_LUT[i] = t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116
+}
+
+function labF(t: number): number {
+  if (t <= 0) return 16 / 116
+  if (t >= LAB_F_LUT_RANGE) return Math.cbrt(t)
+  return LAB_F_LUT[(t * LAB_F_LUT_SCALE + 0.5) | 0]
+}
+
 function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const lr = SRGB_TO_LINEAR_LUT[r] ?? 0
   const lg = SRGB_TO_LINEAR_LUT[g] ?? 0
@@ -36,9 +51,9 @@ function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const y = 0.2126729 * lr + 0.7151522 * lg + 0.072175 * lb
   const z = (0.0193339 * lr + 0.119192 * lg + 0.9503041 * lb) / 1.08883
 
-  const fx = x > 0.008856 ? Math.cbrt(x) : 7.787 * x + 16 / 116
-  const fy = y > 0.008856 ? Math.cbrt(y) : 7.787 * y + 16 / 116
-  const fz = z > 0.008856 ? Math.cbrt(z) : 7.787 * z + 16 / 116
+  const fx = labF(x)
+  const fy = labF(y)
+  const fz = labF(z)
 
   return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)]
 }
@@ -494,7 +509,6 @@ export async function harmonizeSubjectWithBackground(
     const scaleL = Math.max(0.9, Math.min(1.14, rawScaleL))
     const alphaBlend = Math.max(0, Math.min(1, strength))
     const chromaRatio = 0.68
-    const invAlphaBlend = 1 - alphaBlend
     const fgMeanL = fgStats.meanL
     const fgMeanA = fgStats.meanA
     const fgMeanB = fgStats.meanB
@@ -502,63 +516,7 @@ export async function harmonizeSubjectWithBackground(
     const deltaA = Math.max(-12, Math.min(12, targetStats.meanA - fgMeanA)) * chromaRatio
     const deltaB = Math.max(-14, Math.min(14, targetStats.meanB - fgMeanB)) * chromaRatio
 
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 5) continue
-      const r0 = data[i]
-      const g0 = data[i + 1]
-      const b0 = data[i + 2]
-
-      const lr0 = SRGB_TO_LINEAR_LUT[r0]
-      const lg0 = SRGB_TO_LINEAR_LUT[g0]
-      const lb0 = SRGB_TO_LINEAR_LUT[b0]
-
-      const x0 = (0.4124564 * lr0 + 0.3575761 * lg0 + 0.1804375 * lb0) / 0.95047
-      const y0 = 0.2126729 * lr0 + 0.7151522 * lg0 + 0.072175 * lb0
-      const z0 = (0.0193339 * lr0 + 0.119192 * lg0 + 0.9503041 * lb0) / 1.08883
-
-      const fx0 = x0 > 0.008856 ? Math.cbrt(x0) : 7.787 * x0 + 16 / 116
-      const fy0 = y0 > 0.008856 ? Math.cbrt(y0) : 7.787 * y0 + 16 / 116
-      const fz0 = z0 > 0.008856 ? Math.cbrt(z0) : 7.787 * z0 + 16 / 116
-
-      const L = 116 * fy0 - 16
-      const a = 500 * (fx0 - fy0)
-      const b = 200 * (fy0 - fz0)
-
-      // Protect deep blacks (L < 10) and pure catchlights (L > 98), while allowing
-      // flash hotspots (L 85..98) to gently absorb scene warmth & tone down when target is darker.
-      const highlightProtect =
-        L > 98
-          ? (100 - L) / 2
-          : L > 85
-            ? deltaL < 0
-              ? Math.max(0.35, (100 - L) / 15)
-              : Math.max(0.15, (100 - L) / 15)
-            : 1
-      const lProtect = L < 10 ? L / 10 : highlightProtect
-      const nL = Math.max(0, Math.min(100, fgMeanL + (L - fgMeanL) * scaleL + deltaL * lProtect))
-      const na = a + deltaA * lProtect
-      const nb = b + deltaB * lProtect
-
-      const fy1 = (nL + 16) / 116
-      const fx1 = na / 500 + fy1
-      const fz1 = fy1 - nb / 200
-
-      const fx3 = fx1 * fx1 * fx1
-      const fy3 = fy1 * fy1 * fy1
-      const fz3 = fz1 * fz1 * fz1
-
-      const x1 = 0.95047 * (fx3 > 0.008856 ? fx3 : (fx1 - 16 / 116) / 7.787)
-      const y1 = fy3 > 0.008856 ? fy3 : (fy1 - 16 / 116) / 7.787
-      const z1 = 1.08883 * (fz3 > 0.008856 ? fz3 : (fz1 - 16 / 116) / 7.787)
-
-      const lr1 = 3.2404542 * x1 - 1.5371385 * y1 - 0.4985314 * z1
-      const lg1 = -0.969266 * x1 + 1.8760108 * y1 + 0.041556 * z1
-      const lb1 = 0.0556434 * x1 - 0.2040259 * y1 + 1.0572252 * z1
-
-      data[i] = (r0 * invAlphaBlend + linearToSrgb(lr1) * alphaBlend + 0.5) | 0
-      data[i + 1] = (g0 * invAlphaBlend + linearToSrgb(lg1) * alphaBlend + 0.5) | 0
-      data[i + 2] = (b0 * invAlphaBlend + linearToSrgb(lb1) * alphaBlend + 0.5) | 0
-    }
+    await applyLabToneTransferAsync(data, fgMeanL, scaleL, deltaL, deltaA, deltaB, alphaBlend)
 
     // Subtle Edge Light-Wrap: softly wrap blurred ambient background light onto
     // semi-transparent / outer edge pixels so the cutout integrates seamlessly.
@@ -800,64 +758,7 @@ export function matchRestoreCanvasTone(
     const srcCtx = sourceCanvas.getContext("2d", { willReadFrequently: true })
     if (!srcCtx) return
     const imgData = srcCtx.getImageData(0, 0, w, h)
-    const data = imgData.data
-
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 5) continue
-      const r0 = data[i]
-      const g0 = data[i + 1]
-      const b0 = data[i + 2]
-
-      const lr0 = SRGB_TO_LINEAR_LUT[r0]
-      const lg0 = SRGB_TO_LINEAR_LUT[g0]
-      const lb0 = SRGB_TO_LINEAR_LUT[b0]
-
-      const x0 = (0.4124564 * lr0 + 0.3575761 * lg0 + 0.1804375 * lb0) / 0.95047
-      const y0 = 0.2126729 * lr0 + 0.7151522 * lg0 + 0.072175 * lb0
-      const z0 = (0.0193339 * lr0 + 0.119192 * lg0 + 0.9503041 * lb0) / 1.08883
-
-      const fx0 = x0 > 0.008856 ? Math.cbrt(x0) : 7.787 * x0 + 16 / 116
-      const fy0 = y0 > 0.008856 ? Math.cbrt(y0) : 7.787 * y0 + 16 / 116
-      const fz0 = z0 > 0.008856 ? Math.cbrt(z0) : 7.787 * z0 + 16 / 116
-
-      const L = 116 * fy0 - 16
-      const a = 500 * (fx0 - fy0)
-      const b = 200 * (fy0 - fz0)
-
-      const highlightProtect =
-        L > 98
-          ? (100 - L) / 2
-          : L > 85
-            ? deltaL < 0
-              ? Math.max(0.35, (100 - L) / 15)
-              : Math.max(0.15, (100 - L) / 15)
-            : 1
-      const lProtect = L < 10 ? L / 10 : highlightProtect
-      const nL = Math.max(0, Math.min(100, meanSL + (L - meanSL) * scaleL + deltaL * lProtect))
-      const na = a + deltaA * lProtect
-      const nb = b + deltaB * lProtect
-
-      const fy1 = (nL + 16) / 116
-      const fx1 = na / 500 + fy1
-      const fz1 = fy1 - nb / 200
-
-      const fx3 = fx1 * fx1 * fx1
-      const fy3 = fy1 * fy1 * fy1
-      const fz3 = fz1 * fz1 * fz1
-
-      const x1 = 0.95047 * (fx3 > 0.008856 ? fx3 : (fx1 - 16 / 116) / 7.787)
-      const y1 = fy3 > 0.008856 ? fy3 : (fy1 - 16 / 116) / 7.787
-      const z1 = 1.08883 * (fz3 > 0.008856 ? fz3 : (fz1 - 16 / 116) / 7.787)
-
-      const lr1 = 3.2404542 * x1 - 1.5371385 * y1 - 0.4985314 * z1
-      const lg1 = -0.969266 * x1 + 1.8760108 * y1 + 0.041556 * z1
-      const lb1 = 0.0556434 * x1 - 0.2040259 * y1 + 1.0572252 * z1
-
-      data[i] = linearToSrgb(lr1)
-      data[i + 1] = linearToSrgb(lg1)
-      data[i + 2] = linearToSrgb(lb1)
-    }
-
+    applyLabToneTransferChunk(imgData.data, 0, imgData.data.length, meanSL, scaleL, deltaL, deltaA, deltaB, 1)
     srcCtx.putImageData(imgData, 0, 0)
   } finally {
     if (sCanvas) {
@@ -868,5 +769,112 @@ export function matchRestoreCanvasTone(
       tCanvas.width = 0
       tCanvas.height = 0
     }
+  }
+}
+
+/**
+ * Applies Lab-space luminance/chroma transfer on a slice `[start, end)` of RGBA pixel data.
+ */
+function applyLabToneTransferChunk(
+  data: Uint8ClampedArray,
+  start: number,
+  end: number,
+  meanL: number,
+  scaleL: number,
+  deltaL: number,
+  deltaA: number,
+  deltaB: number,
+  alphaBlend: number
+): void {
+  const invAlphaBlend = 1 - alphaBlend
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, data.length >>> 2)
+  for (let i = start; i < end; i += 4) {
+    if (u32[i >>> 2] >>> 24 < 5) continue
+    const r0 = data[i]
+    const g0 = data[i + 1]
+    const b0 = data[i + 2]
+
+    const lr0 = SRGB_TO_LINEAR_LUT[r0]
+    const lg0 = SRGB_TO_LINEAR_LUT[g0]
+    const lb0 = SRGB_TO_LINEAR_LUT[b0]
+
+    const x0 = (0.4124564 * lr0 + 0.3575761 * lg0 + 0.1804375 * lb0) / 0.95047
+    const y0 = 0.2126729 * lr0 + 0.7151522 * lg0 + 0.072175 * lb0
+    const z0 = (0.0193339 * lr0 + 0.119192 * lg0 + 0.9503041 * lb0) / 1.08883
+
+    const fx0 = labF(x0)
+    const fy0 = labF(y0)
+    const fz0 = labF(z0)
+
+    const L = 116 * fy0 - 16
+    const a = 500 * (fx0 - fy0)
+    const b = 200 * (fy0 - fz0)
+
+    const highlightProtect =
+      L > 98
+        ? (100 - L) / 2
+        : L > 85
+          ? deltaL < 0
+            ? Math.max(0.35, (100 - L) / 15)
+            : Math.max(0.15, (100 - L) / 15)
+          : 1
+    const lProtect = L < 10 ? L / 10 : highlightProtect
+    const nL = Math.max(0, Math.min(100, meanL + (L - meanL) * scaleL + deltaL * lProtect))
+    const na = a + deltaA * lProtect
+    const nb = b + deltaB * lProtect
+
+    const fy1 = (nL + 16) / 116
+    const fx1 = na / 500 + fy1
+    const fz1 = fy1 - nb / 200
+
+    const fx3 = fx1 * fx1 * fx1
+    const fy3 = fy1 * fy1 * fy1
+    const fz3 = fz1 * fz1 * fz1
+
+    const x1 = 0.95047 * (fx3 > 0.008856 ? fx3 : (fx1 - 16 / 116) / 7.787)
+    const y1 = fy3 > 0.008856 ? fy3 : (fy1 - 16 / 116) / 7.787
+    const z1 = 1.08883 * (fz3 > 0.008856 ? fz3 : (fz1 - 16 / 116) / 7.787)
+
+    const lr1 = 3.2404542 * x1 - 1.5371385 * y1 - 0.4985314 * z1
+    const lg1 = -0.969266 * x1 + 1.8760108 * y1 + 0.041556 * z1
+    const lb1 = 0.0556434 * x1 - 0.2040259 * y1 + 1.0572252 * z1
+
+    if (alphaBlend >= 1) {
+      data[i] = linearToSrgb(lr1)
+      data[i + 1] = linearToSrgb(lg1)
+      data[i + 2] = linearToSrgb(lb1)
+    } else {
+      data[i] = (r0 * invAlphaBlend + linearToSrgb(lr1) * alphaBlend + 0.5) | 0
+      data[i + 1] = (g0 * invAlphaBlend + linearToSrgb(lg1) * alphaBlend + 0.5) | 0
+      data[i + 2] = (b0 * invAlphaBlend + linearToSrgb(lb1) * alphaBlend + 0.5) | 0
+    }
+  }
+}
+
+async function applyLabToneTransferAsync(
+  data: Uint8ClampedArray,
+  meanL: number,
+  scaleL: number,
+  deltaL: number,
+  deltaA: number,
+  deltaB: number,
+  alphaBlend: number
+): Promise<void> {
+  const chunkBytes = data.length > 16_000_000 ? 4_000_000 : data.length
+  for (let start = 0; start < data.length; start += chunkBytes) {
+    if (start > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+    applyLabToneTransferChunk(
+      data,
+      start,
+      Math.min(data.length, start + chunkBytes),
+      meanL,
+      scaleL,
+      deltaL,
+      deltaA,
+      deltaB,
+      alphaBlend
+    )
   }
 }

@@ -199,16 +199,20 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: t(locale, "proxyMaskTooLarge") }, { status: 400 })
       }
 
-      const maskDimensions = readImageDimensions(Buffer.from(await mask.arrayBuffer()), "image/png")
+      const readFileDimensions = async (file: File) => {
+        const headBuf = Buffer.from(await file.slice(0, 65536).arrayBuffer())
+        const headDims = readImageDimensions(headBuf, file.type)
+        if (headDims || file.size <= 65536) return headDims
+        return readImageDimensions(Buffer.from(await file.arrayBuffer()), file.type)
+      }
+
+      const maskDimensions = await readFileDimensions(mask)
 
       if (!maskDimensions) {
         return NextResponse.json({ error: t(locale, "proxyMaskInvalidFormat") }, { status: 400 })
       }
 
-      const sourceDimensions = readImageDimensions(
-        Buffer.from(await images[0].arrayBuffer()),
-        images[0].type
-      )
+      const sourceDimensions = await readFileDimensions(images[0])
 
       if (
         sourceDimensions &&

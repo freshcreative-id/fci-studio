@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic"
 import Image from "next/image"
 import type { DragEvent } from "react"
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   ArrowDownToLineIcon,
   BookmarkPlusIcon,
@@ -1666,7 +1666,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       return
     }
 
-    void writeCachedStudioResult({ historyByRefId, selectedImageIndex })
+    const timer = window.setTimeout(() => {
+      void writeCachedStudioResult({ historyByRefId, selectedImageIndex })
+    }, 600)
+    return () => window.clearTimeout(timer)
   }, [hasLoadedResultCache, historyByRefId, selectedImageIndex])
 
   useEffect(() => {
@@ -3404,8 +3407,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       const res = await fetch(rasterSrc)
       const blob = await res.blob()
       const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" })
+      let canvas: OffscreenCanvas | null = null
       try {
-        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+        canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
         const ctx = canvas.getContext("2d", { willReadFrequently: true })
         if (ctx) {
           ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height)
@@ -3418,6 +3422,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         }
       } finally {
         bitmap.close()
+        if (canvas) {
+          canvas.width = 0
+          canvas.height = 0
+        }
       }
     }
 
@@ -8291,7 +8299,7 @@ function Section({
   )
 }
 
-function ZoomableImage({
+const ZoomableImage = memo(function ZoomableImage({
   src,
   alt,
   zoom,
@@ -8690,4 +8698,4 @@ function ZoomableImage({
       </div>
     </div>
   )
-}
+})

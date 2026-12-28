@@ -3,6 +3,7 @@ const { spawn } = require("node:child_process")
 const { existsSync, readFileSync, rmSync } = require("node:fs")
 const http = require("node:http")
 const net = require("node:net")
+const os = require("node:os")
 const path = require("node:path")
 
 let mainWindow = null
@@ -79,12 +80,16 @@ async function startApp() {
   const port = await getFreePort()
   const baseUrl = `http://127.0.0.1:${port}`
 
+  const totalRamGb = os.totalmem() / (1024 * 1024 * 1024)
+  const nodeHeapMb = totalRamGb <= 5.5 ? 1024 : totalRamGb <= 10.5 ? 1536 : 2048
+
   serverProcess = spawn(process.execPath, [serverEntry], {
     cwd: standaloneDir,
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       NODE_ENV: "production",
+      NODE_OPTIONS: `--max-old-space-size=${nodeHeapMb}`,
       HOSTNAME: "127.0.0.1",
       PORT: String(port),
       FCI_MODELS_DIR: app.isPackaged
@@ -347,6 +352,9 @@ if (!gotLock) {
       mainWindow.focus()
     }
   })
+
+  app.commandLine.appendSwitch("disk-cache-size", String(128 * 1024 * 1024))
+  app.commandLine.appendSwitch("media-cache-size", String(64 * 1024 * 1024))
 
   app.whenReady().then(() => {
     cleanupAppliedPendingUpdate()

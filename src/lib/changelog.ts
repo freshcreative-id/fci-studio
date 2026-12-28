@@ -6,6 +6,15 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.21",
+    title: "Enterprise Memory, Electron V8 Cap & Lab LUT Optimization",
+    items: [
+      "3-tier adaptive RAM/CPU profile (4GB/8GB/16+GB) untuk Electron V8 heap, Chromium disk/media cache, ONNX thread/arena, dan client cutout cache.",
+      "Mengganti 78 juta Math.cbrt() per foto 26MP dengan LAB_F_LUT + Uint32Array alpha skip + chunked async yield agar tone matching jauh lebih ringan & anti-freeze.",
+      "Debounced IndexedDB cache (600ms), memoized ZoomableImage, header-only 64KB image dimension check, serta pembersihan OffscreenCanvas/PSD sequential & cloneStampCanvas.",
+    ],
+  },
+  {
     version: "1.0.20",
     title: "Reliable Cutout Fallback & Low-End Laptop Optimization",
     items: [

@@ -688,6 +688,11 @@ export function useInlineEdgeEraser({
           ref.current = null
         }
       }
+      if (cloneStampCanvas) {
+        cloneStampCanvas.width = 0
+        cloneStampCanvas.height = 0
+        cloneStampCanvas = null
+      }
     }
   }, [open, backgroundSrc, subjectSrc, cutoutOnly, editingExtraId, updateCursorOverlay])
 
@@ -1000,7 +1005,7 @@ export function useInlineEdgeEraser({
       const compCanvas = document.createElement("canvas")
       compCanvas.width = bgBitmap.width
       compCanvas.height = bgBitmap.height
-      const compCtx = compCanvas.getContext("2d", { willReadFrequently: true })
+      const compCtx = compCanvas.getContext("2d")
       if (!compCtx) throw new Error("Canvas context unavailable.")
       compCtx.drawImage(bgBitmap, 0, 0, compCanvas.width, compCanvas.height)
       if (workShadow && origShadowRef.current && shadowEnabled && shadowOpacity > 0) {

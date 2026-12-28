@@ -10,7 +10,10 @@ export const maxDuration = 300
 const MODELS_DIR = process.env.FCI_MODELS_DIR || path.join(process.cwd(), "tools", "birefnet")
 const HR_MATTING_FP16_PATH = path.join(MODELS_DIR, "birefnet-hr-matting-fp16.onnx")
 const SIZE = 2048
-const IDLE_UNLOAD_MS = 60_000
+const TOTAL_RAM_GB = os.totalmem() / (1024 * 1024 * 1024)
+const IS_VERY_LOW_RAM = TOTAL_RAM_GB <= 5.5
+const IS_LOW_RAM = TOTAL_RAM_GB <= 10.5
+const IDLE_UNLOAD_MS = IS_VERY_LOW_RAM ? 2_000 : IS_LOW_RAM ? 45_000 : 90_000
 const MEAN = [0.485, 0.456, 0.406] as const
 const STD = [0.229, 0.224, 0.225] as const
 
@@ -34,7 +37,7 @@ function getState(): CutoutGlobalState {
   if (!globalForCutout.__fciCutoutState) {
     globalForCutout.__fciCutoutState = {
       sessionPromise: null,
-      preferCpu: false,
+      preferCpu: IS_VERY_LOW_RAM,
       queue: Promise.resolve(),
       idleTimer: null,
       bufferSize: 0,
@@ -104,8 +107,7 @@ async function createCpuSession(
   modelPath: string
 ): Promise<{ session: ort.InferenceSession; provider: CutoutProvider }> {
   const cpuCount = Math.max(2, os.cpus().length)
-  const isLowRam = os.totalmem() <= 10 * 1024 * 1024 * 1024
-  const maxThreads = isLowRam ? 4 : 8
+  const maxThreads = IS_VERY_LOW_RAM ? 2 : IS_LOW_RAM ? 4 : 8
   const intraThreads = Math.min(maxThreads, Math.max(2, Math.floor(cpuCount / 2)))
   const session = await ort.InferenceSession.create(modelPath, {
     executionProviders: ["cpu"],
@@ -113,8 +115,8 @@ async function createCpuSession(
     executionMode: "sequential",
     intraOpNumThreads: intraThreads,
     interOpNumThreads: 1,
-    enableCpuMemArena: true,
-    enableMemPattern: true,
+    enableCpuMemArena: !IS_VERY_LOW_RAM,
+    enableMemPattern: !IS_VERY_LOW_RAM,
   })
   return { session, provider: "cpu" }
 }
