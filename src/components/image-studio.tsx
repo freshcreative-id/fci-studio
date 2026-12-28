@@ -1,9 +1,7 @@
 "use client"
 
-import dynamic from "next/dynamic"
-import Image from "next/image"
 import type { DragEvent } from "react"
-import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { FormEvent, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   ArrowDownToLineIcon,
   BookmarkPlusIcon,
@@ -57,9 +55,8 @@ import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import { SlashPromptTextarea } from "@/components/slash-prompt-textarea"
 
-const RegionEditor = dynamic(
-  () => import("@/components/region-editor").then((m) => m.RegionEditor),
-  { ssr: false }
+const RegionEditor = lazy(() =>
+  import("@/components/region-editor").then((m) => ({ default: m.RegionEditor }))
 )
 import {
   EdgeEraserToolbar,
@@ -68,7 +65,7 @@ import {
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
-import { tauriRunUpscale } from "@/lib/tauri-bridge"
+import { isTauriRuntime, tauriProxyOpenAiImages, tauriRunUpscale } from "@/lib/tauri-bridge"
 import { LogButton } from "@/components/log-button"
 import { SystemMonitorBadge } from "@/components/system-monitor-badge"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
@@ -1963,6 +1960,39 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       message: "Sending /api/images request",
       details: reqMeta,
     })
+
+    if (isTauriRuntime()) {
+      const tauriImages: File[] = []
+      if (subjectMaskPair) {
+        tauriImages.push(subjectMaskPair.imageFile)
+      } else {
+        for (const upload of targetUploads) {
+          tauriImages.push(await compressStyleReferenceFile(upload.file, 1536, 0.92))
+        }
+      }
+      for (const style of styleUploads) {
+        tauriImages.push(await compressStyleReferenceFile(style.file, 512))
+      }
+      const tauriRes = await tauriProxyOpenAiImages({
+        apiKey: apiKey.trim(),
+        endpoint: endpoint.trim(),
+        model,
+        prompt: requestPrompt,
+        quality,
+        size,
+        background,
+        outputFormat,
+        imageCount: requestedCount,
+        images: tauriImages,
+        mask: subjectMaskPair?.maskFile ?? null,
+      })
+      if (tauriRes && tauriRes.images.length > 0) {
+        return {
+          endpoint: tauriRes.endpoint,
+          images: tauriRes.images,
+        }
+      }
+    }
 
     const response = await fetch("/api/images", {
       method: "POST",
@@ -4479,37 +4509,60 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let regionSrc: string
 
     try {
-      const formData = new FormData()
+      if (isTauriRuntime()) {
+        const tauriImages: File[] = [session.files.image]
+        if (session.files.scene) tauriImages.push(session.files.scene)
+        for (const refFile of session.files.references) tauriImages.push(refFile)
+        const tauriRes = await tauriProxyOpenAiImages({
+          apiKey: apiKey.trim(),
+          endpoint: endpoint.trim(),
+          model,
+          prompt: session.prompt,
+          quality,
+          size: session.size,
+          background: "auto",
+          outputFormat: "png",
+          imageCount: 1,
+          images: tauriImages,
+          mask: session.files.mask,
+        })
+        if (!tauriRes?.images?.length) {
+          throw new Error(t(locale, "noImageInPayload"))
+        }
+        payload = { endpoint: tauriRes.endpoint, images: tauriRes.images }
+      } else {
+        const formData = new FormData()
 
-      formData.append("apiKey", apiKey.trim())
-      formData.append("background", "auto")
-      formData.append("endpoint", endpoint.trim())
-      formData.append("imageCount", "1")
-      formData.append("locale", locale)
-      formData.append("mask", session.files.mask, session.files.mask.name)
-      formData.append("model", model)
-      formData.append("outputFormat", "png")
-      formData.append("prompt", session.prompt)
-      formData.append("quality", quality)
-      formData.append("size", session.size)
-      formData.append("images", session.files.image, session.files.image.name)
-      if (session.files.scene) {
-        formData.append("images", session.files.scene, session.files.scene.name)
-      }
-      for (const refFile of session.files.references) {
-        formData.append("images", refFile, refFile.name)
-      }
+        formData.append("apiKey", apiKey.trim())
+        formData.append("background", "auto")
+        formData.append("endpoint", endpoint.trim())
+        formData.append("imageCount", "1")
+        formData.append("locale", locale)
+        formData.append("mask", session.files.mask, session.files.mask.name)
+        formData.append("model", model)
+        formData.append("outputFormat", "png")
+        formData.append("prompt", session.prompt)
+        formData.append("quality", quality)
+        formData.append("size", session.size)
+        formData.append("images", session.files.image, session.files.image.name)
+        if (session.files.scene) {
+          formData.append("images", session.files.scene, session.files.scene.name)
+        }
+        for (const refFile of session.files.references) {
+          formData.append("images", refFile, refFile.name)
+        }
 
-      const response = await fetch("/api/images", {
-        method: "POST",
-        body: formData,
-      })
-      payload = (await response.json()) as typeof payload
+        const response = await fetch("/api/images", {
+          method: "POST",
+          body: formData,
+        })
+        payload = (await response.json()) as typeof payload
 
-      if (!response.ok) {
-        throw new Error(
-          payload.error || t(locale, "requestFailedStatus", { status: response.status })
-        )
+        if (!response.ok) {
+          throw new Error(
+            payload.error || t(locale, "requestFailedStatus", { status: response.status })
+          )
+        }
       }
 
       if (!payload.images?.length) {
@@ -4681,8 +4734,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       <header className="studio-header-surface sticky top-0 z-30 border-b backdrop-blur-xl">
         <div className="mx-auto flex w-full max-w-[1840px] items-center justify-between gap-3 px-4 py-3 sm:gap-5 sm:px-6">
           <div className="flex items-center gap-2.5 sm:gap-3">
-            <Image
-              priority
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
               alt="FCI Studio"
               className="h-8 w-8 shrink-0 rounded-md object-contain"
               height={32}
@@ -8064,15 +8117,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             {regionEditorTarget &&
               (effectiveCanvasViewMode === "result" ||
                 effectiveCanvasViewMode === "original") && (
-              <RegionEditor
-                imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
-                imageSelector={'img[data-region-id="region-target"]'}
-                locale={locale}
-                zoom={canvasZoom}
-                onZoomChange={updateCanvasZoom}
-                onApply={handleRegionEdit}
-                onClose={() => setRegionEditorTarget(null)}
-              />
+              <Suspense fallback={null}>
+                <RegionEditor
+                  imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
+                  imageSelector={'img[data-region-id="region-target"]'}
+                  locale={locale}
+                  zoom={canvasZoom}
+                  onZoomChange={updateCanvasZoom}
+                  onApply={handleRegionEdit}
+                  onClose={() => setRegionEditorTarget(null)}
+                />
+              </Suspense>
             )}
           </div>
 
