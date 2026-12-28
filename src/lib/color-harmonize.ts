@@ -516,6 +516,18 @@ export async function harmonizeSubjectWithBackground(
     const deltaA = Math.max(-12, Math.min(12, targetStats.meanA - fgMeanA)) * chromaRatio
     const deltaB = Math.max(-14, Math.min(14, targetStats.meanB - fgMeanB)) * chromaRatio
 
+    const wrapW = Math.min(512, w)
+    const wrapH = Math.max(1, Math.round((h / w) * wrapW))
+    wrapCanvas = new OffscreenCanvas(wrapW, wrapH)
+    const wrapCtx = wrapCanvas.getContext("2d")
+    let bgSample: Uint8ClampedArray | null = null
+    if (wrapCtx) {
+      wrapCtx.filter = "blur(6px)"
+      wrapCtx.drawImage(bgBitmap, 0, 0, wrapW, wrapH)
+      wrapCtx.filter = "none"
+      bgSample = wrapCtx.getImageData(0, 0, wrapW, wrapH).data
+    }
+
     const workerImgData = await runLabTransferInWorker(
       imgData,
       fgMeanL,
@@ -523,43 +535,33 @@ export async function harmonizeSubjectWithBackground(
       deltaL,
       deltaA,
       deltaB,
-      alphaBlend
+      alphaBlend,
+      bgSample ? { data: bgSample, width: wrapW, height: wrapH } : null
     )
     if (workerImgData) {
       imgData = workerImgData
     } else {
       await applyLabToneTransferAsync(imgData.data, fgMeanL, scaleL, deltaL, deltaA, deltaB, alphaBlend)
-    }
-    const data = imgData.data
-
-    // Subtle Edge Light-Wrap: softly wrap blurred ambient background light onto
-    // semi-transparent / outer edge pixels so the cutout integrates seamlessly.
-    const wrapW = Math.min(512, w)
-    const wrapH = Math.max(1, Math.round((h / w) * wrapW))
-    wrapCanvas = new OffscreenCanvas(wrapW, wrapH)
-    const wrapCtx = wrapCanvas.getContext("2d")
-    if (wrapCtx) {
-      wrapCtx.filter = "blur(6px)"
-      wrapCtx.drawImage(bgBitmap, 0, 0, wrapW, wrapH)
-      wrapCtx.filter = "none"
-      const bgSample = wrapCtx.getImageData(0, 0, wrapW, wrapH).data
-      const sxRatio = wrapW / w
-      const syRatio = wrapH / h
-      for (let y = 0; y < h; y += 1) {
-        const by = Math.min(wrapH - 1, (y * syRatio) | 0)
-        const row = y * w
-        const bRow = by * wrapW
-        for (let x = 0; x < w; x += 1) {
-          const idx = (row + x) * 4
-          const a = data[idx + 3]
-          if (a === 0 || a >= 242) continue
-          const bx = Math.min(wrapW - 1, (x * sxRatio) | 0)
-          const bIdx = (bRow + bx) * 4
-          const wrapWeight = ((242 - a) / 242) * 0.24
-          const keep = 1 - wrapWeight
-          data[idx] = (data[idx] * keep + bgSample[bIdx] * wrapWeight + 0.5) | 0
-          data[idx + 1] = (data[idx + 1] * keep + bgSample[bIdx + 1] * wrapWeight + 0.5) | 0
-          data[idx + 2] = (data[idx + 2] * keep + bgSample[bIdx + 2] * wrapWeight + 0.5) | 0
+      const data = imgData.data
+      if (bgSample) {
+        const sxRatio = wrapW / w
+        const syRatio = wrapH / h
+        for (let y = 0; y < h; y += 1) {
+          const by = Math.min(wrapH - 1, (y * syRatio) | 0)
+          const row = y * w
+          const bRow = by * wrapW
+          for (let x = 0; x < w; x += 1) {
+            const idx = (row + x) * 4
+            const a = data[idx + 3]
+            if (a === 0 || a >= 242) continue
+            const bx = Math.min(wrapW - 1, (x * sxRatio) | 0)
+            const bIdx = (bRow + bx) * 4
+            const wrapWeight = ((242 - a) / 242) * 0.24
+            const keep = 1 - wrapWeight
+            data[idx] = (data[idx] * keep + bgSample[bIdx] * wrapWeight + 0.5) | 0
+            data[idx + 1] = (data[idx + 1] * keep + bgSample[bIdx + 1] * wrapWeight + 0.5) | 0
+            data[idx + 2] = (data[idx + 2] * keep + bgSample[bIdx + 2] * wrapWeight + 0.5) | 0
+          }
         }
       }
     }

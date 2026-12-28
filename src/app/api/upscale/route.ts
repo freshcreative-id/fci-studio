@@ -33,6 +33,13 @@ function runUpscaleWithIdleWatchdog(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(exePath, args, { windowsHide: true })
+    if (child.pid) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL)
+      } catch {
+        // ignore priority adjustment failures
+      }
+    }
     let outputTail = ""
     let settled = false
     let idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -158,7 +165,8 @@ export async function POST(request: Request) {
 
     tempDir = await mkdtemp(path.join(os.tmpdir(), "fci-upscayl-"))
     const inputPath = path.join(tempDir, "input.png")
-    const outputPath = path.join(tempDir, "output.png")
+    const outFormat = wantsBinary ? "jpg" : "png"
+    const outputPath = path.join(tempDir, `output.${outFormat}`)
 
     await writeFile(inputPath, inputBuffer)
 
@@ -190,7 +198,7 @@ export async function POST(request: Request) {
         "-t",
         tile,
         "-f",
-        "png",
+        outFormat,
       ])
     )
 
@@ -199,7 +207,7 @@ export async function POST(request: Request) {
       return new NextResponse(new Uint8Array(outBuffer), {
         status: 200,
         headers: {
-          "Content-Type": "image/png",
+          "Content-Type": "image/jpeg",
           "Cache-Control": "no-store",
         },
       })

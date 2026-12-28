@@ -130,6 +130,30 @@ function runLabTransfer(data, meanL, scaleL, deltaL, deltaA, deltaB, alphaBlend)
   }
 }
 
+function runEdgeLightWrap(data, w, h, bgSample, wrapW, wrapH) {
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, w * h);
+  const sxRatio = wrapW / w;
+  const syRatio = wrapH / h;
+  for (let y = 0; y < h; y += 1) {
+    const by = Math.min(wrapH - 1, (y * syRatio) | 0);
+    const row = y * w;
+    const bRow = by * wrapW;
+    for (let x = 0; x < w; x += 1) {
+      const p = row + x;
+      const a = u32[p] >>> 24;
+      if (a === 0 || a >= 242) continue;
+      const bx = Math.min(wrapW - 1, (x * sxRatio) | 0);
+      const bIdx = (bRow + bx) * 4;
+      const idx = p * 4;
+      const wrapWeight = ((242 - a) / 242) * 0.24;
+      const keep = 1 - wrapWeight;
+      data[idx] = (data[idx] * keep + bgSample[bIdx] * wrapWeight + 0.5) | 0;
+      data[idx + 1] = (data[idx + 1] * keep + bgSample[bIdx + 1] * wrapWeight + 0.5) | 0;
+      data[idx + 2] = (data[idx + 2] * keep + bgSample[bIdx + 2] * wrapWeight + 0.5) | 0;
+    }
+  }
+}
+
 self.onmessage = (event) => {
   const msg = event.data;
   try {
@@ -138,6 +162,10 @@ self.onmessage = (event) => {
       runDecontaminate(data, msg.width, msg.height);
     } else if (msg.type === "labTransfer") {
       runLabTransfer(data, msg.meanL, msg.scaleL, msg.deltaL, msg.deltaA, msg.deltaB, msg.alphaBlend);
+      if (msg.wrapBuffer) {
+        const bgSample = new Uint8ClampedArray(msg.wrapBuffer);
+        runEdgeLightWrap(data, msg.width, msg.height, bgSample, msg.wrapW, msg.wrapH);
+      }
     }
     self.postMessage({ id: msg.id, buffer: data.buffer }, [data.buffer]);
   } catch (err) {
@@ -205,7 +233,8 @@ function getPixelWorker(): Worker | null {
 
 function runWorkerBufferTask(
   payload: Record<string, unknown>,
-  buffer: ArrayBuffer
+  buffer: ArrayBuffer,
+  extraTransfer: Transferable[] = []
 ): Promise<ArrayBuffer | null> {
   const worker = getPixelWorker()
   if (!worker) return Promise.resolve(null)
@@ -217,7 +246,7 @@ function runWorkerBufferTask(
       reject: () => resolve(null),
     })
     try {
-      worker.postMessage({ ...payload, id, buffer }, [buffer])
+      worker.postMessage({ ...payload, id, buffer }, [buffer, ...extraTransfer])
     } catch {
       pending.delete(id)
       resolve(null)
@@ -240,7 +269,7 @@ export async function runDecontaminateInWorker(
 }
 
 /**
- * Runs Lab-space tone transfer in a background Web Worker, returning an updated ImageData.
+ * Runs Lab-space tone transfer (+ optional edge light-wrap) in a background Web Worker.
  */
 export async function runLabTransferInWorker(
   imgData: ImageData,
@@ -249,11 +278,27 @@ export async function runLabTransferInWorker(
   deltaL: number,
   deltaA: number,
   deltaB: number,
-  alphaBlend: number
+  alphaBlend: number,
+  wrapSample?: { data: Uint8ClampedArray; width: number; height: number } | null
 ): Promise<ImageData | null> {
+  const wrapBuffer = wrapSample ? wrapSample.data.buffer : undefined
   const outBuf = await runWorkerBufferTask(
-    { type: "labTransfer", meanL, scaleL, deltaL, deltaA, deltaB, alphaBlend },
-    imgData.data.buffer
+    {
+      type: "labTransfer",
+      width: imgData.width,
+      height: imgData.height,
+      meanL,
+      scaleL,
+      deltaL,
+      deltaA,
+      deltaB,
+      alphaBlend,
+      wrapBuffer,
+      wrapW: wrapSample?.width ?? 0,
+      wrapH: wrapSample?.height ?? 0,
+    },
+    imgData.data.buffer,
+    wrapBuffer ? [wrapBuffer] : []
   )
   if (!outBuf) return null
   return new ImageData(new Uint8ClampedArray(outBuf), imgData.width, imgData.height)

@@ -103,6 +103,14 @@ async function startApp() {
     windowsHide: true,
   })
 
+  if (serverProcess.pid) {
+    try {
+      os.setPriority(serverProcess.pid, os.constants.priority.PRIORITY_BELOW_NORMAL)
+    } catch {
+      // ignore priority adjustment failures
+    }
+  }
+
   let stderrLog = ""
   serverProcess.stderr?.on("data", (chunk) => {
     stderrLog = (stderrLog + chunk.toString()).slice(-2000)

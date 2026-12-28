@@ -1101,7 +1101,7 @@ export async function generateSubjectShadowLayer(
     const w = fgBitmap.width
     const h = fgBitmap.height
 
-    const maxSide = 768
+    const maxSide = 640
     const scale = Math.min(1, maxSide / Math.max(w, h))
     const sw = Math.max(64, Math.round(w * scale))
     const sh = Math.max(64, Math.round(h * scale))

@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.0.27",
+    title: "Faster Upscale/Matching/Shadow & Smooth Multitasking",
+    items: [
+      "Upscale kini memakai output JPG (-f jpg) untuk mempercepat I/O & decode 3-5x, edgeLightWrap dipindah ke Web Worker bersama Lab transfer, dan resolusi kerja Shadow dipercepat (640px).",
+      "Menurunkan OS process priority server AI & upscayl-bin ke BELOW_NORMAL agar multitasking (Chrome, Photoshop, dll) tetap mulus saat batch berjalan.",
+    ],
+  },
+  {
     version: "1.0.26",
     title: "Off-Main-Thread Web Worker for 26MP Pixel Processing",
     items: [
