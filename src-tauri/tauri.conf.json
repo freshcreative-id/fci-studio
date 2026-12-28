@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FCI Studio",
+  "version": "1.1.2",
+  "identifier": "id.freshcreative.fcistudio",
+  "build": {
+    "beforeDevCommand": "pnpm run dev:vite",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "pnpm run build:vite",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "FCI Studio",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 700,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "../public/fci-logo.png"
+    ],
+    "resources": {
+      "../tools/birefnet/ben2-fp16.onnx": "models/ben2-fp16.onnx",
+      "../tools/upscayl-ncnn/models/*": "upscayl-ncnn/models/",
+      "../tools/upscayl-ncnn/upscayl-bin-20251207-174704-windows/upscayl-bin.exe": "upscayl-ncnn/upscayl-bin.exe"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

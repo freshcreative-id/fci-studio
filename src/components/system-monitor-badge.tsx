@@ -2,6 +2,7 @@
 
 import { ActivityIcon } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
+import { tauriGetSystemStats } from "@/lib/tauri-bridge"
 
 interface SystemStats {
   totalGb: number
@@ -31,6 +32,17 @@ export function SystemMonitorBadge() {
   const refresh = useCallback(async () => {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return
     try {
+      const native = await tauriGetSystemStats()
+      if (native) {
+        setStats({
+          ...native,
+          serverRssMb: native.appRssMb,
+          cutoutLoaded: false,
+          cutoutMode: "Rust",
+          jsHeapMb: readJsHeapMb(),
+        })
+        return
+      }
       const res = await fetch("/api/system-stats", { cache: "no-store" })
       if (!res.ok) return
       const data = (await res.json()) as Omit<SystemStats, "jsHeapMb">

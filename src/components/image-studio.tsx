@@ -1,9 +1,7 @@
 "use client"
 
-import dynamic from "next/dynamic"
-import Image from "next/image"
 import type { DragEvent } from "react"
-import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { FormEvent, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   ArrowDownToLineIcon,
   BookmarkPlusIcon,
@@ -57,9 +55,8 @@ import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import { SlashPromptTextarea } from "@/components/slash-prompt-textarea"
 
-const RegionEditor = dynamic(
-  () => import("@/components/region-editor").then((m) => m.RegionEditor),
-  { ssr: false }
+const RegionEditor = lazy(() =>
+  import("@/components/region-editor").then((m) => ({ default: m.RegionEditor }))
 )
 import {
   EdgeEraserToolbar,
@@ -68,6 +65,7 @@ import {
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
+import { isTauriRuntime, tauriProxyOpenAiImages, tauriRunUpscale } from "@/lib/tauri-bridge"
 import { LogButton } from "@/components/log-button"
 import { SystemMonitorBadge } from "@/components/system-monitor-badge"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
@@ -781,6 +779,7 @@ async function upscaleWithBlankGuard(
   scale: 2 | 4
 ): Promise<{ dataUrl?: string; error?: string }> {
   const inputBlob = await fetch(imageUrl).then((r) => r.blob())
+  const inputBytes = new Uint8Array(await inputBlob.arrayBuffer())
   const isLowMemDevice =
     typeof navigator !== "undefined" &&
     "deviceMemory" in navigator &&
@@ -790,20 +789,38 @@ async function upscaleWithBlankGuard(
   let lastError = "AI enhance skipped."
 
   for (const tile of tiles) {
-    const formData = new FormData()
-    formData.append("image", inputBlob, "input.png")
-    formData.append("scale", String(scale))
-    formData.append("tile", String(tile))
-    const res = await fetch("/api/upscale", {
-      method: "POST",
-      body: formData,
-    })
-    if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string }
-      lastError = errData.error || lastError
+    let outBlob: Blob | null = null
+    try {
+      const tauriOut = await tauriRunUpscale(inputBytes, scale, tile)
+      if (tauriOut) {
+        outBlob = new Blob([tauriOut.buffer as ArrayBuffer], { type: "image/jpeg" })
+      }
+    } catch (err) {
+      lastError =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string" && err.trim()
+            ? err
+            : lastError
       continue
     }
-    const outBlob = await res.blob()
+
+    if (!outBlob) {
+      const formData = new FormData()
+      formData.append("image", inputBlob, "input.png")
+      formData.append("scale", String(scale))
+      formData.append("tile", String(tile))
+      const res = await fetch("/api/upscale", {
+        method: "POST",
+        body: formData,
+      })
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string }
+        lastError = errData.error || lastError
+        continue
+      }
+      outBlob = await res.blob()
+    }
     if (outBlob.size === 0) continue
     const objectUrl = URL.createObjectURL(outBlob)
     const blank = await isBlankBlackImage(objectUrl).catch(() => false)
@@ -1949,6 +1966,47 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       details: reqMeta,
     })
 
+    if (isTauriRuntime()) {
+      const tauriImages: File[] = []
+      if (subjectMaskPair) {
+        tauriImages.push(subjectMaskPair.imageFile)
+      } else {
+        for (const upload of targetUploads) {
+          tauriImages.push(await compressStyleReferenceFile(upload.file, 1536, 0.92))
+        }
+      }
+      for (const style of styleUploads) {
+        tauriImages.push(await compressStyleReferenceFile(style.file, 512))
+      }
+      const tauriPrompt =
+        preserveOriginalSubject && tauriImages.length > 0
+          ? "CAMERA & GEOMETRY LOCK: Keep Image 1's exact camera angle, framing, zoom level, horizon line, and structural stair/floor/wall positions aligned (do NOT zoom, crop, tilt, or shift the steps).\n\n" +
+            `USER EDIT INSTRUCTION (APPLY VISIBLY TO THE SCENE): ${requestPrompt}\n` +
+            "Make sure any requested props, decor, lighting, and atmosphere changes are clearly and tastefully added into the open space without blocking where the subject sits/stands.\n\n" +
+            "CLEAN EMPTY PLATE (BACKGROUND ONLY): COMPLETELY REMOVE all people from Image 1 and seamlessly reconstruct the empty wall, stairs, floor, and background behind where they stood. Output an empty scene with ZERO people, ZERO body parts, ZERO clothing/shoes, and ZERO person shadows."
+          : requestPrompt
+      const tauriRes = await tauriProxyOpenAiImages({
+        apiKey: apiKey.trim(),
+        endpoint: endpoint.trim(),
+        model,
+        prompt: tauriPrompt,
+        quality,
+        size,
+        background,
+        outputFormat,
+        imageCount: requestedCount,
+        images: tauriImages,
+        mask: subjectMaskPair?.maskFile ?? null,
+      })
+      if (tauriRes && tauriRes.images.length > 0) {
+        return {
+          endpoint: tauriRes.endpoint,
+          images: tauriRes.images,
+          usage: tauriRes.usage as ImageUsage | undefined,
+        }
+      }
+    }
+
     const response = await fetch("/api/images", {
       method: "POST",
       body: formData,
@@ -2676,12 +2734,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       )
       const nextItem: StudioResponse = {
         ...active,
-        generation: active.generation + 1,
         images: nextImages,
       }
-      const kept = entry.items.slice(0, entry.index + 1)
-      const items = [...kept, nextItem].slice(-12)
-      return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+      const items = [...entry.items]
+      items[entry.index] = nextItem
+      return { ...current, [activeHistoryKey]: { ...entry, items } }
     })
   }
 
@@ -4235,7 +4292,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       setHistoryByRefId((current) => {
         const entry = current[activeHistoryKey]
         if (!entry) return current
-        const active = entry.items[entry.index]
+        const items = [...entry.items]
+        const active = items[entry.index]
         if (!active || !active.images[selectedImageIndex]) return current
         const nextImages = [...active.images]
         nextImages[selectedImageIndex] = {
@@ -4243,14 +4301,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           shadowLayerSrc: nextShadowSrc,
           shadowSettings: nextSettings,
         }
-        const nextItem: StudioResponse = {
-          ...active,
-          generation: active.generation + 1,
-          images: nextImages,
-        }
-        const kept = entry.items.slice(0, entry.index + 1)
-        const items = [...kept, nextItem].slice(-12)
-        return { ...current, [activeHistoryKey]: { items, index: items.length - 1 } }
+        items[entry.index] = { ...active, images: nextImages }
+        return { ...current, [activeHistoryKey]: { ...entry, items } }
       })
       if (nextShadowSrc) {
         scheduleQuietShadowBake(
@@ -4464,37 +4516,60 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let regionSrc: string
 
     try {
-      const formData = new FormData()
+      if (isTauriRuntime()) {
+        const tauriImages: File[] = [session.files.image]
+        if (session.files.scene) tauriImages.push(session.files.scene)
+        for (const refFile of session.files.references) tauriImages.push(refFile)
+        const tauriRes = await tauriProxyOpenAiImages({
+          apiKey: apiKey.trim(),
+          endpoint: endpoint.trim(),
+          model,
+          prompt: session.prompt,
+          quality,
+          size: session.size,
+          background: "auto",
+          outputFormat: "png",
+          imageCount: 1,
+          images: tauriImages,
+          mask: session.files.mask,
+        })
+        if (!tauriRes?.images?.length) {
+          throw new Error(t(locale, "noImageInPayload"))
+        }
+        payload = { endpoint: tauriRes.endpoint, images: tauriRes.images }
+      } else {
+        const formData = new FormData()
 
-      formData.append("apiKey", apiKey.trim())
-      formData.append("background", "auto")
-      formData.append("endpoint", endpoint.trim())
-      formData.append("imageCount", "1")
-      formData.append("locale", locale)
-      formData.append("mask", session.files.mask, session.files.mask.name)
-      formData.append("model", model)
-      formData.append("outputFormat", "png")
-      formData.append("prompt", session.prompt)
-      formData.append("quality", quality)
-      formData.append("size", session.size)
-      formData.append("images", session.files.image, session.files.image.name)
-      if (session.files.scene) {
-        formData.append("images", session.files.scene, session.files.scene.name)
-      }
-      for (const refFile of session.files.references) {
-        formData.append("images", refFile, refFile.name)
-      }
+        formData.append("apiKey", apiKey.trim())
+        formData.append("background", "auto")
+        formData.append("endpoint", endpoint.trim())
+        formData.append("imageCount", "1")
+        formData.append("locale", locale)
+        formData.append("mask", session.files.mask, session.files.mask.name)
+        formData.append("model", model)
+        formData.append("outputFormat", "png")
+        formData.append("prompt", session.prompt)
+        formData.append("quality", quality)
+        formData.append("size", session.size)
+        formData.append("images", session.files.image, session.files.image.name)
+        if (session.files.scene) {
+          formData.append("images", session.files.scene, session.files.scene.name)
+        }
+        for (const refFile of session.files.references) {
+          formData.append("images", refFile, refFile.name)
+        }
 
-      const response = await fetch("/api/images", {
-        method: "POST",
-        body: formData,
-      })
-      payload = (await response.json()) as typeof payload
+        const response = await fetch("/api/images", {
+          method: "POST",
+          body: formData,
+        })
+        payload = (await response.json()) as typeof payload
 
-      if (!response.ok) {
-        throw new Error(
-          payload.error || t(locale, "requestFailedStatus", { status: response.status })
-        )
+        if (!response.ok) {
+          throw new Error(
+            payload.error || t(locale, "requestFailedStatus", { status: response.status })
+          )
+        }
       }
 
       if (!payload.images?.length) {
@@ -4666,8 +4741,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       <header className="studio-header-surface sticky top-0 z-30 border-b backdrop-blur-xl">
         <div className="mx-auto flex w-full max-w-[1840px] items-center justify-between gap-3 px-4 py-3 sm:gap-5 sm:px-6">
           <div className="flex items-center gap-2.5 sm:gap-3">
-            <Image
-              priority
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
               alt="FCI Studio"
               className="h-8 w-8 shrink-0 rounded-md object-contain"
               height={32}
@@ -7459,10 +7534,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               <div className="flex min-h-0 flex-1 items-center justify-center">
                 <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
               </div>
-            ) : isGenerating ? (
-              <div className="flex min-h-0 flex-1 items-center justify-center">
-                <LoaderCircleIcon className="size-6 animate-spin text-muted-foreground/60" />
-              </div>
             ) : effectiveCanvasViewMode === "original" && displayReferencePreviews.length > 0 ? (
               <section className="flex min-h-0 flex-1 flex-col gap-3">
                 <div
@@ -8049,15 +8120,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             {regionEditorTarget &&
               (effectiveCanvasViewMode === "result" ||
                 effectiveCanvasViewMode === "original") && (
-              <RegionEditor
-                imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
-                imageSelector={'img[data-region-id="region-target"]'}
-                locale={locale}
-                zoom={canvasZoom}
-                onZoomChange={updateCanvasZoom}
-                onApply={handleRegionEdit}
-                onClose={() => setRegionEditorTarget(null)}
-              />
+              <Suspense fallback={null}>
+                <RegionEditor
+                  imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
+                  imageSelector={'img[data-region-id="region-target"]'}
+                  locale={locale}
+                  zoom={canvasZoom}
+                  onZoomChange={updateCanvasZoom}
+                  onApply={handleRegionEdit}
+                  onClose={() => setRegionEditorTarget(null)}
+                />
+              </Suspense>
             )}
           </div>
 

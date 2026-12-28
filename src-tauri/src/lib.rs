@@ -1,0 +1,232 @@
+mod ai;
+mod imaging;
+mod system;
+mod updater;
+
+use ai::cutout::CutoutEngine;
+use ai::openai::{send_openai_image_request, OpenAiImagePayload, OpenAiImageResult};
+use ai::upscale::UpscaleEngine;
+use std::path::PathBuf;
+use std::sync::Arc;
+use system::{SystemMonitorState, SystemStats};
+use tauri::{
+    ipc::{InvokeBody, Request, Response},
+    AppHandle, Manager, State,
+};
+use updater::{UpdaterManager, UpdaterState};
+
+fn header_str<'a>(req: &'a Request<'_>, key: &str) -> Result<&'a str, String> {
+    req.headers()
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| format!("Missing header: {}", key))
+}
+
+fn raw_body_bytes(req: &Request<'_>) -> Result<Vec<u8>, String> {
+    match req.body() {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        _ => Err("Expected raw binary payload".to_string()),
+    }
+}
+
+struct AppState {
+    monitor: SystemMonitorState,
+    cutout: Arc<CutoutEngine>,
+    upscale: Arc<UpscaleEngine>,
+    updater: UpdaterManager,
+}
+
+#[tauri::command]
+async fn updater_get_state(state: State<'_, AppState>) -> Result<UpdaterState, String> {
+    Ok(state.updater.get_state().await)
+}
+
+#[tauri::command]
+async fn updater_check(state: State<'_, AppState>, current_version: String) -> Result<UpdaterState, String> {
+    Ok(state.updater.check(&current_version).await)
+}
+
+#[tauri::command]
+async fn updater_download(state: State<'_, AppState>) -> Result<UpdaterState, String> {
+    Ok(state.updater.download().await)
+}
+
+#[tauri::command]
+async fn updater_install(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.updater.install().await?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_system_stats(state: State<'_, AppState>) -> Result<SystemStats, String> {
+    Ok(state.monitor.snapshot().await)
+}
+
+#[tauri::command]
+async fn decontaminate_rgba(request: Request<'_>) -> Result<Response, String> {
+    let width: usize = header_str(&request, "x-width")?.parse().map_err(|_| "Invalid x-width".to_string())?;
+    let height: usize = header_str(&request, "x-height")?.parse().map_err(|_| "Invalid x-height".to_string())?;
+    let mut buf = raw_body_bytes(&request)?;
+    let out = tokio::task::spawn_blocking(move || {
+        imaging::decontaminate::decontaminate_edges_rgba(&mut buf, width, height);
+        buf
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Response::new(out))
+}
+
+#[tauri::command]
+async fn harmonize_rgba(request: Request<'_>) -> Result<Response, String> {
+    let width: usize = header_str(&request, "x-width")?.parse().map_err(|_| "Invalid x-width".to_string())?;
+    let height: usize = header_str(&request, "x-height")?.parse().map_err(|_| "Invalid x-height".to_string())?;
+    let mean_l: f64 = header_str(&request, "x-mean-l")?.parse().map_err(|_| "Invalid x-mean-l".to_string())?;
+    let scale_l: f64 = header_str(&request, "x-scale-l")?.parse().map_err(|_| "Invalid x-scale-l".to_string())?;
+    let delta_l: f64 = header_str(&request, "x-delta-l")?.parse().map_err(|_| "Invalid x-delta-l".to_string())?;
+    let delta_a: f64 = header_str(&request, "x-delta-a")?.parse().map_err(|_| "Invalid x-delta-a".to_string())?;
+    let delta_b: f64 = header_str(&request, "x-delta-b")?.parse().map_err(|_| "Invalid x-delta-b".to_string())?;
+    let alpha_blend: f64 = header_str(&request, "x-alpha-blend")?.parse().map_err(|_| "Invalid x-alpha-blend".to_string())?;
+    let wrap_w: usize = header_str(&request, "x-wrap-w").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let wrap_h: usize = header_str(&request, "x-wrap-h").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    let mut combined = raw_body_bytes(&request)?;
+    let main_len = width.saturating_mul(height).saturating_mul(4);
+    if combined.len() < main_len {
+        return Err("RGBA buffer smaller than width*height*4".to_string());
+    }
+    let wrap_bytes = combined.split_off(main_len);
+
+    let out = tokio::task::spawn_blocking(move || {
+        let wrap = if wrap_w > 0 && wrap_h > 0 && wrap_bytes.len() >= wrap_w * wrap_h * 4 {
+            Some((wrap_bytes.as_slice(), wrap_w, wrap_h))
+        } else {
+            None
+        };
+        imaging::harmonize::apply_lab_harmonize_rgba(
+            &mut combined,
+            width,
+            height,
+            mean_l,
+            scale_l,
+            delta_l,
+            delta_a,
+            delta_b,
+            alpha_blend,
+            wrap,
+        );
+        combined
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Response::new(out))
+}
+
+#[tauri::command]
+async fn run_cutout(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
+    let rgb = raw_body_bytes(&request)?;
+    let mask = state.cutout.infer_mask(&rgb).await?;
+    Ok(Response::new(mask))
+}
+
+#[tauri::command]
+async fn run_upscale(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
+    let scale: u8 = header_str(&request, "x-scale")?.parse().map_err(|_| "Invalid x-scale".to_string())?;
+    let tile: u16 = header_str(&request, "x-tile")?.parse().map_err(|_| "Invalid x-tile".to_string())?;
+    let image = raw_body_bytes(&request)?;
+    let out = state.upscale.run_upscale(&image, scale, tile).await?;
+    Ok(Response::new(out))
+}
+
+#[tauri::command]
+async fn proxy_openai_images(payload: OpenAiImagePayload) -> Result<OpenAiImageResult, String> {
+    send_openai_image_request(payload).await
+}
+
+fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>) {
+    let res_dir = app.path().resource_dir().ok();
+    let dev_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from);
+
+    let model_path = res_dir
+        .as_ref()
+        .map(|d| d.join("models").join("ben2-fp16.onnx"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            dev_root
+                .as_ref()
+                .map(|d| d.join("tools").join("birefnet").join("ben2-fp16.onnx"))
+                .filter(|p| p.exists())
+        });
+
+    let upscayl_dir = res_dir
+        .as_ref()
+        .map(|d| d.join("upscayl-ncnn"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            dev_root
+                .as_ref()
+                .map(|d| d.join("tools").join("upscayl-ncnn"))
+                .filter(|p| p.exists())
+        });
+
+    (model_path, upscayl_dir)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let monitor = SystemMonitorState::new();
+    let (total_gb, cpu_cores) = monitor.hardware_info();
+    let cutout = Arc::new(CutoutEngine::new(total_gb, cpu_cores, None));
+    let upscale = Arc::new(UpscaleEngine::new(None));
+
+    let cutout_bg = Arc::clone(&cutout);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_shell::init())
+        .manage(AppState {
+            monitor,
+            cutout,
+            upscale,
+            updater: UpdaterManager::new(),
+        })
+        .setup(move |app| {
+            let (model_path, upscayl_dir) = resolve_resource_paths(app);
+            let state = app.state::<AppState>();
+            if let Some(mp) = model_path {
+                state.cutout.set_model_path(mp);
+            }
+            if let Some(ud) = upscayl_dir {
+                let up = Arc::clone(&state.upscale);
+                tauri::async_runtime::spawn(async move {
+                    up.set_base_dir(ud).await;
+                });
+            }
+
+            let idle_cutout = Arc::clone(&cutout_bg);
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                loop {
+                    interval.tick().await;
+                    idle_cutout.maybe_unload_idle().await;
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_system_stats,
+            decontaminate_rgba,
+            harmonize_rgba,
+            run_cutout,
+            run_upscale,
+            proxy_openai_images,
+            updater_get_state,
+            updater_check,
+            updater_download,
+            updater_install,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FCI Studio");
+}

@@ -6,6 +6,7 @@
 import { blobToDataUrl, loadImageBitmap } from "@/lib/utils"
 import { computeSubjectSilhouette } from "@/lib/subject-composite"
 import { runLabTransferInWorker } from "@/lib/pixel-worker"
+import { tauriHarmonizeRgba } from "@/lib/tauri-bridge"
 
 // Precomputed 8-bit sRGB -> linear LUT & 12-bit linear -> sRGB LUT to avoid Math.pow per pixel on 26MP images.
 const SRGB_TO_LINEAR_LUT = new Float64Array(256)
@@ -528,16 +529,27 @@ export async function harmonizeSubjectWithBackground(
       bgSample = wrapCtx.getImageData(0, 0, wrapW, wrapH).data
     }
 
-    const workerImgData = await runLabTransferInWorker(
-      imgData,
-      fgMeanL,
-      scaleL,
-      deltaL,
-      deltaA,
-      deltaB,
-      alphaBlend,
-      bgSample ? { data: bgSample, width: wrapW, height: wrapH } : null
-    )
+    const workerImgData =
+      (await tauriHarmonizeRgba(
+        imgData,
+        fgMeanL,
+        scaleL,
+        deltaL,
+        deltaA,
+        deltaB,
+        alphaBlend,
+        bgSample ? { data: bgSample, width: wrapW, height: wrapH } : null
+      )) ??
+      (await runLabTransferInWorker(
+        imgData,
+        fgMeanL,
+        scaleL,
+        deltaL,
+        deltaA,
+        deltaB,
+        alphaBlend,
+        bgSample ? { data: bgSample, width: wrapW, height: wrapH } : null
+      ))
     if (workerImgData) {
       imgData = workerImgData
     } else {

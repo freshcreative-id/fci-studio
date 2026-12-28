@@ -6,6 +6,16 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.2",
+    title: "Tauri v2 + Rust Native Rewrite (Super Lightweight Engine)",
+    items: [
+      "Migrasi penuh dari Electron + Next.js ke Tauri v2 + Vite + Rust Native Engine (RAM idle turun dari ~1.5 GB menjadi ~80-250 MB).",
+      "BiRefNet 2048x2048 Cutout (ort DirectML + fallback CPU), Edge Decontamination & Reinhard Lab Harmonize (rayon multi-core SIMD), Upscaler sidecar, serta OpenAI HTTPS proxy berjalan langsung di Rust.",
+      "Perbaikan in-place untuk layer visibility (mata) & slider Adjust/Shadow agar tidak menggeser/menghapus history hasil Generate lama.",
+      "Menambahkan Check for Update native Tauri serta kompatibilitas latest.yml agar user v1.0.28 bisa langsung update via tombol Check for Update.",
+    ],
+  },
+  {
     version: "1.0.28",
     title: "Strict ONNX & Electron RAM Cap (Fix 7GB Spike)",
     items: [
