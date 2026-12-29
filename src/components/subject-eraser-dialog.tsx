@@ -2198,7 +2198,7 @@ export function EdgeEraserToolbar({
             {eraser.isAutoSelecting && (
               <span className="inline-flex items-center gap-1 text-[11px] text-sky-400">
                 <LoaderCircleIcon className="size-3 animate-spin" />
-                SAM 2.1...
+                Selecting...
               </span>
             )}
             {eraser.hasLassoSelection ? (
