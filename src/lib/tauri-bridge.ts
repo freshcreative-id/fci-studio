@@ -158,3 +158,32 @@ export async function tauriProxyOpenAiImages(params: {
     usage: res.usage,
   }
 }
+
+export async function tauriProxyOpenAiDescribeStyle(params: {
+  apiKey: string
+  endpoint: string
+  images: File[]
+}): Promise<{
+  description: string
+  cached: boolean
+  usage?: { prompt_tokens?: number; completion_tokens?: number }
+} | null> {
+  if (!isTauriRuntime()) return null
+  const encoded = await Promise.all(
+    params.images.slice(0, 2).map(async (f) => ({
+      mime: f.type || "image/jpeg",
+      bytes: new Uint8Array(await f.arrayBuffer()),
+    }))
+  )
+  return invokeTauri<{
+    description: string
+    cached: boolean
+    usage?: { prompt_tokens?: number; completion_tokens?: number }
+  }>("proxy_openai_describe_style", {
+    payload: {
+      apiKey: params.apiKey,
+      endpoint: params.endpoint || "https://api.openai.com",
+      images: encoded,
+    },
+  })
+}

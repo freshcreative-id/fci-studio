@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.4",
+    title: "Drag-and-Drop Fixes, Attachment Preview & Extract to Prompt Cache",
+    items: [
+      "Memperbaiki drag-and-drop file dari Windows Explorer di Tauri v2 (dragDropEnabled: false) dan memperluas area drop ke seluruh sidebar kiri serta area Style / Attachment.",
+      "Menambahkan preview thumbnail pada item Style Attachment serta command Rust proxy_openai_describe_style dengan persistent SHA/hash disk cache agar Extract to Prompt (Save Cost) berjalan instan dan gratis (Rp 0) untuk gambar yang sama.",
+    ],
+  },
+  {
     version: "1.1.3",
     title: "Fast Guided Filter + Trimap Edge Refinement (1.5GB Peak Cutout)",
     items: [

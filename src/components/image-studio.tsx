@@ -65,7 +65,12 @@ import {
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
-import { isTauriRuntime, tauriProxyOpenAiImages, tauriRunUpscale } from "@/lib/tauri-bridge"
+import {
+  isTauriRuntime,
+  tauriProxyOpenAiDescribeStyle,
+  tauriProxyOpenAiImages,
+  tauriRunUpscale,
+} from "@/lib/tauri-bridge"
 import { LogButton } from "@/components/log-button"
 import { SystemMonitorBadge } from "@/components/system-monitor-badge"
 import { logAppEvent, maskApiKey } from "@/lib/app-logger"
@@ -1179,6 +1184,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [activeUploadId, setActiveUploadId] = useState<string | null>(null)
   const [hasLoadedReferencesCache, setHasLoadedReferencesCache] = useState(false)
   const [isReferenceDropActive, setIsReferenceDropActive] = useState(false)
+  const [isStyleDropActive, setIsStyleDropActive] = useState(false)
   const [sizeMode, setSizeMode] = useState<SizeSelectValue>(DEFAULT_SIZE)
   const [customSize, setCustomSize] = useState(DEFAULT_CUSTOM_SIZE)
   const [quality, setQuality] = useState("low")
@@ -1789,7 +1795,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     })
   }, [locale, maxReferenceUploads])
 
-  const handleReferenceDragEnter = useCallback((event: DragEvent<HTMLButtonElement>) => {
+  const handleReferenceDragEnter = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
 
@@ -1802,7 +1808,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setIsReferenceDropActive(true)
   }, [])
 
-  const handleReferenceDragOver = useCallback((event: DragEvent<HTMLButtonElement>) => {
+  const handleReferenceDragOver = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
 
@@ -1811,7 +1817,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }, [])
 
-  const handleReferenceDragLeave = useCallback((event: DragEvent<HTMLButtonElement>) => {
+  const handleReferenceDragLeave = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
 
@@ -1822,7 +1828,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }, [])
 
-  const handleReferenceDrop = useCallback((event: DragEvent<HTMLButtonElement>) => {
+  const handleReferenceDrop = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
 
@@ -1843,6 +1849,36 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       addUploads(droppedFiles)
     }
   }, [addUploads])
+
+  const addStyleUploads = useCallback((files: FileList | File[]) => {
+    const accepted: UploadPreview[] = []
+    for (const file of Array.from(files)) {
+      if (!ACCEPTED_TYPES.has(file.type)) {
+        toast.error(t(locale, "unsupportedImageFormat", { name: file.name }))
+        continue
+      }
+      if (file.size > MAX_FILE_SIZE) {
+        toast.error(t(locale, "exceedsMaxFileSize", { name: file.name }))
+        continue
+      }
+      accepted.push({
+        file,
+        id: `style-${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
+        url: URL.createObjectURL(file),
+      })
+    }
+    if (accepted.length) {
+      setStyleUploads((current) => {
+        const merged = [...current, ...accepted]
+        if (merged.length > 2) {
+          for (const dropped of merged.slice(2)) {
+            URL.revokeObjectURL(dropped.url)
+          }
+        }
+        return merged.slice(0, 2)
+      })
+    }
+  }, [locale])
 
   const resetCanvasZoom = useCallback(() => {
     setCanvasZoom(1)
@@ -4425,25 +4461,42 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     setIsExtractingStyle(true)
     const toastId = toast.loading("Extracting style prompt from attachment...")
     try {
-      const formData = new FormData()
-      formData.append("locale", locale)
-      if (apiKey.trim()) formData.append("apiKey", apiKey.trim())
-      if (endpoint.trim()) formData.append("endpoint", endpoint.trim())
+      const compactFiles: File[] = []
       for (const item of styleUploads) {
-        const compactStyle = await compressStyleReferenceFile(item.file, 512)
-        formData.append("styleImages", compactStyle, compactStyle.name)
+        compactFiles.push(await compressStyleReferenceFile(item.file, 512))
       }
-      const res = await fetch("/api/describe-style", {
-        method: "POST",
-        body: formData,
-      })
-      const data = (await res.json().catch(() => ({}))) as {
+
+      let data: {
         description?: string
         cached?: boolean
         usage?: { prompt_tokens?: number; completion_tokens?: number }
         error?: string
       }
-      if (!res.ok || !data.description) {
+      const tauriRes = await tauriProxyOpenAiDescribeStyle({
+        apiKey: apiKey.trim(),
+        endpoint: endpoint.trim(),
+        images: compactFiles,
+      })
+      if (tauriRes) {
+        data = tauriRes
+      } else {
+        const formData = new FormData()
+        formData.append("locale", locale)
+        if (apiKey.trim()) formData.append("apiKey", apiKey.trim())
+        if (endpoint.trim()) formData.append("endpoint", endpoint.trim())
+        for (const compactStyle of compactFiles) {
+          formData.append("styleImages", compactStyle, compactStyle.name)
+        }
+        const res = await fetch("/api/describe-style", {
+          method: "POST",
+          body: formData,
+        })
+        data = (await res.json().catch(() => ({}))) as typeof data
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to extract style prompt.")
+        }
+      }
+      if (!data.description) {
         throw new Error(data.error || "Failed to extract style prompt.")
       }
       setCustomPrompt(
@@ -4951,7 +5004,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         </div>
       ) : (
       <div className="mx-auto grid w-full max-w-[1920px] flex-1 gap-4 px-4 py-4 sm:px-5 lg:min-h-0 lg:grid-cols-[320px_minmax(0,1fr)_320px] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)_340px]">
-        <aside className="studio-panel hidden flex-col overflow-hidden rounded-lg backdrop-blur-xl lg:flex lg:min-h-0">
+        <aside
+          onDragEnter={handleReferenceDragEnter}
+          onDragLeave={handleReferenceDragLeave}
+          onDragOver={handleReferenceDragOver}
+          onDrop={handleReferenceDrop}
+          className={cn(
+            "studio-panel hidden flex-col overflow-hidden rounded-lg backdrop-blur-xl transition-shadow lg:flex lg:min-h-0",
+            isReferenceDropActive && "ring-1 ring-foreground/40"
+          )}
+        >
           <div className="studio-scroll flex flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-3.5">
             <Section
               title="Photos"
@@ -4961,10 +5023,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  onDragEnter={handleReferenceDragEnter}
-                  onDragLeave={handleReferenceDragLeave}
-                  onDragOver={handleReferenceDragOver}
-                  onDrop={handleReferenceDrop}
                   className={cn(
                     "studio-accent-card group flex h-14 w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground",
                     isReferenceDropActive && "border-foreground/40 bg-muted/50 text-foreground"
@@ -5345,45 +5403,57 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                     multiple
                     type="file"
                     onChange={(event) => {
-                      const files = Array.from(event.target.files ?? [])
-                      const accepted: UploadPreview[] = []
-                      for (const file of files) {
-                        if (!ACCEPTED_TYPES.has(file.type)) {
-                          toast.error(t(locale, "unsupportedImageFormat", { name: file.name }))
-                          continue
-                        }
-                        if (file.size > MAX_FILE_SIZE) {
-                          toast.error(t(locale, "exceedsMaxFileSize", { name: file.name }))
-                          continue
-                        }
-                        accepted.push({
-                          file,
-                          id: `style-${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
-                          url: URL.createObjectURL(file),
-                        })
-                      }
-                      if (accepted.length) {
-                        setStyleUploads((current) => {
-                          const merged = [...current, ...accepted]
-                          if (merged.length > 2) {
-                            for (const dropped of merged.slice(2)) {
-                              URL.revokeObjectURL(dropped.url)
-                            }
-                          }
-                          return merged.slice(0, 2)
-                        })
+                      if (event.target.files?.length) {
+                        addStyleUploads(event.target.files)
                       }
                       event.target.value = ""
                     }}
                   />
-                  <div className="flex items-center justify-between gap-2">
+                  <div
+                    onDragOver={(e) => {
+                      if (Array.from(e.dataTransfer.types).includes("Files")) {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        e.dataTransfer.dropEffect = "copy"
+                        if (!isStyleDropActive) setIsStyleDropActive(true)
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setIsStyleDropActive(false)
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setIsStyleDropActive(false)
+                      if (e.dataTransfer.files.length > 0) {
+                        addStyleUploads(e.dataTransfer.files)
+                        return
+                      }
+                      const droppedFiles = Array.from(e.dataTransfer.items)
+                        .filter((item) => item.kind === "file")
+                        .map((item) => item.getAsFile())
+                        .filter((file): file is File => file !== null)
+                      if (droppedFiles.length > 0) {
+                        addStyleUploads(droppedFiles)
+                      }
+                    }}
+                    className={cn(
+                      "flex items-center justify-between gap-2 rounded-md transition-colors",
+                      isStyleDropActive && "bg-muted/50 ring-1 ring-foreground/40 px-1.5 py-1"
+                    )}
+                  >
                     <span className="text-[11px] font-medium text-muted-foreground">
                       Style / look (optional)
                     </span>
                     <button
                       type="button"
                       onClick={() => styleFileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted",
+                        isStyleDropActive && "border-foreground/50 bg-muted"
+                      )}
                     >
                       <ImagePlusIcon className="size-3" />
                       + Attachment ({styleUploads.length}/2)
@@ -5394,9 +5464,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                       {styleUploads.map((item) => (
                         <div
                           key={item.id}
-                          className="flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs"
+                          className="flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-2 py-1.5 text-xs"
                         >
-                          <span className="truncate text-foreground">{item.file.name}</span>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <img
+                              src={item.url}
+                              alt={item.file.name}
+                              className="size-7 shrink-0 rounded border border-border/50 object-cover"
+                            />
+                            <span className="truncate text-foreground">{item.file.name}</span>
+                          </div>
                           <button
                             type="button"
                             aria-label={`Hapus ${item.file.name}`}

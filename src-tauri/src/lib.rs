@@ -4,7 +4,10 @@ mod system;
 mod updater;
 
 use ai::cutout::CutoutEngine;
-use ai::openai::{send_openai_image_request, OpenAiImagePayload, OpenAiImageResult};
+use ai::openai::{
+    describe_style_images_request, send_openai_image_request, OpenAiDescribeStylePayload,
+    OpenAiDescribeStyleResult, OpenAiImagePayload, OpenAiImageResult,
+};
 use ai::upscale::UpscaleEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -143,6 +146,13 @@ async fn proxy_openai_images(payload: OpenAiImagePayload) -> Result<OpenAiImageR
     send_openai_image_request(payload).await
 }
 
+#[tauri::command]
+async fn proxy_openai_describe_style(
+    payload: OpenAiDescribeStylePayload,
+) -> Result<OpenAiDescribeStyleResult, String> {
+    describe_style_images_request(payload).await
+}
+
 fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>) {
     let res_dir = app.path().resource_dir().ok();
     let dev_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from);
@@ -222,6 +232,7 @@ pub fn run() {
             run_cutout,
             run_upscale,
             proxy_openai_images,
+            proxy_openai_describe_style,
             updater_get_state,
             updater_check,
             updater_download,
