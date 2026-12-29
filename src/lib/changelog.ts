@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.9",
+    title: "Exact Shadow Restore & GPU-Safe Non-Clipped Capsule Brush",
+    items: [
+      "Memperbaiki Restore pada layer Shadow agar mengembalikan piksel bayangan aktif 1:1 tanpa penumpukan alpha hitam maupun ketidakcocokan bayangan lama.",
+      "Mengganti metode Restore menjadi mask kapsul tanpa ctx.clip() agar bebas garis cincin/artefak pada GPU laptop terintegrasi.",
+    ],
+  },
+  {
     version: "1.1.8",
     title: "1:1 Shadow/Extra Layer Alignment in Edge Eraser",
     items: [
