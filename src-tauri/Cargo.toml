@@ -1,6 +1,6 @@
 [package]
 name = "fci-studio"
-version = "1.1.4"
+version = "1.1.5"
 description = "FCI Studio AI Image Workspace"
 authors = ["Fresh Creative"]
 edition = "2021"

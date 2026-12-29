@@ -9,11 +9,15 @@ import {
   CheckIcon,
   EraserIcon,
   HandIcon,
+  LassoIcon,
   LoaderCircleIcon,
   PaintbrushIcon,
   PipetteIcon,
   Redo2Icon,
   RotateCcwIcon,
+  SparklesIcon,
+  SplineIcon,
+  Trash2Icon,
   Undo2Icon,
   XIcon,
 } from "lucide-react"
@@ -22,19 +26,29 @@ import { Button } from "@/components/ui/button"
 import { Slider } from "@/components/ui/slider"
 import { cn } from "@/lib/utils"
 
-type BrushMode = "erase" | "blend" | "restore" | "clone" | "pan"
+type BrushMode = "erase" | "blend" | "restore" | "clone" | "lasso" | "pan"
+type LassoSubMode = "object" | "freehand" | "polygonal"
 
 type StrokePoint = {
   x: number
   y: number
 }
 
+type LassoMaskRegion = {
+  rx: number
+  ry: number
+  rw: number
+  rh: number
+  maskCanvas: HTMLCanvasElement
+}
+
 type BrushStroke = {
-  mode: "erase" | "blend" | "restore" | "clone"
+  mode: "erase" | "blend" | "restore" | "clone" | "lasso-erase" | "lasso-restore"
   size: number
   strength?: number
   cloneOffset?: { dx: number; dy: number }
   points: StrokePoint[]
+  maskRegion?: LassoMaskRegion
 }
 
 export type InlineEraserBinding = {
@@ -46,6 +60,13 @@ export type InlineEraserBinding = {
   editTarget: "subject" | "shadow"
   isPanTool: boolean
   isPanning: boolean
+  isLassoTool: boolean
+  lassoSubMode: LassoSubMode
+  lassoPoints: StrokePoint[]
+  lassoSelection: StrokePoint[] | null
+  lassoHoverPt: StrokePoint | null
+  lassoWidth: number
+  lassoHeight: number
   attachSubjectCanvas: (el: HTMLCanvasElement | null) => void
   attachShadowCanvas: (el: HTMLCanvasElement | null) => void
   onPointerEnter: (event: ReactPointerEvent<HTMLCanvasElement>) => void
@@ -185,12 +206,372 @@ function getCloneStampCanvas(diam: number): HTMLCanvasElement | null {
   return cloneStampCanvas
 }
 
+/**
+ * Auto Object Selection inside a rough user-drawn polygon:
+ * samples center object colors vs rim/background colors on a fast <=160px ROI grid,
+ * grows the main foreground region, and traces its tight contour for Marching Ants.
+ */
+function autoSelectObjectContour(
+  poly: StrokePoint[],
+  sourceCanvas: HTMLCanvasElement
+): { contour: StrokePoint[]; maskRegion?: LassoMaskRegion } {
+  if (poly.length < 3) return { contour: poly }
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const p of poly) {
+    if (p.x < minX) minX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.x > maxX) maxX = p.x
+    if (p.y > maxY) maxY = p.y
+  }
+  const pad = 4
+  const rx = Math.max(0, Math.floor(minX - pad))
+  const ry = Math.max(0, Math.floor(minY - pad))
+  const rw = Math.min(sourceCanvas.width - rx, Math.ceil(maxX - minX + pad * 2))
+  const rh = Math.min(sourceCanvas.height - ry, Math.ceil(maxY - minY + pad * 2))
+  if (rw < 8 || rh < 8) return { contour: poly }
+
+  const maxGrid = 144
+  const scale = Math.min(1, maxGrid / Math.max(rw, rh))
+  const gw = Math.max(12, Math.round(rw * scale))
+  const gh = Math.max(12, Math.round(rh * scale))
+
+  const roiCanvas = document.createElement("canvas")
+  roiCanvas.width = gw
+  roiCanvas.height = gh
+  const rCtx = roiCanvas.getContext("2d", { willReadFrequently: true })
+  if (!rCtx) return poly
+  rCtx.drawImage(sourceCanvas, rx, ry, rw, rh, 0, 0, gw, gh)
+  const imgData = rCtx.getImageData(0, 0, gw, gh).data
+
+  // Rasterize user polygon onto the grid
+  const polyMaskCanvas = document.createElement("canvas")
+  polyMaskCanvas.width = gw
+  polyMaskCanvas.height = gh
+  const pCtx = polyMaskCanvas.getContext("2d", { willReadFrequently: true })
+  if (!pCtx) return poly
+  pCtx.fillStyle = "#ffffff"
+  pCtx.beginPath()
+  pCtx.moveTo((poly[0].x - rx) * scale, (poly[0].y - ry) * scale)
+  for (let i = 1; i < poly.length; i += 1) {
+    pCtx.lineTo((poly[i].x - rx) * scale, (poly[i].y - ry) * scale)
+  }
+  pCtx.closePath()
+  pCtx.fill()
+  const polyAlpha = pCtx.getImageData(0, 0, gw, gh).data
+
+  const n = gw * gh
+  const inside = new Uint8Array(n)
+  let sumX = 0
+  let sumY = 0
+  let inCount = 0
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      const i = y * gw + x
+      if (polyAlpha[i * 4] > 128 && imgData[i * 4 + 3] > 20) {
+        inside[i] = 1
+        sumX += x
+        sumY += y
+        inCount += 1
+      }
+    }
+  }
+  if (inCount < 16) {
+    roiCanvas.width = 0
+    polyMaskCanvas.width = 0
+    return { contour: poly }
+  }
+
+  const cx = sumX / inCount
+  const cy = sumY / inCount
+  const maxR = Math.hypot(gw * 0.5, gh * 0.5)
+
+  // Sample core (center) colors vs outer rim colors
+  const fgSamples: Array<[number, number, number]> = []
+  const bgSamples: Array<[number, number, number]> = []
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      const i = y * gw + x
+      if (!inside[i]) continue
+      const d = Math.hypot(x - cx, y - cy) / maxR
+      const o = i * 4
+      const rgb: [number, number, number] = [imgData[o], imgData[o + 1], imgData[o + 2]]
+      if (d <= 0.36 && fgSamples.length < 180) {
+        fgSamples.push(rgb)
+      } else if (d >= 0.62 && bgSamples.length < 180) {
+        bgSamples.push(rgb)
+      }
+    }
+  }
+  if (fgSamples.length < 4) {
+    roiCanvas.width = 0
+    polyMaskCanvas.width = 0
+    return { contour: poly }
+  }
+
+  // Subsample representative prototypes (max 16) for fast distance checks
+  const stepFg = Math.max(1, Math.floor(fgSamples.length / 16))
+  const fgProtos = fgSamples.filter((_, idx) => idx % stepFg === 0)
+  const stepBg = Math.max(1, Math.floor(bgSamples.length / 16))
+  const bgProtos = bgSamples.filter((_, idx) => idx % stepBg === 0)
+
+  const minColorDist = (r: number, g: number, b: number, protos: Array<[number, number, number]>) => {
+    let best = Infinity
+    for (const pr of protos) {
+      const d = Math.hypot(r - pr[0], g - pr[1], b - pr[2])
+      if (d < best) best = d
+    }
+    return best
+  }
+
+  const fgMask = new Uint8Array(n)
+  for (let i = 0; i < n; i += 1) {
+    if (!inside[i]) continue
+    const o = i * 4
+    const dFg = minColorDist(imgData[o], imgData[o + 1], imgData[o + 2], fgProtos)
+    const dBg = bgProtos.length > 0 ? minColorDist(imgData[o], imgData[o + 1], imgData[o + 2], bgProtos) : 999
+    if (dFg <= 58 || (dFg < dBg * 0.92 && dFg <= 115)) {
+      fgMask[i] = 1
+    }
+  }
+
+  // 1-pass majority smoothing to close small gaps inside object
+  const smoothed = new Uint8Array(n)
+  for (let y = 1; y < gh - 1; y += 1) {
+    for (let x = 1; x < gw - 1; x += 1) {
+      const i = y * gw + x
+      if (!inside[i]) continue
+      let votes = fgMask[i] ? 2 : 0
+      if (fgMask[i - 1]) votes += 1
+      if (fgMask[i + 1]) votes += 1
+      if (fgMask[i - gw]) votes += 1
+      if (fgMask[i + gw]) votes += 1
+      if (votes >= 3) smoothed[i] = 1
+    }
+  }
+
+  // Find seed near centroid and flood-fill largest connected component
+  let seed = -1
+  let bestSeedDist = Infinity
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      const i = y * gw + x
+      if (!smoothed[i]) continue
+      const d = Math.hypot(x - cx, y - cy)
+      if (d < bestSeedDist) {
+        bestSeedDist = d
+        seed = i
+      }
+    }
+  }
+  if (seed === -1) {
+    roiCanvas.width = 0
+    polyMaskCanvas.width = 0
+    return { contour: poly }
+  }
+
+  const comp = new Uint8Array(n)
+  const queue = [seed]
+  comp[seed] = 1
+  let qHead = 0
+  let compCount = 0
+  let compSumX = 0
+  let compSumY = 0
+  while (qHead < queue.length) {
+    const cur = queue[qHead++]
+    const x = cur % gw
+    const y = (cur - x) / gw
+    compCount += 1
+    compSumX += x
+    compSumY += y
+    const neighbors = [
+      x > 0 ? cur - 1 : -1,
+      x + 1 < gw ? cur + 1 : -1,
+      y > 0 ? cur - gw : -1,
+      y + 1 < gh ? cur + gw : -1,
+    ]
+    for (const nb of neighbors) {
+      if (nb >= 0 && smoothed[nb] && !comp[nb]) {
+        comp[nb] = 1
+        queue.push(nb)
+      }
+    }
+  }
+  roiCanvas.width = 0
+  polyMaskCanvas.width = 0
+
+  if (compCount < 12) return { contour: poly }
+
+  // 1px morphological dilate so dark anti-aliased edge fringes are included cleanly
+  const dilated = new Uint8Array(comp)
+  for (let y = 1; y < gh - 1; y += 1) {
+    for (let x = 1; x < gw - 1; x += 1) {
+      const i = y * gw + x
+      if (comp[i]) continue
+      if (comp[i - 1] || comp[i + 1] || comp[i - gw] || comp[i + gw]) {
+        dilated[i] = 1
+      }
+    }
+  }
+
+  // Build compact <=144px alpha mask canvas (only ~20KB) for pixel-accurate Erase/Restore
+  const maskCanvas = document.createElement("canvas")
+  maskCanvas.width = gw
+  maskCanvas.height = gh
+  const mCtx = maskCanvas.getContext("2d")
+  if (mCtx) {
+    const mImg = mCtx.createImageData(gw, gh)
+    for (let i = 0; i < n; i += 1) {
+      if (dilated[i]) {
+        const o = i * 4
+        mImg.data[o] = 255
+        mImg.data[o + 1] = 255
+        mImg.data[o + 2] = 255
+        mImg.data[o + 3] = 255
+      }
+    }
+    mCtx.putImageData(mImg, 0, 0)
+  }
+
+  // Trace outer boundary points ordered by angle around component centroid
+  const ocx = compSumX / compCount
+  const ocy = compSumY / compCount
+  const bins = 96
+  const maxBinDist = new Float32Array(bins).fill(-1)
+  const maxBinPt: Array<StrokePoint | null> = new Array(bins).fill(null)
+
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      const i = y * gw + x
+      if (!dilated[i]) continue
+      const isEdge =
+        x === 0 ||
+        x === gw - 1 ||
+        y === 0 ||
+        y === gh - 1 ||
+        !dilated[i - 1] ||
+        !dilated[i + 1] ||
+        !dilated[i - gw] ||
+        !dilated[i + gw]
+      if (!isEdge) continue
+      const ang = Math.atan2(y - ocy, x - ocx)
+      const normAng = ang < 0 ? ang + Math.PI * 2 : ang
+      const bin = Math.min(bins - 1, Math.floor((normAng / (Math.PI * 2)) * bins))
+      const dist = Math.hypot(x - ocx, y - ocy)
+      if (dist > maxBinDist[bin]) {
+        maxBinDist[bin] = dist
+        maxBinPt[bin] = {
+          x: rx + (x + 0.5) / scale,
+          y: ry + (y + 0.5) / scale,
+        }
+      }
+    }
+  }
+
+  const contour = maxBinPt.filter((p): p is StrokePoint => p !== null)
+  return {
+    contour: contour.length >= 4 ? contour : poly,
+    maskRegion: { rx, ry, rw, rh, maskCanvas },
+  }
+}
+
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   origSubject: HTMLCanvasElement,
   stroke: BrushStroke
 ) {
   if (stroke.points.length === 0) return
+
+  if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-restore") {
+    const feather = Math.max(0, Math.min(24, stroke.size || 0))
+    if (stroke.maskRegion) {
+      const { rx, ry, rw, rh, maskCanvas } = stroke.maskRegion
+      if (stroke.mode === "lasso-erase") {
+        ctx.save()
+        if (feather > 0) ctx.filter = `blur(${feather}px)`
+        ctx.globalCompositeOperation = "destination-out"
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = "high"
+        ctx.drawImage(maskCanvas, rx, ry, rw, rh)
+        ctx.restore()
+      } else {
+        const tmp = document.createElement("canvas")
+        tmp.width = rw
+        tmp.height = rh
+        const tCtx = tmp.getContext("2d")
+        if (tCtx) {
+          if (feather > 0) tCtx.filter = `blur(${feather}px)`
+          tCtx.drawImage(maskCanvas, 0, 0, rw, rh)
+          tCtx.filter = "none"
+          tCtx.globalCompositeOperation = "source-in"
+          tCtx.drawImage(origSubject, rx, ry, rw, rh, 0, 0, rw, rh)
+          ctx.save()
+          ctx.globalCompositeOperation = "source-over"
+          ctx.drawImage(tmp, rx, ry)
+          ctx.restore()
+        }
+        tmp.width = 0
+        tmp.height = 0
+      }
+      return
+    }
+    if (stroke.points.length < 3) return
+    if (feather === 0) {
+      ctx.save()
+      ctx.beginPath()
+      ctx.moveTo(stroke.points[0].x, stroke.points[0].y)
+      for (let i = 1; i < stroke.points.length; i += 1) {
+        ctx.lineTo(stroke.points[i].x, stroke.points[i].y)
+      }
+      ctx.closePath()
+      if (stroke.mode === "lasso-erase") {
+        ctx.globalCompositeOperation = "destination-out"
+        ctx.fillStyle = "#000000"
+        ctx.fill()
+      } else {
+        ctx.clip()
+        ctx.globalCompositeOperation = "source-over"
+        ctx.drawImage(origSubject, 0, 0)
+      }
+      ctx.restore()
+      return
+    }
+
+    const maskCanvas = document.createElement("canvas")
+    maskCanvas.width = ctx.canvas.width
+    maskCanvas.height = ctx.canvas.height
+    const mCtx = maskCanvas.getContext("2d")
+    if (!mCtx) return
+    mCtx.filter = `blur(${feather}px)`
+    mCtx.fillStyle = "#000000"
+    mCtx.beginPath()
+    mCtx.moveTo(stroke.points[0].x, stroke.points[0].y)
+    for (let i = 1; i < stroke.points.length; i += 1) {
+      mCtx.lineTo(stroke.points[i].x, stroke.points[i].y)
+    }
+    mCtx.closePath()
+    mCtx.fill()
+
+    if (stroke.mode === "lasso-erase") {
+      ctx.save()
+      ctx.globalCompositeOperation = "destination-out"
+      ctx.drawImage(maskCanvas, 0, 0)
+      ctx.restore()
+    } else {
+      mCtx.filter = "none"
+      mCtx.globalCompositeOperation = "source-in"
+      mCtx.drawImage(origSubject, 0, 0)
+      ctx.save()
+      ctx.globalCompositeOperation = "source-over"
+      ctx.drawImage(maskCanvas, 0, 0)
+      ctx.restore()
+    }
+    maskCanvas.width = 0
+    maskCanvas.height = 0
+    return
+  }
 
   if (stroke.mode === "clone" && stroke.cloneOffset) {
     const radius = stroke.size / 2
@@ -374,6 +755,16 @@ export function useInlineEdgeEraser({
   const [isPanning, setIsPanning] = useState(false)
   const [brushSize, setBrushSize] = useState(28)
   const [blendStrength, setBlendStrength] = useState(60)
+  const [lassoSubMode, setLassoSubMode] = useState<LassoSubMode>("object")
+  const [lassoFeather, setLassoFeather] = useState(1)
+  const [lassoPoints, setLassoPoints] = useState<StrokePoint[]>([])
+  const [lassoSelection, setLassoSelection] = useState<StrokePoint[] | null>(null)
+  const lassoMaskRegionRef = useRef<LassoMaskRegion | null>(null)
+  const [lassoHoverPt, setLassoHoverPt] = useState<StrokePoint | null>(null)
+  const lassoFreehandRef = useRef<{ active: boolean; pts: StrokePoint[] }>({
+    active: false,
+    pts: [],
+  })
   const [strokeCount, setStrokeCount] = useState(0)
   const [redoCount, setRedoCount] = useState(0)
   const cursorRingRef = useRef<HTMLDivElement | null>(null)
@@ -387,8 +778,8 @@ export function useInlineEdgeEraser({
   }, [brushSize])
 
   useEffect(() => {
-    const panActive = mode === "pan" || isSpaceDown
-    if (!open || panActive || isLoading || typeof document === "undefined") {
+    const hideRing = mode === "pan" || mode === "lasso" || isSpaceDown
+    if (!open || hideRing || isLoading || typeof document === "undefined") {
       if (cursorRingRef.current) {
         cursorRingRef.current.remove()
         cursorRingRef.current = null
@@ -778,6 +1169,86 @@ export function useInlineEdgeEraser({
 
   const isPanTool = mode === "pan" || isSpaceDown
 
+  const applyLassoSelection = useCallback(
+    (action: "erase" | "restore") => {
+      const pts = lassoSelection ?? (lassoPoints.length >= 3 ? lassoPoints : null)
+      if (!pts || pts.length < 3) return
+      const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
+      const displayCanvas =
+        editTarget === "shadow" ? displayShadowRef.current : displaySubjectRef.current
+      const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
+      if (!workCanvas || !orig) return
+
+      const stroke: BrushStroke = {
+        mode: action === "restore" ? "lasso-restore" : "lasso-erase",
+        size: lassoFeather,
+        points: pts,
+        maskRegion: lassoMaskRegionRef.current ?? undefined,
+      }
+      const restoreSrc =
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
+      const workCtx = workCanvas.getContext("2d")
+      if (workCtx) paintStroke(workCtx, restoreSrc, stroke)
+      const displayCtx = displayCanvas?.getContext("2d")
+      if (displayCtx) paintStroke(displayCtx, restoreSrc, stroke)
+
+      if (editTarget === "shadow") {
+        shadowStrokesRef.current.push(stroke)
+        shadowRedoStackRef.current = []
+      } else {
+        strokesRef.current.push(stroke)
+        redoStackRef.current = []
+      }
+      lassoMaskRegionRef.current = null
+      setLassoPoints([])
+      setLassoSelection(null)
+      setLassoHoverPt(null)
+      syncCounts(editTarget)
+    },
+    [editTarget, lassoFeather, lassoPoints, lassoSelection, syncCounts]
+  )
+
+  useEffect(() => {
+    if (!open || mode !== "lasso") return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
+        e.preventDefault()
+        setLassoPoints([])
+        setLassoSelection(null)
+        setLassoHoverPt(null)
+      } else if (e.key === "Escape") {
+        e.preventDefault()
+        setLassoPoints([])
+        setLassoSelection(null)
+        setLassoHoverPt(null)
+      } else if (e.key === "Enter") {
+        if (lassoPoints.length >= 3 && !lassoSelection) {
+          e.preventDefault()
+          setLassoSelection(lassoPoints)
+          setLassoPoints([])
+          setLassoHoverPt(null)
+        }
+      } else if (e.key === "Delete") {
+        if (lassoSelection) {
+          e.preventDefault()
+          applyLassoSelection("erase")
+        }
+      } else if (e.key === "Backspace") {
+        if (lassoSelection) {
+          e.preventDefault()
+          applyLassoSelection("erase")
+        } else if (lassoPoints.length > 0) {
+          e.preventDefault()
+          setLassoPoints((prev) => prev.slice(0, -1))
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [applyLassoSelection, lassoPoints, lassoSelection, mode, open])
+
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLCanvasElement>) => {
       if (isPanTool || event.button === 1 || event.button === 2) {
@@ -793,12 +1264,48 @@ export function useInlineEdgeEraser({
         return
       }
       if (event.button !== 0 || isLoading || isApplying) return
-      const pt = getScaledPoint(event)
+      const rawPt = getScaledPoint(event)
       const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
       const displayCanvas =
         editTarget === "shadow" ? displayShadowRef.current : displaySubjectRef.current
       const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
-      if (!pt || !workCanvas || !orig) return
+      if (!rawPt || !workCanvas || !orig) return
+
+      if (mode === "lasso") {
+        const pt = rawPt
+
+        if (lassoSubMode === "freehand" || lassoSubMode === "object") {
+          setLassoSelection(null)
+          event.currentTarget.setPointerCapture(event.pointerId)
+          lassoFreehandRef.current = { active: true, pts: [pt] }
+          setLassoPoints([pt])
+          setLassoHoverPt(null)
+          return
+        }
+
+        // Polygonal click-to-place / close into Marching Ants
+        if (lassoSelection) {
+          setLassoSelection(null)
+        }
+        const rect = event.currentTarget.getBoundingClientRect()
+        const scale = rect.width > 0 ? event.currentTarget.width / rect.width : 1
+        const closeRadius = 14 * scale
+        const first = lassoPoints[0]
+        if (
+          lassoPoints.length >= 3 &&
+          (event.detail >= 2 ||
+            (first && Math.hypot(pt.x - first.x, pt.y - first.y) <= closeRadius))
+        ) {
+          setLassoSelection(lassoPoints)
+          setLassoPoints([])
+          setLassoHoverPt(null)
+          return
+        }
+        setLassoPoints((prev) => [...prev, pt])
+        setLassoHoverPt(pt)
+        return
+      }
+      const pt = rawPt
 
       if (mode === "clone") {
         if (event.altKey || !cloneSourceRef.current) {
@@ -851,6 +1358,9 @@ export function useInlineEdgeEraser({
       isApplying,
       isLoading,
       isPanTool,
+      lassoPoints,
+      lassoSelection,
+      lassoSubMode,
       mode,
       pan.x,
       pan.y,
@@ -868,6 +1378,21 @@ export function useInlineEdgeEraser({
         return
       }
       updateCursorOverlay(event.clientX, event.clientY)
+      if (mode === "lasso") {
+        const pt = getScaledPoint(event)
+        if (!pt) return
+        if (lassoFreehandRef.current.active) {
+          const pts = lassoFreehandRef.current.pts
+          const last = pts[pts.length - 1]
+          if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 4) {
+            pts.push(pt)
+            setLassoPoints([...pts])
+          }
+          return
+        }
+        setLassoHoverPt(pt)
+        return
+      }
       const active = activeStrokeRef.current
       if (!active) return
       const pt = getScaledPoint(event)
@@ -896,13 +1421,37 @@ export function useInlineEdgeEraser({
       const displayCtx = displayCanvas?.getContext("2d")
       if (displayCtx) paintStroke(displayCtx, strokeSrc, segment)
     },
-    [editTarget, getScaledPoint, onPanChange, updateCursorOverlay]
+    [editTarget, getScaledPoint, mode, onPanChange, updateCursorOverlay]
   )
 
   const finishStroke = useCallback(() => {
     if (panStateRef.current) {
       panStateRef.current = null
       setIsPanning(false)
+    }
+    if (lassoFreehandRef.current.active) {
+      const pts = lassoFreehandRef.current.pts
+      lassoFreehandRef.current = { active: false, pts: [] }
+      if (pts.length >= 4) {
+        if (lassoSubMode === "object") {
+          const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
+          if (workCanvas) {
+            const { contour, maskRegion } = autoSelectObjectContour(pts, workCanvas)
+            lassoMaskRegionRef.current = maskRegion ?? null
+            setLassoSelection(contour)
+          } else {
+            lassoMaskRegionRef.current = null
+            setLassoSelection(pts)
+          }
+        } else {
+          // Release closes selection into Photoshop-style Marching Ants
+          lassoMaskRegionRef.current = null
+          setLassoSelection(pts)
+        }
+        setLassoPoints([])
+        setLassoHoverPt(null)
+      }
+      return
     }
     const active = activeStrokeRef.current
     if (!active) return
@@ -915,7 +1464,7 @@ export function useInlineEdgeEraser({
       redoStackRef.current = []
     }
     syncCounts(editTarget)
-  }, [editTarget, syncCounts])
+  }, [editTarget, lassoSubMode, syncCounts])
 
   const handlePointerEnter = useCallback(
     (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -1054,6 +1603,13 @@ export function useInlineEdgeEraser({
             editTarget,
             isPanTool,
             isPanning,
+            isLassoTool: mode === "lasso",
+            lassoSubMode,
+            lassoPoints,
+            lassoSelection,
+            lassoHoverPt,
+            lassoWidth: dimensions?.width ?? 0,
+            lassoHeight: dimensions?.height ?? 0,
             attachSubjectCanvas: setSubjectCanvasRef,
             attachShadowCanvas: setShadowCanvasRef,
             onPointerEnter: handlePointerEnter,
@@ -1074,6 +1630,13 @@ export function useInlineEdgeEraser({
       isPanTool,
       isPanning,
       isReady,
+      lassoHoverPt,
+      lassoPoints,
+      lassoSelection,
+      lassoSubMode,
+      mode,
+      dimensions?.width,
+      dimensions?.height,
       setShadowCanvasRef,
       setSubjectCanvasRef,
       shadowBlendMode,
@@ -1087,7 +1650,37 @@ export function useInlineEdgeEraser({
     editTarget,
     setEditTarget: handleSelectEditTarget,
     mode,
-    setMode,
+    setMode: (next: BrushMode) => {
+      if (next !== "lasso") {
+        lassoFreehandRef.current = { active: false, pts: [] }
+        lassoMaskRegionRef.current = null
+        setLassoPoints([])
+        setLassoSelection(null)
+        setLassoHoverPt(null)
+      }
+      setMode(next)
+    },
+    lassoSubMode,
+    setLassoSubMode: (next: LassoSubMode) => {
+      lassoFreehandRef.current = { active: false, pts: [] }
+      lassoMaskRegionRef.current = null
+      setLassoPoints([])
+      setLassoSelection(null)
+      setLassoHoverPt(null)
+      setLassoSubMode(next)
+    },
+    lassoFeather,
+    setLassoFeather,
+    hasLassoSelection: Boolean(lassoSelection),
+    lassoPointsCount: lassoPoints.length,
+    applyLassoSelection,
+    clearLassoSelection: () => {
+      lassoFreehandRef.current = { active: false, pts: [] }
+      lassoMaskRegionRef.current = null
+      setLassoPoints([])
+      setLassoSelection(null)
+      setLassoHoverPt(null)
+    },
     brushSize,
     setBrushSize,
     blendStrength,
@@ -1118,7 +1711,7 @@ export function EdgeEraserToolbar({
 }) {
   return (
     <>
-      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b bg-card/90 px-3 py-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card/90 px-3 py-1.5">
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="inline-flex h-6 items-center rounded border border-primary/40 bg-primary/10 px-1.5 text-[11px] font-semibold text-foreground">
             {eraser.editTarget === "shadow" ? "Shadow" : "Subject"}
@@ -1180,6 +1773,20 @@ export function EdgeEraserToolbar({
             </button>
             <button
               type="button"
+              onClick={() => eraser.setMode("lasso")}
+              title="Lasso Selection (1:1 Photoshop): Auto Object, Freehand, atau Polygonal"
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition",
+                eraser.mode === "lasso"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <LassoIcon className="size-3" />
+              Lasso
+            </button>
+            <button
+              type="button"
               onClick={() => eraser.setMode("pan")}
               title="Drag to pan (or hold Space)"
               className={cn(
@@ -1194,6 +1801,7 @@ export function EdgeEraserToolbar({
             </button>
           </div>
 
+          {eraser.mode !== "lasso" && (
           <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
             <span className="text-[11px] text-muted-foreground">Size</span>
             <button
@@ -1226,6 +1834,7 @@ export function EdgeEraserToolbar({
             </button>
             <span className="w-8 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
           </div>
+          )}
 
           {(eraser.mode === "blend" || eraser.mode === "clone") && (
             <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
@@ -1337,6 +1946,112 @@ export function EdgeEraserToolbar({
           </Button>
         </div>
       </div>
+      {eraser.mode === "lasso" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1">
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-md border bg-background/60 p-0.5">
+              <button
+                type="button"
+                onClick={() => eraser.setLassoSubMode("object")}
+                title="Auto Object Selection: lingkari kasar sekitar objek -> lepas -> otomatis mengikuti bentuk objek"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition",
+                  eraser.lassoSubMode === "object"
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <SparklesIcon className="size-3" />
+                Auto
+              </button>
+              <button
+                type="button"
+                onClick={() => eraser.setLassoSubMode("freehand")}
+                title="Freehand Lasso: tahan & seret bebas, lepas untuk buat Marching Ants"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition",
+                  eraser.lassoSubMode === "freehand"
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <LassoIcon className="size-3" />
+                Free
+              </button>
+              <button
+                type="button"
+                onClick={() => eraser.setLassoSubMode("polygonal")}
+                title="Polygonal Lasso: klik titik garis lurus -> klik awal / double-click"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition",
+                  eraser.lassoSubMode === "polygonal"
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <SplineIcon className="size-3" />
+                Poly
+              </button>
+            </div>
+            <div className="flex h-6 items-center gap-1.5 rounded-md border bg-background/60 px-2">
+              <span className="text-[11px] text-muted-foreground">Feather</span>
+              <div className="w-14 shrink-0">
+                <Slider
+                  min={0}
+                  max={16}
+                  step={1}
+                  value={[eraser.lassoFeather]}
+                  onValueChange={(vals) => {
+                    const next = Array.isArray(vals) ? vals[0] : vals
+                    if (typeof next === "number") eraser.setLassoFeather(next)
+                  }}
+                />
+              </div>
+              <span className="w-6 text-right font-mono text-[11px]">{eraser.lassoFeather}px</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {eraser.hasLassoSelection ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => eraser.applyLassoSelection("erase")}
+                  title="Hapus area di dalam seleksi (Delete)"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-destructive/50 bg-destructive/15 px-2.5 text-[11px] font-medium text-red-300 hover:bg-destructive/25"
+                >
+                  <Trash2Icon className="size-3" />
+                  Erase
+                </button>
+                <button
+                  type="button"
+                  onClick={() => eraser.applyLassoSelection("restore")}
+                  title="Pulihkan area asli di dalam seleksi"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  <PaintbrushIcon className="size-3" />
+                  Restore
+                </button>
+              </>
+            ) : (
+              <span className="text-[11px] text-muted-foreground">
+                {eraser.lassoSubMode === "polygonal"
+                  ? "Klik titik mengelilingi objek -> klik titik hijau / double-click"
+                  : "Tahan & lingkari objek -> lepas"}
+              </span>
+            )}
+            {(eraser.hasLassoSelection || eraser.lassoPointsCount > 0) && (
+              <button
+                type="button"
+                onClick={eraser.clearLassoSelection}
+                title="Deselect (Ctrl+D / Esc)"
+                className="inline-flex h-6 items-center gap-1 rounded-md border bg-background/60 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              >
+                Deselect
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </>
   )
 }

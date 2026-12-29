@@ -67,9 +67,11 @@ import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
 import {
   isTauriRuntime,
+  tauriLoadConnectionSettings,
   tauriProxyOpenAiDescribeStyle,
   tauriProxyOpenAiImages,
   tauriRunUpscale,
+  tauriSaveConnectionSettings,
 } from "@/lib/tauri-bridge"
 import { LogButton } from "@/components/log-button"
 import { SystemMonitorBadge } from "@/components/system-monitor-badge"
@@ -1107,6 +1109,7 @@ function clearStoredConnectionPreferences() {
   localStorage.removeItem(LEGACY_API_KEY_KEY)
   localStorage.removeItem(LEGACY_REMEMBER_KEY_KEY)
   localStorage.removeItem(LEGACY_ENDPOINT_KEY)
+  void tauriSaveConnectionSettings({ remember: false, apiKey: "", endpoint: DEFAULT_ENDPOINT })
 }
 
 function writeStoredConnectionPreferences({
@@ -1124,6 +1127,11 @@ function writeStoredConnectionPreferences({
   localStorage.removeItem(LEGACY_API_KEY_KEY)
   localStorage.removeItem(LEGACY_REMEMBER_KEY_KEY)
   localStorage.removeItem(LEGACY_ENDPOINT_KEY)
+  void tauriSaveConnectionSettings({
+    remember: true,
+    apiKey: preferences.apiKey,
+    endpoint: preferences.endpoint,
+  })
 }
 
 function makeSafeSaveFileName(fileName: string): string {
@@ -1507,12 +1515,27 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }, [localeOverride])
 
   useEffect(() => {
+    let cancelled = false
     const timeoutId = window.setTimeout(() => {
-      const preferences = readStoredConnectionPreferences()
+      void (async () => {
+        let preferences = readStoredConnectionPreferences()
+        if (isTauriRuntime()) {
+          const diskPrefs = await tauriLoadConnectionSettings()
+          if (cancelled) return
+          if (diskPrefs && diskPrefs.remember && diskPrefs.apiKey) {
+            preferences = {
+              version: 1,
+              remember: true,
+              apiKey: diskPrefs.apiKey,
+              endpoint: diskPrefs.endpoint.trim() || DEFAULT_ENDPOINT,
+            }
+          }
+        }
 
-      setRememberKey(preferences.remember)
-      setApiKey(preferences.apiKey)
-      setEndpoint(preferences.endpoint)
+        if (cancelled) return
+        setRememberKey(preferences.remember)
+        setApiKey(preferences.apiKey)
+        setEndpoint(preferences.endpoint)
 
       try {
         const storedOutput = localStorage.getItem(OUTPUT_PREFERENCES_KEY)
@@ -1550,10 +1573,14 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         // Ignore malformed custom presets in localStorage.
       }
 
-      setHasLoadedPreferences(true)
+        setHasLoadedPreferences(true)
+      })()
     }, 0)
 
-    return () => window.clearTimeout(timeoutId)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timeoutId)
+    }
   }, [])
 
   useEffect(() => {
@@ -8923,6 +8950,83 @@ const ZoomableImage = memo(function ZoomableImage({
                   />
                 )
               })()}
+              {eraser?.active &&
+                eraser.isLassoTool &&
+                eraser.lassoWidth > 0 &&
+                eraser.lassoHeight > 0 &&
+                (eraser.lassoSelection || eraser.lassoPoints.length > 0) && (
+                  <svg
+                    viewBox={`0 0 ${eraser.lassoWidth} ${eraser.lassoHeight}`}
+                    preserveAspectRatio="xMidYMid meet"
+                    style={{ zIndex: 45 }}
+                    className="pointer-events-none absolute inset-0 h-full w-full"
+                  >
+                    {eraser.lassoSelection ? (
+                      <>
+                        <polygon
+                          points={eraser.lassoSelection.map((p) => `${p.x},${p.y}`).join(" ")}
+                          fill="rgba(56, 189, 248, 0.14)"
+                          stroke="#000000"
+                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                        />
+                        <polygon
+                          points={eraser.lassoSelection.map((p) => `${p.x},${p.y}`).join(" ")}
+                          fill="none"
+                          stroke="#ffffff"
+                          strokeDasharray={`${Math.max(8, eraser.lassoWidth / 160)} ${Math.max(8, eraser.lassoWidth / 160)}`}
+                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                          className="fci-marching-ants"
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <polyline
+                          points={[
+                            ...eraser.lassoPoints,
+                            ...(eraser.lassoHoverPt ? [eraser.lassoHoverPt] : []),
+                          ]
+                            .map((p) => `${p.x},${p.y}`)
+                            .join(" ")}
+                          fill="none"
+                          stroke="#000000"
+                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                        />
+                        <polyline
+                          points={[
+                            ...eraser.lassoPoints,
+                            ...(eraser.lassoHoverPt ? [eraser.lassoHoverPt] : []),
+                          ]
+                            .map((p) => `${p.x},${p.y}`)
+                            .join(" ")}
+                          fill="none"
+                          stroke="#ffffff"
+                          strokeDasharray={`${Math.max(6, eraser.lassoWidth / 200)} ${Math.max(6, eraser.lassoWidth / 200)}`}
+                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                        />
+                        {eraser.lassoSubMode === "polygonal" &&
+                          eraser.lassoPoints.map((p, idx) => (
+                            <circle
+                              key={`${idx}-${p.x}-${p.y}`}
+                              cx={p.x}
+                              cy={p.y}
+                              r={
+                                idx === 0 && eraser.lassoPoints.length >= 3
+                                  ? Math.max(6, eraser.lassoWidth / 180)
+                                  : Math.max(3, eraser.lassoWidth / 380)
+                              }
+                              fill={
+                                idx === 0 && eraser.lassoPoints.length >= 3
+                                  ? "#22c55e"
+                                  : "#ffffff"
+                              }
+                              stroke="#000000"
+                              strokeWidth={Math.max(1.5, eraser.lassoWidth / 600)}
+                            />
+                          ))}
+                      </>
+                    )}
+                  </svg>
+                )}
               {eraser?.active ? (
                 <canvas
                   ref={eraserSubjectCanvasRef}
@@ -8941,7 +9045,13 @@ const ZoomableImage = memo(function ZoomableImage({
                       overlayOffsetX || overlayOffsetY
                         ? `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`
                         : undefined,
-                    cursor: eraser.isPanTool ? (eraser.isPanning ? "grabbing" : "grab") : "none",
+                    cursor: eraser.isPanTool
+                      ? eraser.isPanning
+                        ? "grabbing"
+                        : "grab"
+                      : eraser.isLassoTool
+                        ? "crosshair"
+                        : "none",
                   }}
                   className="absolute inset-0 h-full w-full touch-none object-contain"
                 />

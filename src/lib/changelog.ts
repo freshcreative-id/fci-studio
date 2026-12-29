@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.5",
+    title: "Photoshop-Style Lasso Selection & Persistent API Key Storage",
+    items: [
+      "Menambahkan tool Lasso 1:1 ala Photoshop di Subject Edge Eraser (Auto Object, Freehand, Polygonal) lengkap dengan animasi Marching Ants, Feather (0-16px), Erase/Restore, dan Deselect (Ctrl+D/Esc).",
+      "Menyimpan API key & endpoint secara permanen ke file AppData native (connection.json) via Rust agar tidak pernah hilang saat update versi atau ganti origin.",
+    ],
+  },
+  {
     version: "1.1.4",
     title: "Drag-and-Drop Fixes, Attachment Preview & Extract to Prompt Cache",
     items: [

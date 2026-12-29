@@ -18,15 +18,42 @@ export async function runSmartSelectPoint({
   box?: { minX: number; minY: number; maxX: number; maxY: number }
 }): Promise<{ maskBlob: Blob; previewUrl: string }> {
   const res = await fetch(imageSrc)
-  const imageBlob = await res.blob()
+  let imageBlob = await res.blob()
+
+  // Downscale >1024px images before sending to SlimSAM (encoder uses 1024x1024 anyway)
+  const srcBmp = await createImageBitmap(imageBlob)
+  try {
+    const maxDim = Math.max(srcBmp.width, srcBmp.height)
+    if (maxDim > 1024) {
+      const scale = 1024 / maxDim
+      const sw = Math.max(64, Math.round(srcBmp.width * scale))
+      const sh = Math.max(64, Math.round(srcBmp.height * scale))
+      const tmp = new OffscreenCanvas(sw, sh)
+      const tCtx = tmp.getContext("2d")
+      if (tCtx) {
+        tCtx.drawImage(srcBmp, 0, 0, sw, sh)
+        imageBlob = await tmp.convertToBlob({ type: "image/png" })
+      }
+      tmp.width = 0
+      tmp.height = 0
+    }
+  } finally {
+    srcBmp.close()
+  }
 
   const { maskBlob } = await new Promise<{ maskBlob: Blob }>((resolve, reject) => {
     const worker = getSamWorker()
     const id = ++jobCounter
+    const timer = setTimeout(() => {
+      worker.removeEventListener("message", handleMessage)
+      worker.removeEventListener("error", handleError)
+      reject(new Error("Smart select timed out."))
+    }, 20_000)
 
     const handleMessage = (event: MessageEvent) => {
       const msg = event.data
       if (!msg || msg.id !== id) return
+      clearTimeout(timer)
       worker.removeEventListener("message", handleMessage)
       worker.removeEventListener("error", handleError)
       if (msg.type === "error") {
@@ -37,6 +64,7 @@ export async function runSmartSelectPoint({
     }
 
     const handleError = (err: ErrorEvent) => {
+      clearTimeout(timer)
       worker.removeEventListener("message", handleMessage)
       worker.removeEventListener("error", handleError)
       reject(new Error(err.message || "Smart select worker error."))

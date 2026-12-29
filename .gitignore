@@ -44,6 +44,7 @@ next-env.d.ts
 
 # large local AI model weights (>100MB GitHub limit)
 /tools/birefnet/*.onnx
+/public/models/
 
 # vite & tauri build artifacts
 /dist/

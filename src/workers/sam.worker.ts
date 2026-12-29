@@ -5,6 +5,12 @@ import { AutoProcessor, RawImage, SamModel, env } from "@huggingface/transformer
 env.allowLocalModels = true
 env.localModelPath = "/models/"
 env.allowRemoteModels = false
+// Disable WASM pthreads/proxy so Tauri WebView2 (no COOP/COEP) never hangs spawning workers
+const onnxWasm = (env.backends as { onnx?: { wasm?: { numThreads?: number; proxy?: boolean } } })?.onnx?.wasm
+if (onnxWasm) {
+  onnxWasm.numThreads = 1
+  onnxWasm.proxy = false
+}
 
 const MODEL_ID = "Xenova/slimsam-77-uniform"
 
