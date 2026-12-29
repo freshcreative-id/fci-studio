@@ -187,3 +187,33 @@ export async function tauriProxyOpenAiDescribeStyle(params: {
     },
   })
 }
+
+export async function tauriLoadConnectionSettings(): Promise<{
+  remember: boolean
+  apiKey: string
+  endpoint: string
+} | null> {
+  if (!isTauriRuntime()) return null
+  try {
+    return await invokeTauri<{
+      remember: boolean
+      apiKey: string
+      endpoint: string
+    }>("load_connection_settings")
+  } catch {
+    return null
+  }
+}
+
+export async function tauriSaveConnectionSettings(payload: {
+  remember: boolean
+  apiKey: string
+  endpoint: string
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    await invokeTauri<void>("save_connection_settings", { payload })
+  } catch {
+    // Non-fatal fallback to localStorage
+  }
+}

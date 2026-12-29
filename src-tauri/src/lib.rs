@@ -153,6 +153,42 @@ async fn proxy_openai_describe_style(
     describe_style_images_request(payload).await
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionSettings {
+    remember: bool,
+    api_key: String,
+    endpoint: String,
+}
+
+fn connection_settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("connection.json"))
+}
+
+#[tauri::command]
+async fn load_connection_settings(app: AppHandle) -> Result<ConnectionSettings, String> {
+    let path = connection_settings_path(&app)?;
+    if let Ok(raw) = tokio::fs::read_to_string(path).await {
+        if let Ok(parsed) = serde_json::from_str::<ConnectionSettings>(&raw) {
+            return Ok(parsed);
+        }
+    }
+    Ok(ConnectionSettings::default())
+}
+
+#[tauri::command]
+async fn save_connection_settings(
+    app: AppHandle,
+    payload: ConnectionSettings,
+) -> Result<(), String> {
+    let path = connection_settings_path(&app)?;
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    tokio::fs::write(path, json).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>) {
     let res_dir = app.path().resource_dir().ok();
     let dev_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from);
@@ -233,6 +269,8 @@ pub fn run() {
             run_upscale,
             proxy_openai_images,
             proxy_openai_describe_style,
+            load_connection_settings,
+            save_connection_settings,
             updater_get_state,
             updater_check,
             updater_download,
