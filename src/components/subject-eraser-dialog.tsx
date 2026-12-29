@@ -4,7 +4,8 @@ import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
 import { matchRestoreCanvasTone, type ForegroundFit } from "@/lib/color-harmonize"
-import { tauriRunSam2Box, tauriUnloadSam2 } from "@/lib/tauri-bridge"
+import { canvasToSam2Rgb1024 } from "@/lib/smart-select"
+import { tauriRunSam2Prompt, tauriUnloadSam2 } from "@/lib/tauri-bridge"
 import {
   BlendIcon,
   CheckIcon,
@@ -476,31 +477,6 @@ function autoSelectObjectContour(
     contour: contour.length >= 4 ? contour : poly,
     maskRegion: { rx, ry, rw, rh, maskCanvas },
   }
-}
-
-function canvasToSam2Rgb1024(sourceCanvas: HTMLCanvasElement): Uint8Array {
-  const S = 1024
-  const tmp = document.createElement("canvas")
-  tmp.width = S
-  tmp.height = S
-  const tCtx = tmp.getContext("2d", { willReadFrequently: true })
-  const rgb = new Uint8Array(S * S * 3)
-  if (tCtx) {
-    tCtx.fillStyle = "#808080"
-    tCtx.fillRect(0, 0, S, S)
-    tCtx.drawImage(sourceCanvas, 0, 0, S, S)
-    const rgba = tCtx.getImageData(0, 0, S, S).data
-    for (let i = 0; i < S * S; i += 1) {
-      const s = i * 4
-      const d = i * 3
-      rgb[d] = rgba[s]
-      rgb[d + 1] = rgba[s + 1]
-      rgb[d + 2] = rgba[s + 2]
-    }
-  }
-  tmp.width = 0
-  tmp.height = 0
-  return rgb
 }
 
 function sam2Mask256ToRegion(
@@ -1225,6 +1201,48 @@ export function useInlineEdgeEraser({
     }
   }, [open, backgroundSrc, subjectSrc, cutoutOnly, editingExtraId, updateCursorOverlay])
 
+  const loadedShadowSrcRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    if (!open || cutoutOnly || isLoading || !shadowSrc || !dimensions) return
+    if (loadedShadowSrcRef.current === shadowSrc) return
+    let cancelled = false
+    const rafId = window.requestAnimationFrame(() => {
+      void loadBitmap(shadowSrc)
+        .then((shBitmap) => {
+          if (cancelled) {
+            shBitmap.close()
+            return
+          }
+          loadedShadowSrcRef.current = shadowSrc
+          const { width: w, height: h } = dimensions
+          const shOrig = origShadowRef.current ?? document.createElement("canvas")
+          shOrig.width = w
+          shOrig.height = h
+          const shCtx = shOrig.getContext("2d")
+          if (shCtx) {
+            shCtx.clearRect(0, 0, w, h)
+            shCtx.drawImage(shBitmap, 0, 0, w, h)
+          }
+          shBitmap.close()
+          origShadowRef.current = shOrig
+
+          if (!workShadowRef.current) {
+            const workShad = document.createElement("canvas")
+            workShad.width = w
+            workShad.height = h
+            workShadowRef.current = workShad
+          }
+          redrawLayer("shadow")
+        })
+        .catch(() => {})
+    })
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(rafId)
+    }
+  }, [open, cutoutOnly, isLoading, shadowSrc, dimensions, redrawLayer])
+
   useEffect(() => {
     if (!dimensions || !origSubjectRef.current) return
     redrawLayer("subject")
@@ -1599,7 +1617,7 @@ export function useInlineEdgeEraser({
             const rgb1024 = canvasToSam2Rgb1024(workCanvas)
             if (normBox.maxX > normBox.minX && normBox.maxY > normBox.minY) {
               setIsAutoSelecting(true)
-              void tauriRunSam2Box(samKey, rgb1024, normBox)
+              void tauriRunSam2Prompt(samKey, rgb1024, { box: normBox })
                 .then((maskBytes) => {
                   if (maskBytes) {
                     const samRes = sam2Mask256ToRegion(maskBytes, cw, ch)

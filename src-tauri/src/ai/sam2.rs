@@ -96,14 +96,12 @@ impl Sam2Engine {
         builder.commit_from_file(model_path).map_err(|e| e.to_string())
     }
 
-    pub async fn predict_box(
+    pub async fn predict_prompt(
         &self,
         image_key: &str,
         rgb_bytes: &[u8],
-        min_x: f32,
-        min_y: f32,
-        max_x: f32,
-        max_y: f32,
+        point: Option<(f32, f32)>,
+        bbox: Option<(f32, f32, f32, f32)>,
     ) -> Result<Vec<u8>, String> {
         let mut guard = self.inner.lock().await;
         let sam2_dir = guard
@@ -179,16 +177,29 @@ impl Sam2Engine {
             guard.decoder = Some(Self::build_cpu_session(&dec_path, guard.cpu_threads)?);
         }
 
-        let x1 = (min_x.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 2) as f32);
-        let y1 = (min_y.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 2) as f32);
-        let x2 = (max_x.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(x1 + 1.0, SAM_SIZE as f32);
-        let y2 = (max_y.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(y1 + 1.0, SAM_SIZE as f32);
-        let cx = (x1 + x2) * 0.5;
-        let cy = (y1 + y2) * 0.5;
-
-        let t_points = Tensor::from_array(([1usize, 1, 1, 2], vec![cx, cy])).map_err(|e| e.to_string())?;
-        let t_labels = Tensor::from_array(([1usize, 1, 1], vec![1i64])).map_err(|e| e.to_string())?;
-        let t_boxes = Tensor::from_array(([1usize, 1, 4], vec![x1, y1, x2, y2])).map_err(|e| e.to_string())?;
+        let (t_points, t_labels, t_boxes) = if let Some((min_x, min_y, max_x, max_y)) = bbox {
+            let x1 = (min_x.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 2) as f32);
+            let y1 = (min_y.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 2) as f32);
+            let x2 = (max_x.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(x1 + 1.0, SAM_SIZE as f32);
+            let y2 = (max_y.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(y1 + 1.0, SAM_SIZE as f32);
+            let cx = (x1 + x2) * 0.5;
+            let cy = (y1 + y2) * 0.5;
+            (
+                Tensor::from_array(([1usize, 1, 1, 2], vec![cx, cy])).map_err(|e| e.to_string())?,
+                Tensor::from_array(([1usize, 1, 1], vec![1i64])).map_err(|e| e.to_string())?,
+                Tensor::from_array(([1usize, 1, 4], vec![x1, y1, x2, y2])).map_err(|e| e.to_string())?,
+            )
+        } else if let Some((px, py)) = point {
+            let sx = (px.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 1) as f32);
+            let sy = (py.clamp(0.0, 1.0) * SAM_SIZE as f32).clamp(0.0, (SAM_SIZE - 1) as f32);
+            (
+                Tensor::from_array(([1usize, 1, 1, 2], vec![sx, sy])).map_err(|e| e.to_string())?,
+                Tensor::from_array(([1usize, 1, 1], vec![1i64])).map_err(|e| e.to_string())?,
+                Tensor::from_array(([1usize, 0, 4], Vec::<f32>::new())).map_err(|e| e.to_string())?,
+            )
+        } else {
+            return Err("SAM2 requires a point or bounding box prompt".to_string());
+        };
 
         let (emb0, emb1, emb2) = {
             let c = guard

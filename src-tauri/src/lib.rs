@@ -137,14 +137,26 @@ async fn run_cutout(state: State<'_, AppState>, request: Request<'_>) -> Result<
 #[tauri::command]
 async fn run_sam2_box(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
     let image_key = header_str(&request, "x-image-key")?.to_string();
-    let min_x: f32 = header_str(&request, "x-min-x")?.parse().map_err(|_| "Invalid x-min-x".to_string())?;
-    let min_y: f32 = header_str(&request, "x-min-y")?.parse().map_err(|_| "Invalid x-min-y".to_string())?;
-    let max_x: f32 = header_str(&request, "x-max-x")?.parse().map_err(|_| "Invalid x-max-x".to_string())?;
-    let max_y: f32 = header_str(&request, "x-max-y")?.parse().map_err(|_| "Invalid x-max-y".to_string())?;
+    let parse_opt = |k: &str| -> Option<f32> {
+        header_str(&request, k).ok().and_then(|s| s.parse::<f32>().ok())
+    };
+    let bbox = match (
+        parse_opt("x-min-x"),
+        parse_opt("x-min-y"),
+        parse_opt("x-max-x"),
+        parse_opt("x-max-y"),
+    ) {
+        (Some(x1), Some(y1), Some(x2), Some(y2)) => Some((x1, y1, x2, y2)),
+        _ => None,
+    };
+    let point = match (parse_opt("x-point-x"), parse_opt("x-point-y")) {
+        (Some(px), Some(py)) => Some((px, py)),
+        _ => None,
+    };
     let rgb = raw_body_bytes(&request)?;
     let mask = state
         .sam2
-        .predict_box(&image_key, &rgb, min_x, min_y, max_x, max_y)
+        .predict_prompt(&image_key, &rgb, point, bbox)
         .await?;
     Ok(Response::new(mask))
 }

@@ -4305,7 +4305,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             historyKey: activeHistoryKey,
             imageIndex: selectedImageIndex,
           })
-        } else if (selectedImage.backgroundLayerSrc) {
+        } else if (selectedImage.backgroundLayerSrc && !shadowLiveBusyRef.current) {
+          shadowLiveBusyRef.current = true
           void generateSubjectShadowLayer(subjectSrc, selectedImage.backgroundLayerSrc, {
             ...nextSettings,
             autoFit: false,
@@ -4318,6 +4319,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               )
             })
             .catch(() => {})
+            .finally(() => {
+              shadowLiveBusyRef.current = false
+            })
         }
       }
       return
@@ -8928,6 +8932,22 @@ const ZoomableImage = memo(function ZoomableImage({
                 const ex = editingExtra ? editingExtra.offsetX : shadowOffsetX
                 const ey = editingExtra ? editingExtra.offsetY : shadowOffsetY
                 const es = editingExtra ? (editingExtra.scale ?? 100) / 100 : 1
+                let extraFilter: string | undefined
+                if (editingExtra) {
+                  const b = editingExtra.brightness ?? 100
+                  const hl = editingExtra.highlights ?? 0
+                  const c = editingExtra.contrast ?? 100
+                  const s = editingExtra.saturation ?? 100
+                  const wrm = editingExtra.warmth ?? 0
+                  const fp: string[] = []
+                  if (b !== 100) fp.push(`brightness(${b}%)`)
+                  if (hl !== 0) fp.push(`url(#fci-hl-extra-${editingExtra.id})`)
+                  if (c !== 100) fp.push(`contrast(${c}%)`)
+                  if (s !== 100) fp.push(`saturate(${s}%)`)
+                  if (wrm > 0) fp.push(`sepia(${(wrm * 0.35).toFixed(1)}%)`)
+                  if (wrm < 0) fp.push(`hue-rotate(${(wrm * 0.25).toFixed(1)}deg)`)
+                  extraFilter = fp.length ? fp.join(" ") : undefined
+                }
                 return (
                   <canvas
                     ref={eraserShadowCanvasRef}
@@ -8935,6 +8955,7 @@ const ZoomableImage = memo(function ZoomableImage({
                       zIndex: zIndexFor(
                         eraser.editingExtraId ? `extra:${eraser.editingExtraId}` : "shadow"
                       ),
+                      filter: extraFilter,
                       opacity: editingExtra
                         ? editingExtra.opacity / 100
                         : shadowSrc

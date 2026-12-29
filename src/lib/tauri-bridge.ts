@@ -36,21 +36,27 @@ export async function tauriRunCutout(rgbBytes: Uint8Array): Promise<Uint8Array |
   return new Uint8Array(buf)
 }
 
-export async function tauriRunSam2Box(
+export async function tauriRunSam2Prompt(
   imageKey: string,
   rgb1024Bytes: Uint8Array,
-  box: { minX: number; minY: number; maxX: number; maxY: number }
+  prompt: {
+    point?: { x: number; y: number }
+    box?: { minX: number; minY: number; maxX: number; maxY: number }
+  }
 ): Promise<Uint8Array | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("run_sam2_box", rgb1024Bytes, {
-    headers: {
-      "x-image-key": imageKey,
-      "x-min-x": String(box.minX),
-      "x-min-y": String(box.minY),
-      "x-max-x": String(box.maxX),
-      "x-max-y": String(box.maxY),
-    },
-  })
+  const headers: Record<string, string> = { "x-image-key": imageKey }
+  if (prompt.box) {
+    headers["x-min-x"] = String(prompt.box.minX)
+    headers["x-min-y"] = String(prompt.box.minY)
+    headers["x-max-x"] = String(prompt.box.maxX)
+    headers["x-max-y"] = String(prompt.box.maxY)
+  }
+  if (prompt.point) {
+    headers["x-point-x"] = String(prompt.point.x)
+    headers["x-point-y"] = String(prompt.point.y)
+  }
+  const buf = await invokeTauri<ArrayBuffer>("run_sam2_box", rgb1024Bytes, { headers })
   return new Uint8Array(buf)
 }
 

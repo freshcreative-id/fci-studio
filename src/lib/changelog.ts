@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.7",
+    title: "Unified SAM 2.1 Region/Lasso & Live Edge Eraser Sliders",
+    items: [
+      "Menyatukan Region Smart Select (point & box) dan Lasso -> Auto ke satu jalur bersih SAM 2.1 Hiera Tiny (Rust) tanpa duplikasi kode.",
+      "Memperbaiki semua slider Shadow & Extra Layer agar tetap live dan mulus (realtime RAF coalescing) saat Edge Eraser sedang aktif.",
+    ],
+  },
+  {
     version: "1.1.6",
     title: "SAM 2.1 Hiera Tiny Object Selection (Native Rust Engine)",
     items: [
