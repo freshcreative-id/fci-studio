@@ -8975,11 +8975,35 @@ const ZoomableImage = memo(function ZoomableImage({
                 eraser.isLassoTool &&
                 eraser.lassoWidth > 0 &&
                 eraser.lassoHeight > 0 &&
-                (eraser.lassoSelection || eraser.lassoPoints.length > 0) && (
+                (eraser.lassoSelection || eraser.lassoPoints.length > 0) && (() => {
+                  const editingExtra = eraser.editingExtraId
+                    ? (extraLayers ?? []).find((l) => l.id === eraser.editingExtraId)
+                    : undefined
+                  const lx =
+                    eraser.editTarget === "shadow"
+                      ? editingExtra
+                        ? editingExtra.offsetX
+                        : shadowOffsetX
+                      : overlayOffsetX
+                  const ly =
+                    eraser.editTarget === "shadow"
+                      ? editingExtra
+                        ? editingExtra.offsetY
+                        : shadowOffsetY
+                      : overlayOffsetY
+                  const ls =
+                    eraser.editTarget === "shadow" && editingExtra
+                      ? (editingExtra.scale ?? 100) / 100
+                      : 1
+                  const lassoTransform =
+                    lx || ly || ls !== 1
+                      ? `translate(${lx}%, ${ly}%) scale(${ls})`
+                      : undefined
+                  return (
                   <svg
                     viewBox={`0 0 ${eraser.lassoWidth} ${eraser.lassoHeight}`}
                     preserveAspectRatio="xMidYMid meet"
-                    style={{ zIndex: 45 }}
+                    style={{ zIndex: 45, transform: lassoTransform }}
                     className="pointer-events-none absolute inset-0 h-full w-full"
                   >
                     {eraser.lassoSelection ? (
@@ -9047,7 +9071,8 @@ const ZoomableImage = memo(function ZoomableImage({
                       </>
                     )}
                   </svg>
-                )}
+                  )
+                })()}
               {eraser?.active ? (
                 <canvas
                   ref={eraserSubjectCanvasRef}

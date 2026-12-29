@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.8",
+    title: "1:1 Shadow/Extra Layer Alignment in Edge Eraser",
+    items: [
+      "Menambahkan transformasi koordinat SVG Lasso / Marching Ants agar tetap pas 1:1 dengan offset & scale layer Shadow, Extra Layer, dan Subject.",
+      "Menghilangkan patah-patah saat menggeser slider geometri Shadow & Extra Layer di mode Edge Eraser dengan realtime RAF coalescing.",
+    ],
+  },
+  {
     version: "1.1.7",
     title: "Unified SAM 2.1 Region/Lasso & Live Edge Eraser Sliders",
     items: [
