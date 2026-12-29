@@ -34,12 +34,12 @@ function refineAlphaMask(src: Uint8Array, mw: number, mh: number): Uint8Array {
   const out = new Uint8Array(pixelCount)
   for (let i = 0; i < pixelCount; i += 1) {
     const a = src[i] ?? 0
-    if (a <= 8) {
+    if (a <= 16) {
       out[i] = 0
-    } else if (a >= 248) {
+    } else if (a >= 244) {
       out[i] = 255
     } else {
-      out[i] = Math.round(((a - 8) / (248 - 8)) * 255)
+      out[i] = Math.round(((a - 16) / (244 - 16)) * 255)
     }
   }
   return out
@@ -191,9 +191,12 @@ function hasNonEmptyMask(mask: Uint8Array, minForegroundPixels = 16): boolean {
  * Removes the background using server-side BiRefNet (onnxruntime-node)
  * and returns a transparent PNG Blob at original camera resolution.
  */
-export async function removeBackgroundCutout(originalFile: File): Promise<Blob> {
+export async function removeBackgroundCutout(
+  originalFile: File,
+  options?: { bypassCache?: boolean }
+): Promise<Blob> {
   const cacheKey = `${originalFile.name}-${originalFile.size}-${originalFile.lastModified}`
-  const cached = cutoutBlobCache.get(cacheKey)
+  const cached = options?.bypassCache ? undefined : cutoutBlobCache.get(cacheKey)
   if (cached) {
     return cached
   }

@@ -77,8 +77,8 @@ fn guided_refine_alpha(data: &mut [u8], w: usize, h: usize) {
     if n < 64 {
         return;
     }
-    let radius = (w.max(h) / 1024).clamp(2, 5);
-    let eps = 0.0025f32;
+    let radius = (w.max(h) / 2048).clamp(1, 2);
+    let eps = 0.0008f32;
 
     let mut guide = vec![0.0f32; n];
     let mut p = vec![0.0f32; n];
@@ -130,16 +130,24 @@ fn guided_refine_alpha(data: &mut [u8], w: usize, h: usize) {
     drop(a_buf);
     drop(b_buf);
 
-    // Trimap-gated update: only refine boundary transition band, keep solid interior/exterior untouched
+    // Trimap-gated update: sharpen transition band & strip outer feather halo (< 45 -> 0)
     data.par_chunks_exact_mut(4)
         .enumerate()
         .for_each(|(i, px)| {
             let mp = mean_p[i];
             let orig_a = p[i];
+            let mut a_f = orig_a;
             if (orig_a > 0.01 && orig_a < 0.99) || (mp > 0.02 && mp < 0.98) {
-                let q = (mean_a[i] * guide[i] + mean_b[i]).clamp(0.0, 1.0);
-                px[3] = (q * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                a_f = (mean_a[i] * guide[i] + mean_b[i]).clamp(0.0, 1.0);
             }
+            let a_u8 = (a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            px[3] = if a_u8 <= 28 {
+                0
+            } else if a_u8 >= 238 {
+                255
+            } else {
+                (((a_u8 as f32 - 28.0) / (238.0 - 28.0)) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            };
         });
 }
 
@@ -183,7 +191,7 @@ pub fn decontaminate_edges_rgba(data: &mut [u8], w: usize, h: usize) {
                     let n_row = (ny as usize) * w;
                     for nx in x_min..=x_max {
                         let n_idx = (n_row + (nx as usize)) * 4;
-                        if src[n_idx + 3] < 245 {
+                        if src[n_idx + 3] < 248 {
                             continue;
                         }
                         let dx = nx - xi;
@@ -199,7 +207,7 @@ pub fn decontaminate_edges_rgba(data: &mut [u8], w: usize, h: usize) {
                 }
 
                 if let Some(b_idx) = best_idx {
-                    let weight = ((242.0 - a as f32) / 242.0) * 0.82;
+                    let weight = ((242.0 - a as f32) / 242.0) * 0.68;
                     let keep = 1.0 - weight;
                     row_out[off] = ((row_out[off] as f32) * keep + (src[b_idx] as f32) * weight + 0.5) as u8;
                     row_out[off + 1] =

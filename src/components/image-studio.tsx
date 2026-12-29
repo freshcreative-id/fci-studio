@@ -6861,6 +6861,64 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 <EraserIcon data-icon="inline-start" />
                                 Clean Subject Edge (Eraser)
                               </Button>
+                              {adjustLayer === "subject" && activePreviewUpload?.file && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  title="Crop ulang subjek dari foto asli tanpa generate ulang background"
+                                  className="h-7 shrink-0 px-2.5 text-xs"
+                                  onClick={() => {
+                                    const file = activePreviewUpload.file
+                                    const targetHistoryKey = activeHistoryKey
+                                    const targetImageIndex = selectedImageIndex
+                                    const toastId = toast.loading("Re-cropping subject...")
+                                    void (async () => {
+                                      try {
+                                        const { removeBackgroundCutout } = await import(
+                                          "@/lib/subject-composite"
+                                        )
+                                        const cutoutBlob = await removeBackgroundCutout(file, {
+                                          bypassCache: true,
+                                        })
+                                        const cutoutDataUrl = await blobToDataUrl(cutoutBlob)
+                                        let finalSubjectSrc = cutoutDataUrl
+                                        let nextSubjectFit = selectedImage?.subjectFit
+                                        let nextSrc = selectedImage?.src
+                                        if (selectedImage?.backgroundLayerSrc) {
+                                          const matched = await harmonizeSubjectWithBackground(
+                                            cutoutDataUrl,
+                                            selectedImage.backgroundLayerSrc,
+                                            0.55,
+                                            { cleanPlate: true, originalSrc: activePreviewUpload.url }
+                                          )
+                                          finalSubjectSrc = matched.subjectLayerSrc
+                                          nextSubjectFit = matched.subjectFit ?? nextSubjectFit
+                                          nextSrc = matched.compositedSrc
+                                        }
+                                        updateSelectedImageLayersState(
+                                          (img) => ({
+                                            ...img,
+                                            src: nextSrc ?? img.src,
+                                            subjectLayerSrc: finalSubjectSrc,
+                                            subjectFit: nextSubjectFit,
+                                          }),
+                                          { historyKey: targetHistoryKey, imageIndex: targetImageIndex }
+                                        )
+                                        toast.success("Subject re-cropped!", { id: toastId })
+                                      } catch (err) {
+                                        toast.error(
+                                          err instanceof Error ? err.message : "Re-crop failed.",
+                                          { id: toastId }
+                                        )
+                                      }
+                                    })()
+                                  }}
+                                >
+                                  <ScissorsIcon className="size-3.5" />
+                                  Re-crop
+                                </Button>
+                              )}
                               {!(selectedImage?.backgroundLayerSrc && adjustLayer === "subject") && (
                                 <Button
                                   type="button"

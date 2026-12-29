@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.11",
+    title: "Crisper Cutout Edges (Zero Feather Halo) & Re-crop Button",
+    items: [
+      "Memperketat Fast Guided Filter (radius 1-2px, eps 0.0008) dan threshold alpha (28-238 di Rust, 16-244 di UI) agar tepi subjek tegas tanpa sisa feather halo putih.",
+      "Menambahkan tombol Re-crop di tab Adjust -> Subject untuk crop ulang subjek in-place (Rp 0 tanpa generate ulang background & shadow).",
+    ],
+  },
+  {
     version: "1.1.10",
     title: "Realtime Zero-Lag Shadow Restore (RAF + Uint32Array)",
     items: [
