@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.10",
+    title: "Realtime Zero-Lag Shadow Restore (RAF + Uint32Array)",
+    items: [
+      "Mengoptimalkan Restore pada layer Shadow dengan requestAnimationFrame coalescing dan salinan piksel Uint32Array single-pass agar tampil realtime 60fps tanpa efek gelap, tanpa cincin donat, dan tetap ringan di PC/laptop low-end.",
+    ],
+  },
+  {
     version: "1.1.9",
     title: "Exact Shadow Restore & GPU-Safe Non-Clipped Capsule Brush",
     items: [

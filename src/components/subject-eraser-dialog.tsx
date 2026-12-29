@@ -587,7 +587,8 @@ function sam2Mask256ToRegion(
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   origSubject: HTMLCanvasElement,
-  stroke: BrushStroke
+  stroke: BrushStroke,
+  mirrorCtx?: CanvasRenderingContext2D | null
 ) {
   if (stroke.points.length === 0) return
 
@@ -770,56 +771,104 @@ function paintStroke(
     return
   }
 
-  // Restore mode: composite origSubject via a non-clipped capsule mask (destination-out + source-over)
-  // so laptop GPUs never hit ctx.clip() anti-alias rings AND semi-transparent Shadow never stacks alpha.
+  if (stroke.strength === 1) {
+    // Shadow Restore: single-pass Uint32Array pixel copy with mirrorCtx blit (0 GPU stall, 0 donut rings)
+    const origCtx = origSubject.getContext("2d", { willReadFrequently: true })
+    if (!origCtx) return
+    const radius = stroke.size / 2
+    const r2 = radius * radius
+    const pad = 1
+    for (let i = 0; i < stroke.points.length; i += 1) {
+      const a = stroke.points[i]
+      const prev = i > 0 ? stroke.points[i - 1] : a
+      const minX = Math.max(0, Math.floor(Math.min(prev.x, a.x) - radius - pad))
+      const minY = Math.max(0, Math.floor(Math.min(prev.y, a.y) - radius - pad))
+      const maxX = Math.min(ctx.canvas.width, Math.ceil(Math.max(prev.x, a.x) + radius + pad))
+      const maxY = Math.min(ctx.canvas.height, Math.ceil(Math.max(prev.y, a.y) + radius + pad))
+      const bw = maxX - minX
+      const bh = maxY - minY
+      if (bw <= 0 || bh <= 0) continue
+
+      const dstImg = ctx.getImageData(minX, minY, bw, bh)
+      const dst32 = new Uint32Array(dstImg.data.buffer)
+      const src32 = new Uint32Array(origCtx.getImageData(minX, minY, bw, bh).data.buffer)
+      const segDx = a.x - prev.x
+      const segDy = a.y - prev.y
+      const segLen2 = segDx * segDx + segDy * segDy
+
+      for (let y = 0; y < bh; y += 1) {
+        const py = minY + y + 0.5
+        const rowOff = y * bw
+        if (segLen2 <= 0.25) {
+          const dy = py - a.y
+          const rem = r2 - dy * dy
+          if (rem <= 0) continue
+          const hw = Math.sqrt(rem)
+          const x0 = Math.max(0, Math.ceil(a.x - hw - minX - 0.5))
+          const x1 = Math.min(bw - 1, Math.floor(a.x + hw - minX - 0.5))
+          for (let x = x0; x <= x1; x += 1) {
+            dst32[rowOff + x] = src32[rowOff + x]
+          }
+        } else {
+          for (let x = 0; x < bw; x += 1) {
+            const px = minX + x + 0.5
+            let t = ((px - prev.x) * segDx + (py - prev.y) * segDy) / segLen2
+            if (t < 0) t = 0
+            else if (t > 1) t = 1
+            const dx = px - (prev.x + segDx * t)
+            const dy = py - (prev.y + segDy * t)
+            if (dx * dx + dy * dy <= r2) {
+              dst32[rowOff + x] = src32[rowOff + x]
+            }
+          }
+        }
+      }
+      ctx.putImageData(dstImg, minX, minY)
+      if (mirrorCtx) {
+        mirrorCtx.putImageData(dstImg, minX, minY)
+      }
+    }
+    return
+  }
+
+  // Subject Restore mode: fast GPU radial stamp (zero getImageData stall).
   const radius = stroke.size / 2
-  const pad = 2
+  const diam = Math.max(4, Math.ceil(stroke.size))
+  const stamp = getCloneStampCanvas(diam)
+  const sCtx = stamp?.getContext("2d")
+  if (!stamp || !sCtx) return
+  const stepSpacing = Math.max(2, radius * 0.25)
+
+  ctx.save()
+  ctx.globalCompositeOperation = "source-over"
   for (let i = 0; i < stroke.points.length; i += 1) {
     const a = stroke.points[i]
     const prev = i > 0 ? stroke.points[i - 1] : a
-    const minX = Math.max(0, Math.floor(Math.min(prev.x, a.x) - radius - pad))
-    const minY = Math.max(0, Math.floor(Math.min(prev.y, a.y) - radius - pad))
-    const maxX = Math.min(ctx.canvas.width, Math.ceil(Math.max(prev.x, a.x) + radius + pad))
-    const maxY = Math.min(ctx.canvas.height, Math.ceil(Math.max(prev.y, a.y) + radius + pad))
-    const bw = maxX - minX
-    const bh = maxY - minY
-    if (bw <= 0 || bh <= 0) continue
+    const dist = Math.hypot(a.x - prev.x, a.y - prev.y)
+    const steps = Math.max(1, Math.ceil(dist / stepSpacing))
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps
+      const cx = prev.x + (a.x - prev.x) * t
+      const cy = prev.y + (a.y - prev.y) * t
+      const sx = cx - radius
+      const sy = cy - radius
 
-    if (!cloneStampCanvas) cloneStampCanvas = document.createElement("canvas")
-    if (cloneStampCanvas.width !== bw) cloneStampCanvas.width = bw
-    if (cloneStampCanvas.height !== bh) cloneStampCanvas.height = bh
-    const sCtx = cloneStampCanvas.getContext("2d")
-    if (!sCtx) continue
+      sCtx.clearRect(0, 0, diam, diam)
+      sCtx.globalCompositeOperation = "source-over"
+      sCtx.drawImage(origSubject, sx, sy, diam, diam, 0, 0, diam, diam)
 
-    sCtx.clearRect(0, 0, bw, bh)
-    sCtx.globalCompositeOperation = "source-over"
-    sCtx.drawImage(origSubject, minX, minY, bw, bh, 0, 0, bw, bh)
-    sCtx.globalCompositeOperation = "destination-in"
-    sCtx.lineCap = "round"
-    sCtx.lineJoin = "round"
-    sCtx.lineWidth = stroke.size
-    sCtx.strokeStyle = "#000000"
-    const ax = a.x === prev.x && a.y === prev.y ? a.x + 0.01 : a.x
-    sCtx.beginPath()
-    sCtx.moveTo(prev.x - minX, prev.y - minY)
-    sCtx.lineTo(ax - minX, a.y - minY)
-    sCtx.stroke()
+      sCtx.globalCompositeOperation = "destination-in"
+      const r = diam / 2
+      const grad = sCtx.createRadialGradient(r, r, r * 0.72, r, r, r)
+      grad.addColorStop(0, "rgba(0,0,0,1)")
+      grad.addColorStop(1, "rgba(0,0,0,0)")
+      sCtx.fillStyle = grad
+      sCtx.fillRect(0, 0, diam, diam)
 
-    ctx.save()
-    ctx.globalCompositeOperation = "destination-out"
-    ctx.lineCap = "round"
-    ctx.lineJoin = "round"
-    ctx.lineWidth = stroke.size
-    ctx.strokeStyle = "#000000"
-    ctx.beginPath()
-    ctx.moveTo(prev.x, prev.y)
-    ctx.lineTo(ax, a.y)
-    ctx.stroke()
-
-    ctx.globalCompositeOperation = "source-over"
-    ctx.drawImage(cloneStampCanvas, minX, minY)
-    ctx.restore()
+      ctx.drawImage(stamp, sx, sy, diam, diam)
+    }
   }
+  ctx.restore()
 }
 
 export function useInlineEdgeEraser({
@@ -859,6 +908,8 @@ export function useInlineEdgeEraser({
   const cloneSourceRef = useRef<StrokePoint | null>(null)
   const [hasCloneSource, setHasCloneSource] = useState(false)
   const activeStrokeRef = useRef<BrushStroke | null>(null)
+  const shadowRestoreRafRef = useRef<number | null>(null)
+  const shadowRestoreFlushedLenRef = useRef<number>(0)
   const undoRedoRef = useRef<{ undo: () => void; redo: () => void }>({
     undo: () => {},
     redo: () => {},
@@ -983,15 +1034,13 @@ export function useInlineEdgeEraser({
       const work = layer === "shadow" ? workShadowRef.current : workSubjectRef.current
       const orig = layer === "shadow" ? origShadowRef.current : origSubjectRef.current
       if (!work || !orig) return
-      const ctx = work.getContext("2d")
+      const ctx = work.getContext("2d", layer === "shadow" ? { willReadFrequently: true } : undefined)
       if (!ctx) return
       ctx.clearRect(0, 0, work.width, work.height)
       ctx.drawImage(orig, 0, 0)
       const strokes = layer === "shadow" ? shadowStrokesRef.current : strokesRef.current
       const restoreSrc =
-        layer === "shadow"
-          ? (shadowRestoreSourceRef.current ?? orig)
-          : (restoreSourceRef.current ?? orig)
+        layer === "shadow" ? orig : (restoreSourceRef.current ?? orig)
       for (const stroke of strokes) {
         paintStroke(ctx, stroke.mode === "clone" ? orig : restoreSrc, stroke)
       }
@@ -1084,7 +1133,7 @@ export function useInlineEdgeEraser({
           const shOrigCanvas = document.createElement("canvas")
           shOrigCanvas.width = w
           shOrigCanvas.height = h
-          const shCtx = shOrigCanvas.getContext("2d")
+          const shCtx = shOrigCanvas.getContext("2d", { willReadFrequently: true })
           if (shCtx) {
             shCtx.drawImage(shBitmap, 0, 0, w, h)
           }
@@ -1094,7 +1143,7 @@ export function useInlineEdgeEraser({
           const workShad = document.createElement("canvas")
           workShad.width = w
           workShad.height = h
-          const workShadCtx = workShad.getContext("2d")
+          const workShadCtx = workShad.getContext("2d", { willReadFrequently: true })
           if (workShadCtx) {
             workShadCtx.drawImage(shOrigCanvas, 0, 0)
           }
@@ -1235,7 +1284,7 @@ export function useInlineEdgeEraser({
           const shOrig = origShadowRef.current ?? document.createElement("canvas")
           shOrig.width = w
           shOrig.height = h
-          const shCtx = shOrig.getContext("2d")
+          const shCtx = shOrig.getContext("2d", { willReadFrequently: true })
           if (shCtx) {
             shCtx.clearRect(0, 0, w, h)
             shCtx.drawImage(shBitmap, 0, 0, w, h)
@@ -1510,7 +1559,12 @@ export function useInlineEdgeEraser({
                 ? "clone"
                 : "erase",
         size: getImageBrushSize(),
-        strength: mode === "blend" || mode === "clone" ? blendStrength : undefined,
+        strength:
+          mode === "blend" || mode === "clone"
+            ? blendStrength
+            : mode === "restore" && editTarget === "shadow"
+              ? 1
+              : undefined,
         cloneOffset,
         points: [pt],
       }
@@ -1519,9 +1573,17 @@ export function useInlineEdgeEraser({
         editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
       const strokeSrc = stroke.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
-      if (workCtx) paintStroke(workCtx, strokeSrc, stroke)
       const displayCtx = displayCanvas?.getContext("2d")
-      if (displayCtx) paintStroke(displayCtx, strokeSrc, stroke)
+      if (stroke.mode === "restore" && stroke.strength === 1) {
+        shadowRestoreFlushedLenRef.current = 0
+        if (workCtx) {
+          paintStroke(workCtx, strokeSrc, stroke, displayCtx)
+          shadowRestoreFlushedLenRef.current = 1
+        }
+      } else {
+        if (workCtx) paintStroke(workCtx, strokeSrc, stroke)
+        if (displayCtx) paintStroke(displayCtx, strokeSrc, stroke)
+      }
     },
     [
       blendStrength,
@@ -1577,20 +1639,44 @@ export function useInlineEdgeEraser({
 
       const prev = active.points[active.points.length - 1]
       active.points.push(pt)
-      const segment: BrushStroke = {
-        mode: active.mode,
-        size: active.size,
-        strength: active.strength,
-        cloneOffset: active.cloneOffset,
-        points: [prev, pt],
-      }
       const restoreSrc =
         editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
-      const strokeSrc = segment.mode === "clone" ? orig : restoreSrc
+      const strokeSrc = active.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
-      if (workCtx) paintStroke(workCtx, strokeSrc, segment)
       const displayCtx = displayCanvas?.getContext("2d")
-      if (displayCtx) paintStroke(displayCtx, strokeSrc, segment)
+      if (active.mode === "restore" && active.strength === 1) {
+        // Coalesce high-frequency pointermove events to 1 realtime Uint32Array pass per vsync frame
+        if (shadowRestoreRafRef.current === null) {
+          shadowRestoreRafRef.current = window.requestAnimationFrame(() => {
+            shadowRestoreRafRef.current = null
+            const cur = activeStrokeRef.current
+            if (!cur || cur.mode !== "restore" || cur.strength !== 1) return
+            const startIdx = Math.max(0, shadowRestoreFlushedLenRef.current - 1)
+            if (cur.points.length <= startIdx + 1) return
+            const batch: BrushStroke = {
+              ...cur,
+              points: cur.points.slice(startIdx),
+            }
+            const wCtx = workShadowRef.current?.getContext("2d")
+            const dCtx = displayShadowRef.current?.getContext("2d")
+            const sOrig = origShadowRef.current
+            if (wCtx && sOrig) {
+              paintStroke(wCtx, sOrig, batch, dCtx)
+              shadowRestoreFlushedLenRef.current = cur.points.length
+            }
+          })
+        }
+      } else {
+        const segment: BrushStroke = {
+          mode: active.mode,
+          size: active.size,
+          strength: active.strength,
+          cloneOffset: active.cloneOffset,
+          points: [prev, pt],
+        }
+        if (workCtx) paintStroke(workCtx, strokeSrc, segment)
+        if (displayCtx) paintStroke(displayCtx, strokeSrc, segment)
+      }
     },
     [editTarget, getScaledPoint, mode, onPanChange, updateCursorOverlay]
   )
@@ -1673,8 +1759,26 @@ export function useInlineEdgeEraser({
     if (!active) return
     activeStrokeRef.current = null
     if (editTarget === "shadow") {
+      if (shadowRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(shadowRestoreRafRef.current)
+        shadowRestoreRafRef.current = null
+      }
       shadowStrokesRef.current.push(active)
       shadowRedoStackRef.current = []
+      if (active.mode === "restore" && active.strength === 1) {
+        const startIdx = Math.max(0, shadowRestoreFlushedLenRef.current - 1)
+        const workCtx = workShadowRef.current?.getContext("2d")
+        const displayCtx = displayShadowRef.current?.getContext("2d")
+        const orig = origShadowRef.current
+        if (workCtx && orig && active.points.length > startIdx + 1) {
+          paintStroke(
+            workCtx,
+            orig,
+            { ...active, points: active.points.slice(startIdx) },
+            displayCtx
+          )
+        }
+      }
     } else {
       strokesRef.current.push(active)
       redoStackRef.current = []
