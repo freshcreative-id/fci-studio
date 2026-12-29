@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.6",
+    title: "SAM 2.1 Hiera Tiny Object Selection (Native Rust Engine)",
+    items: [
+      "Menambahkan mesin SAM 2.1 Hiera Tiny (onnx-community/sam2.1-hiera-tiny-ONNX) langsung di Rust (ort multi-core) untuk Lasso -> Auto agar seleksi objek sepresisi Object Selection Tool Photoshop.",
+      "Encoder SAM 2.1 berjalan 1x per foto lalu langsung di-unload dari RAM, dan seluruh cache SAM 2.1 dibersihkan otomatis saat keluar dari Edge Eraser.",
+    ],
+  },
+  {
     version: "1.1.5",
     title: "Photoshop-Style Lasso Selection & Persistent API Key Storage",
     items: [

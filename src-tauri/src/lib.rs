@@ -8,6 +8,7 @@ use ai::openai::{
     describe_style_images_request, send_openai_image_request, OpenAiDescribeStylePayload,
     OpenAiDescribeStyleResult, OpenAiImagePayload, OpenAiImageResult,
 };
+use ai::sam2::Sam2Engine;
 use ai::upscale::UpscaleEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +36,7 @@ fn raw_body_bytes(req: &Request<'_>) -> Result<Vec<u8>, String> {
 struct AppState {
     monitor: SystemMonitorState,
     cutout: Arc<CutoutEngine>,
+    sam2: Arc<Sam2Engine>,
     upscale: Arc<UpscaleEngine>,
     updater: UpdaterManager,
 }
@@ -133,6 +135,27 @@ async fn run_cutout(state: State<'_, AppState>, request: Request<'_>) -> Result<
 }
 
 #[tauri::command]
+async fn run_sam2_box(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
+    let image_key = header_str(&request, "x-image-key")?.to_string();
+    let min_x: f32 = header_str(&request, "x-min-x")?.parse().map_err(|_| "Invalid x-min-x".to_string())?;
+    let min_y: f32 = header_str(&request, "x-min-y")?.parse().map_err(|_| "Invalid x-min-y".to_string())?;
+    let max_x: f32 = header_str(&request, "x-max-x")?.parse().map_err(|_| "Invalid x-max-x".to_string())?;
+    let max_y: f32 = header_str(&request, "x-max-y")?.parse().map_err(|_| "Invalid x-max-y".to_string())?;
+    let rgb = raw_body_bytes(&request)?;
+    let mask = state
+        .sam2
+        .predict_box(&image_key, &rgb, min_x, min_y, max_x, max_y)
+        .await?;
+    Ok(Response::new(mask))
+}
+
+#[tauri::command]
+async fn unload_sam2(state: State<'_, AppState>) -> Result<(), String> {
+    state.sam2.unload().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn run_upscale(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
     let scale: u8 = header_str(&request, "x-scale")?.parse().map_err(|_| "Invalid x-scale".to_string())?;
     let tile: u16 = header_str(&request, "x-tile")?.parse().map_err(|_| "Invalid x-tile".to_string())?;
@@ -189,7 +212,7 @@ async fn save_connection_settings(
     Ok(())
 }
 
-fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>) {
+fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let res_dir = app.path().resource_dir().ok();
     let dev_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from);
 
@@ -204,6 +227,17 @@ fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>
                 .filter(|p| p.exists())
         });
 
+    let sam2_dir = res_dir
+        .as_ref()
+        .map(|d| d.join("sam2"))
+        .filter(|p| p.join("vision_encoder.onnx").exists())
+        .or_else(|| {
+            dev_root
+                .as_ref()
+                .map(|d| d.join("tools").join("sam2"))
+                .filter(|p| p.join("vision_encoder.onnx").exists())
+        });
+
     let upscayl_dir = res_dir
         .as_ref()
         .map(|d| d.join("upscayl-ncnn"))
@@ -215,7 +249,7 @@ fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>
                 .filter(|p| p.exists())
         });
 
-    (model_path, upscayl_dir)
+    (model_path, sam2_dir, upscayl_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -223,9 +257,11 @@ pub fn run() {
     let monitor = SystemMonitorState::new();
     let (total_gb, cpu_cores) = monitor.hardware_info();
     let cutout = Arc::new(CutoutEngine::new(total_gb, cpu_cores, None));
+    let sam2 = Arc::new(Sam2Engine::new(total_gb, cpu_cores, None));
     let upscale = Arc::new(UpscaleEngine::new(None));
 
     let cutout_bg = Arc::clone(&cutout);
+    let sam2_bg = Arc::clone(&sam2);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -234,14 +270,18 @@ pub fn run() {
         .manage(AppState {
             monitor,
             cutout,
+            sam2,
             upscale,
             updater: UpdaterManager::new(),
         })
         .setup(move |app| {
-            let (model_path, upscayl_dir) = resolve_resource_paths(app);
+            let (model_path, sam2_dir, upscayl_dir) = resolve_resource_paths(app);
             let state = app.state::<AppState>();
             if let Some(mp) = model_path {
                 state.cutout.set_model_path(mp);
+            }
+            if let Some(sd) = sam2_dir {
+                state.sam2.set_dir(sd);
             }
             if let Some(ud) = upscayl_dir {
                 let up = Arc::clone(&state.upscale);
@@ -251,11 +291,13 @@ pub fn run() {
             }
 
             let idle_cutout = Arc::clone(&cutout_bg);
+            let idle_sam2 = Arc::clone(&sam2_bg);
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
                     interval.tick().await;
                     idle_cutout.maybe_unload_idle().await;
+                    idle_sam2.maybe_unload_idle().await;
                 }
             });
 
@@ -266,6 +308,8 @@ pub fn run() {
             decontaminate_rgba,
             harmonize_rgba,
             run_cutout,
+            run_sam2_box,
+            unload_sam2,
             run_upscale,
             proxy_openai_images,
             proxy_openai_describe_style,

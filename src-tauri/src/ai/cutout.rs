@@ -13,7 +13,7 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
-fn ort_env() -> Result<&'static Environment, String> {
+pub(crate) fn ort_env() -> Result<&'static Environment, String> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }

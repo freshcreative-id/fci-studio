@@ -4,6 +4,7 @@ import type { PointerEvent as ReactPointerEvent } from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { blobToDataUrl, loadImageBitmap as loadBitmap } from "@/lib/utils"
 import { matchRestoreCanvasTone, type ForegroundFit } from "@/lib/color-harmonize"
+import { tauriRunSam2Box, tauriUnloadSam2 } from "@/lib/tauri-bridge"
 import {
   BlendIcon,
   CheckIcon,
@@ -477,6 +478,136 @@ function autoSelectObjectContour(
   }
 }
 
+function canvasToSam2Rgb1024(sourceCanvas: HTMLCanvasElement): Uint8Array {
+  const S = 1024
+  const tmp = document.createElement("canvas")
+  tmp.width = S
+  tmp.height = S
+  const tCtx = tmp.getContext("2d", { willReadFrequently: true })
+  const rgb = new Uint8Array(S * S * 3)
+  if (tCtx) {
+    tCtx.fillStyle = "#808080"
+    tCtx.fillRect(0, 0, S, S)
+    tCtx.drawImage(sourceCanvas, 0, 0, S, S)
+    const rgba = tCtx.getImageData(0, 0, S, S).data
+    for (let i = 0; i < S * S; i += 1) {
+      const s = i * 4
+      const d = i * 3
+      rgb[d] = rgba[s]
+      rgb[d + 1] = rgba[s + 1]
+      rgb[d + 2] = rgba[s + 2]
+    }
+  }
+  tmp.width = 0
+  tmp.height = 0
+  return rgb
+}
+
+function sam2Mask256ToRegion(
+  maskBytes: Uint8Array,
+  targetW: number,
+  targetH: number
+): { contour: StrokePoint[]; maskRegion: LassoMaskRegion } | null {
+  const S = 256
+  if (maskBytes.length < S * S) return null
+  const maskCanvas = document.createElement("canvas")
+  maskCanvas.width = S
+  maskCanvas.height = S
+  const mCtx = maskCanvas.getContext("2d", { willReadFrequently: true })
+  if (!mCtx) return null
+  const img = mCtx.createImageData(S, S)
+  const d = img.data
+  const n = S * S
+
+  const bin = new Uint8Array(n)
+  let sumX = 0
+  let sumY = 0
+  let count = 0
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const i = y * S + x
+      if (maskBytes[i] >= 128) {
+        bin[i] = 1
+        sumX += x
+        sumY += y
+        count += 1
+      }
+    }
+  }
+  if (count < 8) {
+    maskCanvas.width = 0
+    maskCanvas.height = 0
+    return null
+  }
+
+  // 1px morphological dilate so dark anti-aliased edge fringes are cleanly covered
+  const dilated = new Uint8Array(bin)
+  for (let y = 1; y < S - 1; y += 1) {
+    for (let x = 1; x < S - 1; x += 1) {
+      const i = y * S + x
+      if (bin[i]) continue
+      if (bin[i - 1] || bin[i + 1] || bin[i - S] || bin[i + S]) {
+        dilated[i] = 1
+      }
+    }
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (dilated[i]) {
+      const o = i * 4
+      d[o] = 255
+      d[o + 1] = 255
+      d[o + 2] = 255
+      d[o + 3] = 255
+    }
+  }
+  mCtx.putImageData(img, 0, 0)
+
+  const ocx = sumX / count
+  const ocy = sumY / count
+  const bins = 96
+  const maxBinDist = new Float32Array(bins).fill(-1)
+  const maxBinPt: Array<StrokePoint | null> = new Array(bins).fill(null)
+
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const i = y * S + x
+      if (!dilated[i]) continue
+      const isEdge =
+        x === 0 ||
+        x === S - 1 ||
+        y === 0 ||
+        y === S - 1 ||
+        !dilated[i - 1] ||
+        !dilated[i + 1] ||
+        !dilated[i - S] ||
+        !dilated[i + S]
+      if (!isEdge) continue
+      const ang = Math.atan2(y - ocy, x - ocx)
+      const normAng = ang < 0 ? ang + Math.PI * 2 : ang
+      const binIdx = Math.min(bins - 1, Math.floor((normAng / (Math.PI * 2)) * bins))
+      const dist = Math.hypot(x - ocx, y - ocy)
+      if (dist > maxBinDist[binIdx]) {
+        maxBinDist[binIdx] = dist
+        maxBinPt[binIdx] = {
+          x: ((x + 0.5) / S) * targetW,
+          y: ((y + 0.5) / S) * targetH,
+        }
+      }
+    }
+  }
+
+  const contour = maxBinPt.filter((p): p is StrokePoint => p !== null)
+  if (contour.length < 4) {
+    maskCanvas.width = 0
+    maskCanvas.height = 0
+    return null
+  }
+  return {
+    contour,
+    maskRegion: { rx: 0, ry: 0, rw: targetW, rh: targetH, maskCanvas },
+  }
+}
+
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   origSubject: HTMLCanvasElement,
@@ -759,6 +890,7 @@ export function useInlineEdgeEraser({
   const [lassoFeather, setLassoFeather] = useState(1)
   const [lassoPoints, setLassoPoints] = useState<StrokePoint[]>([])
   const [lassoSelection, setLassoSelection] = useState<StrokePoint[] | null>(null)
+  const [isAutoSelecting, setIsAutoSelecting] = useState(false)
   const lassoMaskRegionRef = useRef<LassoMaskRegion | null>(null)
   const [lassoHoverPt, setLassoHoverPt] = useState<StrokePoint | null>(null)
   const lassoFreehandRef = useRef<{ active: boolean; pts: StrokePoint[] }>({
@@ -776,6 +908,12 @@ export function useInlineEdgeEraser({
       cursorRingRef.current.style.height = `${brushSize}px`
     }
   }, [brushSize])
+
+  useEffect(() => {
+    if (!open) {
+      void tauriUnloadSam2()
+    }
+  }, [open])
 
   useEffect(() => {
     const hideRing = mode === "pan" || mode === "lasso" || isSpaceDown
@@ -1436,13 +1574,58 @@ export function useInlineEdgeEraser({
         if (lassoSubMode === "object") {
           const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
           if (workCanvas) {
-            const { contour, maskRegion } = autoSelectObjectContour(pts, workCanvas)
-            lassoMaskRegionRef.current = maskRegion ?? null
-            setLassoSelection(contour)
-          } else {
-            lassoMaskRegionRef.current = null
-            setLassoSelection(pts)
+            setLassoPoints([])
+            setLassoHoverPt(null)
+
+            let minX = Infinity
+            let minY = Infinity
+            let maxX = -Infinity
+            let maxY = -Infinity
+            for (const p of pts) {
+              if (p.x < minX) minX = p.x
+              if (p.y < minY) minY = p.y
+              if (p.x > maxX) maxX = p.x
+              if (p.y > maxY) maxY = p.y
+            }
+            const cw = workCanvas.width
+            const ch = workCanvas.height
+            const normBox = {
+              minX: Math.max(0, minX / cw),
+              minY: Math.max(0, minY / ch),
+              maxX: Math.min(1, maxX / cw),
+              maxY: Math.min(1, maxY / ch),
+            }
+            const samKey = `${editTarget}:${subjectSrc.slice(0, 64)}:${subjectSrc.length}`
+            const rgb1024 = canvasToSam2Rgb1024(workCanvas)
+            if (normBox.maxX > normBox.minX && normBox.maxY > normBox.minY) {
+              setIsAutoSelecting(true)
+              void tauriRunSam2Box(samKey, rgb1024, normBox)
+                .then((maskBytes) => {
+                  if (maskBytes) {
+                    const samRes = sam2Mask256ToRegion(maskBytes, cw, ch)
+                    if (samRes) {
+                      lassoMaskRegionRef.current = samRes.maskRegion
+                      setLassoSelection(samRes.contour)
+                      return
+                    }
+                  }
+                  const fallback = autoSelectObjectContour(pts, workCanvas)
+                  lassoMaskRegionRef.current = fallback.maskRegion ?? null
+                  setLassoSelection(fallback.contour)
+                })
+                .catch(() => {
+                  const fallback = autoSelectObjectContour(pts, workCanvas)
+                  lassoMaskRegionRef.current = fallback.maskRegion ?? null
+                  setLassoSelection(fallback.contour)
+                })
+                .finally(() => {
+                  setIsAutoSelecting(false)
+                })
+            }
+            return
           }
+          lassoMaskRegionRef.current = null
+          setLassoSelection(pts)
         } else {
           // Release closes selection into Photoshop-style Marching Ants
           lassoMaskRegionRef.current = null
@@ -1464,7 +1647,7 @@ export function useInlineEdgeEraser({
       redoStackRef.current = []
     }
     syncCounts(editTarget)
-  }, [editTarget, lassoSubMode, syncCounts])
+  }, [editTarget, lassoSubMode, subjectSrc, syncCounts])
 
   const handlePointerEnter = useCallback(
     (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -1671,6 +1854,7 @@ export function useInlineEdgeEraser({
     },
     lassoFeather,
     setLassoFeather,
+    isAutoSelecting,
     hasLassoSelection: Boolean(lassoSelection),
     lassoPointsCount: lassoPoints.length,
     applyLassoSelection,
@@ -2011,6 +2195,12 @@ export function EdgeEraserToolbar({
             </div>
           </div>
           <div className="flex items-center gap-1.5">
+            {eraser.isAutoSelecting && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-sky-400">
+                <LoaderCircleIcon className="size-3 animate-spin" />
+                SAM 2.1...
+              </span>
+            )}
             {eraser.hasLassoSelection ? (
               <>
                 <button

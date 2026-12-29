@@ -34,10 +34,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download BEN2 cutout model
+      - name: Download BEN2 & SAM 2.1 Hiera Tiny ONNX models
         run: |
           New-Item -ItemType Directory -Force -Path tools/birefnet | Out-Null
           curl.exe -fL --retry 3 -o tools/birefnet/ben2-fp16.onnx https://huggingface.co/onnx-community/BEN2-ONNX/resolve/main/onnx/model_fp16.onnx
+          New-Item -ItemType Directory -Force -Path tools/sam2 | Out-Null
+          $samBase = "https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/resolve/main"
+          foreach ($f in @("onnx/vision_encoder.onnx","onnx/vision_encoder.onnx_data","onnx/prompt_encoder_mask_decoder.onnx","onnx/prompt_encoder_mask_decoder.onnx_data")) {
+            $name = Split-Path $f -Leaf
+            curl.exe -fL --retry 3 -o "tools/sam2/$name" "$samBase/$f"
+          }
 
       - name: Ensure GitHub Release exists
         env:

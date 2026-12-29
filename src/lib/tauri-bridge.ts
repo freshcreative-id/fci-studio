@@ -36,6 +36,33 @@ export async function tauriRunCutout(rgbBytes: Uint8Array): Promise<Uint8Array |
   return new Uint8Array(buf)
 }
 
+export async function tauriRunSam2Box(
+  imageKey: string,
+  rgb1024Bytes: Uint8Array,
+  box: { minX: number; minY: number; maxX: number; maxY: number }
+): Promise<Uint8Array | null> {
+  if (!isTauriRuntime()) return null
+  const buf = await invokeTauri<ArrayBuffer>("run_sam2_box", rgb1024Bytes, {
+    headers: {
+      "x-image-key": imageKey,
+      "x-min-x": String(box.minX),
+      "x-min-y": String(box.minY),
+      "x-max-x": String(box.maxX),
+      "x-max-y": String(box.maxY),
+    },
+  })
+  return new Uint8Array(buf)
+}
+
+export async function tauriUnloadSam2(): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    await invokeTauri<void>("unload_sam2")
+  } catch {
+    // ignore
+  }
+}
+
 export async function tauriDecontaminateRgba(imgData: ImageData): Promise<ImageData | null> {
   if (!isTauriRuntime()) return null
   const buf = await invokeTauri<ArrayBuffer>("decontaminate_rgba", imgData.data.buffer, {
