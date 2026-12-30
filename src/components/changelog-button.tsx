@@ -6,6 +6,7 @@ import { HelpCircle, Sparkles, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { FULL_CHANGELOG } from "@/lib/changelog"
+import { isTauriRuntime } from "@/lib/tauri-bridge"
 import packageJson from "../../package.json"
 
 interface RemoteRelease {
@@ -19,7 +20,7 @@ export function ChangelogButton() {
 
   useEffect(() => {
     const bridge = typeof window !== "undefined" ? window.fciUpdater : undefined
-    if (!bridge) return
+    if (!bridge && !isTauriRuntime()) return
 
     let active = true
     const syncRemote = (state: { version: string | null; releaseNotes?: string | null }) => {
@@ -41,13 +42,27 @@ export function ChangelogButton() {
       setRemoteRelease(plainNotes ? { version: state.version, notes: plainNotes } : null)
     }
 
-    bridge.getState().then(syncRemote).catch(() => {})
-    const unsubscribe = bridge.onStateChange(syncRemote)
+    if (bridge) {
+      bridge.getState().then(syncRemote).catch(() => {})
+      const unsubscribe = bridge.onStateChange(syncRemote)
+      return () => {
+        active = false
+        unsubscribe()
+      }
+    }
+
+    if (isTauriRuntime()) {
+      void import("@tauri-apps/api/core")
+        .then(({ invoke }) =>
+          invoke<{ version: string | null; releaseNotes?: string | null }>("updater_get_state")
+        )
+        .then(syncRemote)
+        .catch(() => {})
+    }
     return () => {
       active = false
-      unsubscribe()
     }
-  }, [])
+  }, [open])
 
   useEffect(() => {
     if (!open) return
