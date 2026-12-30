@@ -1,15 +1,17 @@
 use ort::environment::Environment;
-use ort::ep::{CPU, DirectML};
+use ort::ep::CPU;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::Mutex;
 
-const MODEL_SIZE: usize = 1024;
-const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const STD: [f32; 3] = [0.229, 0.224, 0.225];
+const INPUT_SIZE: usize = 1024;
+const MATTING_SIZE: usize = 448;
+const DEPTH_SIZE: usize = 518;
+const BACKBONE_FILE: &str = "withoutbg-open-weights-backbone.onnx";
+const COARSE_FILE: &str = "withoutbg-open-weights.onnx";
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -22,13 +24,9 @@ pub(crate) fn ort_env() -> Result<&'static Environment, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let _ = ORT_ENV.set(env);
-    ORT_ENV.get().ok_or_else(|| "Failed to init ORT environment".to_string())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProviderKind {
-    DirectMl,
-    Cpu,
+    ORT_ENV
+        .get()
+        .ok_or_else(|| "Failed to init ORT environment".to_string())
 }
 
 pub struct CutoutEngine {
@@ -36,23 +34,15 @@ pub struct CutoutEngine {
 }
 
 struct CutoutInner {
-    session: Option<(Session, ProviderKind)>,
-    prefer_cpu: bool,
     last_used: Instant,
-    idle_unload: Duration,
     cpu_threads: usize,
-    model_path: Option<PathBuf>,
+    model_dir: Option<PathBuf>,
 }
 
 impl CutoutEngine {
-    pub fn new(total_ram_gb: f64, cpu_cores: usize, model_path: Option<PathBuf>) -> Self {
+    pub fn new(total_ram_gb: f64, cpu_cores: usize, model_dir: Option<PathBuf>) -> Self {
         let is_very_low_ram = total_ram_gb <= 5.5;
         let is_low_ram = total_ram_gb <= 10.5;
-        let idle_unload = if is_very_low_ram {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(10)
-        };
         let max_threads = if is_very_low_ram {
             2
         } else if is_low_ram {
@@ -64,49 +54,23 @@ impl CutoutEngine {
 
         Self {
             inner: Mutex::new(CutoutInner {
-                session: None,
-                // DirectML on 2048x2048 BiRefNet spikes ~14-15 GB in process working set;
-                // CPU with arena disabled keeps peak RAM low and stable across 16GB+ PCs.
-                prefer_cpu: true,
                 last_used: Instant::now(),
-                idle_unload,
                 cpu_threads,
-                model_path,
+                model_dir,
             }),
         }
     }
 
-    pub fn set_model_path(&self, path: PathBuf) {
+    pub fn set_model_dir(&self, dir: PathBuf) {
         if let Ok(mut guard) = self.inner.try_lock() {
-            guard.model_path = Some(path);
+            guard.model_dir = Some(dir);
         }
     }
 
-    pub async fn maybe_unload_idle(&self) {
-        let mut guard = self.inner.lock().await;
-        if guard.session.is_some() && guard.last_used.elapsed() >= guard.idle_unload {
-            guard.session = None;
-        }
-    }
+    pub async fn maybe_unload_idle(&self) {}
 
-    fn build_session(model_path: &Path, force_cpu: bool, cpu_threads: usize) -> Result<(Session, ProviderKind), String> {
+    fn build_cpu_session(model_path: &Path, cpu_threads: usize) -> Result<Session, String> {
         let env = ort_env()?;
-        if !force_cpu {
-            if let Ok(builder) = Session::builder(env) {
-                if let Ok(builder) = builder.with_optimization_level(GraphOptimizationLevel::Level1) {
-                    if let Ok(builder) = builder.with_parallel_execution(false) {
-                        if let Ok(builder) = builder.with_memory_pattern(false) {
-                            if let Ok(mut builder) = builder.with_execution_providers([DirectML::default().build()]) {
-                                if let Ok(sess) = builder.commit_from_file(model_path) {
-                                    return Ok((sess, ProviderKind::DirectMl));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         let mut builder = Session::builder(env)
             .map_err(|e| e.to_string())?
             .with_optimization_level(GraphOptimizationLevel::Level1)
@@ -125,130 +89,197 @@ impl CutoutEngine {
             .map_err(|e| e.to_string())?
             .with_inter_threads(1)
             .map_err(|e| e.to_string())?;
-        let sess = builder.commit_from_file(model_path).map_err(|e| e.to_string())?;
-        Ok((sess, ProviderKind::Cpu))
+        builder.commit_from_file(model_path).map_err(|e| e.to_string())
+    }
+
+    fn extract_f32_tensor(
+        outputs: &ort::session::SessionOutputs<'_>,
+        name: &str,
+    ) -> Result<(Vec<usize>, Vec<f32>), String> {
+        let (shape, data) = outputs[name]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?;
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        Ok((dims, data.to_vec()))
     }
 
     pub async fn infer_mask(&self, rgb_bytes: &[u8]) -> Result<Vec<u8>, String> {
-        let pixel_count = MODEL_SIZE * MODEL_SIZE;
-        if rgb_bytes.len() != pixel_count * 3 {
-            return Err(format!("Expected {} RGB bytes, got {}", pixel_count * 3, rgb_bytes.len()));
+        let expected_bytes = INPUT_SIZE * INPUT_SIZE * 3;
+        if rgb_bytes.len() != expected_bytes {
+            return Err(format!(
+                "Expected {} RGB bytes, got {}",
+                expected_bytes,
+                rgb_bytes.len()
+            ));
         }
 
-        let mut tensor_data = vec![0.0f32; 3 * pixel_count];
-        let inv255 = 1.0f32 / 255.0;
-        let inv_std = [1.0 / STD[0], 1.0 / STD[1], 1.0 / STD[2]];
-        for i in 0..pixel_count {
-            let p = i * 3;
-            tensor_data[i] = (rgb_bytes[p] as f32 * inv255 - MEAN[0]) * inv_std[0];
-            tensor_data[pixel_count + i] = (rgb_bytes[p + 1] as f32 * inv255 - MEAN[1]) * inv_std[1];
-            tensor_data[2 * pixel_count + i] = (rgb_bytes[p + 2] as f32 * inv255 - MEAN[2]) * inv_std[2];
-        }
+        let rgb_matting = resize_rgb_bilinear_nchw(rgb_bytes, INPUT_SIZE, INPUT_SIZE, MATTING_SIZE);
+        let rgb_depth = resize_rgb_bilinear_nchw(rgb_bytes, INPUT_SIZE, INPUT_SIZE, DEPTH_SIZE);
 
         let mut guard = self.inner.lock().await;
-        let model_path = guard
-            .model_path
+        let model_dir = guard
+            .model_dir
             .clone()
-            .ok_or_else(|| "Missing BiRefNet model path".to_string())?;
-
-        if guard.session.is_none() {
-            let sess = Self::build_session(&model_path, guard.prefer_cpu, guard.cpu_threads)?;
-            guard.session = Some(sess);
+            .ok_or_else(|| "Missing withoutBG model directory".to_string())?;
+        let backbone_path = model_dir.join(BACKBONE_FILE);
+        let coarse_path = model_dir.join(COARSE_FILE);
+        if !backbone_path.exists() {
+            return Err(format!(
+                "Missing cutout backbone model at {}",
+                backbone_path.display()
+            ));
+        }
+        if !coarse_path.exists() {
+            return Err(format!(
+                "Missing cutout coarse model at {}",
+                coarse_path.display()
+            ));
         }
 
         let cpu_threads = guard.cpu_threads;
-        let mut force_cpu = guard.prefer_cpu;
 
-        let mut tensor_opt = Some(tensor_data);
-        for attempt in 0..2 {
-            enum StepOutcome {
-                Done(Vec<u8>),
-                RetryCpu,
-            }
+        let (f0, f1, f2, f3) = {
+            let mut backbone_sess = Self::build_cpu_session(&backbone_path, cpu_threads)?;
+            let matting_tensor = Tensor::from_array((
+                [1usize, 3, MATTING_SIZE, MATTING_SIZE],
+                rgb_matting.clone(),
+            ))
+            .map_err(|e| e.to_string())?;
+            let outputs = backbone_sess
+                .run(ort::inputs!["rgb_matting" => matting_tensor])
+                .map_err(|e| e.to_string())?;
+            let f0 = Self::extract_f32_tensor(&outputs, "f0")?;
+            let f1 = Self::extract_f32_tensor(&outputs, "f1")?;
+            let f2 = Self::extract_f32_tensor(&outputs, "f2")?;
+            let f3 = Self::extract_f32_tensor(&outputs, "f3")?;
+            drop(outputs);
+            drop(backbone_sess);
+            (f0, f1, f2, f3)
+        };
 
-            let outcome = {
-                let (sess, kind) = guard
-                    .session
-                    .as_mut()
-                    .ok_or_else(|| "Session unavailable".to_string())?;
-                let input_vec = if *kind == ProviderKind::DirectMl && !force_cpu {
-                    tensor_opt.as_ref().cloned().unwrap_or_default()
-                } else {
-                    tensor_opt.take().unwrap_or_default()
-                };
-                let input_tensor = Tensor::from_array(([1usize, 3, MODEL_SIZE, MODEL_SIZE], input_vec))
+        let coarse_alpha = {
+            let mut coarse_sess = Self::build_cpu_session(&coarse_path, cpu_threads)?;
+            let t_depth = Tensor::from_array(([1usize, 3, DEPTH_SIZE, DEPTH_SIZE], rgb_depth))
+                .map_err(|e| e.to_string())?;
+            let t_matting =
+                Tensor::from_array(([1usize, 3, MATTING_SIZE, MATTING_SIZE], rgb_matting))
                     .map_err(|e| e.to_string())?;
-                let run_res = sess.run(ort::inputs![input_tensor]);
+            let t_f0 = Tensor::from_array(f0).map_err(|e| e.to_string())?;
+            let t_f1 = Tensor::from_array(f1).map_err(|e| e.to_string())?;
+            let t_f2 = Tensor::from_array(f2).map_err(|e| e.to_string())?;
+            let t_f3 = Tensor::from_array(f3).map_err(|e| e.to_string())?;
 
-                match run_res {
-                    Ok(outputs) => {
-                        let (_, first) = outputs
-                            .iter()
-                            .next()
-                            .ok_or_else(|| "BiRefNet returned no output".to_string())?;
-                        let (_, raw) = first.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let outputs = coarse_sess
+                .run(ort::inputs![
+                    "rgb_depth" => t_depth,
+                    "rgb_matting" => t_matting,
+                    "f0" => t_f0,
+                    "f1" => t_f1,
+                    "f2" => t_f2,
+                    "f3" => t_f3,
+                ])
+                .map_err(|e| e.to_string())?;
+            let (_, alpha_slice) = outputs["coarse_alpha"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+            let alpha_vec = alpha_slice.to_vec();
+            drop(outputs);
+            drop(coarse_sess);
+            alpha_vec
+        };
 
-                        let mut needs_sigmoid = false;
-                        let mut non_finite = 0usize;
-                        for &v in raw.iter() {
-                            if !v.is_finite() {
-                                non_finite += 1;
-                                continue;
-                            }
-                            if v < -1e-5 || v > 1.0 + 1e-5 {
-                                needs_sigmoid = true;
-                            }
-                        }
+        guard.last_used = Instant::now();
 
-                        let mut out = vec![0u8; pixel_count];
-                        let mut fg_count = 0usize;
-                        for i in 0..pixel_count.min(raw.len()) {
-                            let v = raw[i];
-                            if !v.is_finite() {
-                                continue;
-                            }
-                            let prob = if needs_sigmoid { 1.0 / (1.0 + (-v).exp()) } else { v };
-                            let alpha = (prob * 255.0).round().clamp(0.0, 255.0) as u8;
-                            out[i] = alpha;
-                            if alpha >= 40 {
-                                fg_count += 1;
-                            }
-                        }
-
-                        if *kind == ProviderKind::DirectMl
-                            && !force_cpu
-                            && (non_finite > pixel_count / 20 || fg_count < 16)
-                        {
-                            StepOutcome::RetryCpu
-                        } else {
-                            StepOutcome::Done(out)
-                        }
-                    }
-                    Err(e) => {
-                        if *kind == ProviderKind::DirectMl && !force_cpu && attempt == 0 {
-                            StepOutcome::RetryCpu
-                        } else {
-                            return Err(e.to_string());
-                        }
-                    }
-                }
-            };
-
-            match outcome {
-                StepOutcome::Done(out) => {
-                    guard.last_used = Instant::now();
-                    // Free ORT session/weights immediately so Harmonize/Shadow/Generate never hold model RAM.
-                    guard.session = None;
-                    return Ok(out);
-                }
-                StepOutcome::RetryCpu => {
-                    guard.prefer_cpu = true;
-                    force_cpu = true;
-                    guard.session = Some(Self::build_session(&model_path, true, cpu_threads)?);
-                }
-            }
+        if coarse_alpha.len() < MATTING_SIZE * MATTING_SIZE {
+            return Err(format!(
+                "Unexpected coarse_alpha length: {}",
+                coarse_alpha.len()
+            ));
         }
 
-        Err("Cutout inference failed".to_string())
+        Ok(upsample_alpha_bilinear_u8(
+            &coarse_alpha[..MATTING_SIZE * MATTING_SIZE],
+            MATTING_SIZE,
+            MATTING_SIZE,
+            INPUT_SIZE,
+            INPUT_SIZE,
+        ))
     }
+}
+
+fn bilinear_axis(src: usize, dst: usize) -> Vec<(usize, usize, f32)> {
+    let scale = src as f32 / dst as f32;
+    (0..dst)
+        .map(|i| {
+            let pos = ((i as f32 + 0.5) * scale - 0.5).max(0.0);
+            let i0 = (pos as usize).min(src - 1);
+            let i1 = (i0 + 1).min(src - 1);
+            let w = (pos - i0 as f32).clamp(0.0, 1.0);
+            (i0, i1, w)
+        })
+        .collect()
+}
+
+fn resize_rgb_bilinear_nchw(
+    rgb_bytes: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_size: usize,
+) -> Vec<f32> {
+    let ys = bilinear_axis(src_h, dst_size);
+    let xs = bilinear_axis(src_w, dst_size);
+    let plane = dst_size * dst_size;
+    let mut out = vec![0.0f32; 3 * plane];
+    let inv255 = 1.0f32 / 255.0;
+
+    for (dy, &(y0, y1, wy)) in ys.iter().enumerate() {
+        let row0 = y0 * src_w * 3;
+        let row1 = y1 * src_w * 3;
+        let wy0 = 1.0 - wy;
+        let out_row = dy * dst_size;
+
+        for (dx, &(x0, x1, wx)) in xs.iter().enumerate() {
+            let wx0 = 1.0 - wx;
+            let p00 = row0 + x0 * 3;
+            let p01 = row0 + x1 * 3;
+            let p10 = row1 + x0 * 3;
+            let p11 = row1 + x1 * 3;
+            let dst_idx = out_row + dx;
+
+            for c in 0..3 {
+                let top = rgb_bytes[p00 + c] as f32 * wx0 + rgb_bytes[p01 + c] as f32 * wx;
+                let bot = rgb_bytes[p10 + c] as f32 * wx0 + rgb_bytes[p11 + c] as f32 * wx;
+                out[c * plane + dst_idx] = (top * wy0 + bot * wy) * inv255;
+            }
+        }
+    }
+    out
+}
+
+fn upsample_alpha_bilinear_u8(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    let ys = bilinear_axis(src_h, dst_h);
+    let xs = bilinear_axis(src_w, dst_w);
+    let mut out = vec![0u8; dst_w * dst_h];
+
+    for (dy, &(y0, y1, wy)) in ys.iter().enumerate() {
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
+        let wy0 = 1.0 - wy;
+        let out_row = dy * dst_w;
+
+        for (dx, &(x0, x1, wx)) in xs.iter().enumerate() {
+            let wx0 = 1.0 - wx;
+            let top = src[row0 + x0] * wx0 + src[row0 + x1] * wx;
+            let bot = src[row1 + x0] * wx0 + src[row1 + x1] * wx;
+            let val = (top * wy0 + bot * wy).clamp(0.0, 1.0);
+            out[out_row + dx] = (val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
 }

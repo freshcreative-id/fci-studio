@@ -18,6 +18,7 @@ import {
   Layers3Icon,
   LoaderCircleIcon,
   Maximize2Icon,
+  MoveIcon,
   PaintbrushIcon,
   PlayIcon,
   PlusIcon,
@@ -723,6 +724,7 @@ type StudioResponse = {
     shadowUnblurredSrc?: string
     shadowOriginalSrc?: string
     subjectFit?: ForegroundFit | null
+    backgroundOffset?: { x: number; y: number }
     subjectOffset?: { x: number; y: number }
     extraLayers?: ExtraImageLayer[]
     layerOrder?: string[]
@@ -1170,6 +1172,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     index: number
   } | null>(null)
   const [isSubjectEraserOpen, setIsSubjectEraserOpen] = useState(false)
+  const [isMoveToolActive, setIsMoveToolActive] = useState(false)
   const [eraserInitialTarget, setEraserInitialTarget] = useState<"subject" | "shadow">("subject")
   const [eraserTargetExtraId, setEraserTargetExtraId] = useState<string | null>(null)
   const [isExtractingStyle, setIsExtractingStyle] = useState(false)
@@ -1199,6 +1202,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [outputFormat, setOutputFormat] = useState("png")
   const [background, setBackground] = useState("auto")
   const [preserveOriginalSubject, setPreserveOriginalSubject] = useState(false)
+  const [showOriginalUnderlay, setShowOriginalUnderlay] = useState(false)
   const [isUpdatingShadow, setIsUpdatingShadow] = useState(false)
   const [liveShadow, setLiveShadow] = useState<{
     subjectSrc: string
@@ -1207,6 +1211,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   } | null>(null)
   const [liveSubjectOffset, setLiveSubjectOffset] = useState<{
     subjectSrc: string
+    x: number
+    y: number
+  } | null>(null)
+  const [liveBackgroundOffset, setLiveBackgroundOffset] = useState<{
+    backgroundSrc: string
     x: number
     y: number
   } | null>(null)
@@ -1479,9 +1488,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }, [activeHistoryKey])
   const layerAdjustments = layerAdjustmentsByRefId[activeHistoryKey] ?? DEFAULT_LAYER_ADJUSTMENTS
   const activeAdjustments =
-    adjustLayer === "shadow" || adjustLayer.startsWith("extra:")
-      ? layerAdjustments.all
-      : layerAdjustments[adjustLayer as "all" | "subject" | "background"]
+    adjustLayer === "subject" || adjustLayer === "background"
+      ? layerAdjustments[adjustLayer]
+      : layerAdjustments.all
   const allCssFilter = buildCssFilter(layerAdjustments.all, "fci-temp-all", "fci-hl-all")
   const subjectCssFilter = buildCssFilter(layerAdjustments.subject, "fci-temp-subject", "fci-hl-subject")
   const backgroundCssFilter = buildCssFilter(layerAdjustments.background, "fci-temp-background", "fci-hl-background")
@@ -2732,20 +2741,35 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   }
 
   async function handleSelectAdjustLayer(
-    layer: "all" | "subject" | "shadow" | "background" | `extra:${string}`
+    layer: "all" | "original" | "subject" | "shadow" | "background" | `extra:${string}`
   ) {
+    if (isInlineEraserActive) {
+      const nextExtraId = layer.startsWith("extra:") ? layer.slice("extra:".length) : null
+      if (
+        layer === "all" ||
+        layer === "background" ||
+        layer === "original" ||
+        nextExtraId !== eraserTargetExtraId
+      ) {
+        if (inlineEraser.hasUnsavedChanges()) {
+          toast.info("Klik Apply atau Cancel dulu sebelum pindah ke layer lain.")
+          return
+        }
+        setIsSubjectEraserOpen(false)
+        setEraserTargetExtraId(null)
+      } else if (layer === "shadow" || layer === "subject") {
+        inlineEraser.setEditTarget(layer)
+      }
+    }
     if (
       layer === "all" ||
+      layer === "original" ||
       layer === "shadow" ||
       layer.startsWith("extra:") ||
       result?.model === "ben2-cutout" ||
       (selectedImage?.backgroundLayerSrc && selectedImage?.subjectLayerSrc)
     ) {
       setAdjustLayer(layer)
-      if (isInlineEraserActive) {
-        if (layer === "shadow") inlineEraser.setEditTarget("shadow")
-        else if (layer === "subject") inlineEraser.setEditTarget("subject")
-      }
       return
     }
     const subjectFile = activePreviewUpload?.file ?? selectedUploads[0]?.file
@@ -2913,7 +2937,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         shadowSettings: { ...activeShadowSettings },
         shadowEditedManually: selectedImage.shadowEditedManually,
         shadowUnblurredSrc: selectedImage.shadowUnblurredSrc ?? activeShadowPreviewSrc,
-        shadowOriginalSrc: selectedImage.shadowOriginalSrc,
+        shadowOriginalSrc: selectedImage.shadowOriginalSrc ?? activeShadowPreviewSrc,
       }
     } else if (adjustLayer === "background" && selectedImage.backgroundLayerSrc) {
       newLayer = {
@@ -3973,7 +3997,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         : shadowEdited
           ? editedShadowLayerSrc
           : selectedImage.shadowUnblurredSrc,
-      shadowOriginalSrc: selectedImage.shadowOriginalSrc,
+      shadowOriginalSrc:
+        selectedImage.shadowOriginalSrc ?? activeShadowPreviewSrc ?? selectedImage.shadowLayerSrc,
       extraLayers: nextExtraLayers,
       subjectOffset: activeSubjectOffset,
     }
@@ -4020,6 +4045,13 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     liveSubjectOffset && liveSubjectOffset.subjectSrc === selectedImage?.subjectLayerSrc
       ? { x: liveSubjectOffset.x, y: liveSubjectOffset.y }
       : (selectedImage?.subjectOffset ?? { x: 0, y: 0 })
+  const activeBackgroundOffset =
+    liveBackgroundOffset &&
+    liveBackgroundOffset.backgroundSrc === selectedImage?.backgroundLayerSrc
+      ? { x: liveBackgroundOffset.x, y: liveBackgroundOffset.y }
+      : (selectedImage?.backgroundOffset ?? { x: 0, y: 0 })
+  const hasBackgroundOffset =
+    Math.abs(activeBackgroundOffset.x) > 0.01 || Math.abs(activeBackgroundOffset.y) > 0.01
   const activeExtraLayers = useMemo(() => {
     const base = selectedImage?.extraLayers ?? []
     if (!liveExtraLayer || liveExtraLayer.historyKey !== activeHistoryKey) return base
@@ -4033,6 +4065,107 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       selectedImage?.subjectLayerSrc &&
       (selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout")
   )
+
+  const canMoveActiveLayer = Boolean(
+    selectedImage &&
+      !isInlineEraserActive &&
+      (adjustLayer === "subject" ||
+        (adjustLayer === "background" && selectedImage.backgroundLayerSrc && showBackgroundLayer) ||
+        (adjustLayer === "shadow" && selectedImage.shadowLayerSrc && showShadowLayer) ||
+        adjustLayer.startsWith("extra:"))
+  )
+  const moveToolEnabled = isMoveToolActive && canMoveActiveLayer
+
+  const getActiveLayerPosition = useCallback((): { x: number; y: number } => {
+    if (adjustLayer === "background") {
+      return { x: activeBackgroundOffset.x, y: activeBackgroundOffset.y }
+    }
+    if (adjustLayer === "shadow") {
+      return {
+        x: activeShadowSettings.offsetX ?? 0,
+        y: activeShadowSettings.offsetY ?? 0,
+      }
+    }
+    if (adjustLayer.startsWith("extra:")) {
+      const id = adjustLayer.slice("extra:".length)
+      const layer = activeExtraLayers.find((l) => l.id === id)
+      return { x: layer?.offsetX ?? 0, y: layer?.offsetY ?? 0 }
+    }
+    return { x: activeSubjectOffset.x, y: activeSubjectOffset.y }
+  }, [activeBackgroundOffset.x, activeBackgroundOffset.y, activeExtraLayers, activeShadowSettings.offsetX, activeShadowSettings.offsetY, activeSubjectOffset.x, activeSubjectOffset.y, adjustLayer])
+
+  const setActiveLayerPosition = useCallback(
+    (rawX: number, rawY: number, commit = false) => {
+      const round1 = (v: number) => Math.round(v * 10) / 10
+      const x = round1(Math.max(-150, Math.min(150, rawX)))
+      const y = round1(Math.max(-150, Math.min(150, rawY)))
+      if (adjustLayer === "background") {
+        handleUpdateBackgroundOffset({ x, y }, commit)
+        return
+      }
+      if (adjustLayer === "shadow") {
+        void handleUpdateShadowSettings(
+          { offsetX: x, offsetY: y },
+          commit ? { bakeComposite: true } : undefined
+        )
+        return
+      }
+      if (adjustLayer.startsWith("extra:")) {
+        const id = adjustLayer.slice("extra:".length)
+        handleUpdateExtraLayer(id, { offsetX: x, offsetY: y }, commit)
+        return
+      }
+      handleUpdateSubjectOffset({ x, y }, commit)
+    },
+    [adjustLayer, handleUpdateBackgroundOffset, handleUpdateExtraLayer, handleUpdateShadowSettings, handleUpdateSubjectOffset]
+  )
+
+  useEffect(() => {
+    if (!moveToolEnabled || isGenerating) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const step = event.shiftKey ? 1 : 0.2
+      const pos = getActiveLayerPosition()
+      if (event.key === "ArrowLeft") {
+        event.preventDefault()
+        setActiveLayerPosition(pos.x - step, pos.y, true)
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault()
+        setActiveLayerPosition(pos.x + step, pos.y, true)
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault()
+        setActiveLayerPosition(pos.x, pos.y - step, true)
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault()
+        setActiveLayerPosition(pos.x, pos.y + step, true)
+      } else if (event.key === "Escape" || event.key === "Enter") {
+        event.preventDefault()
+        setIsMoveToolActive(false)
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [getActiveLayerPosition, isGenerating, moveToolEnabled, setActiveLayerPosition])
+
+  const moveLayerBinding = useMemo(() => {
+    if (!moveToolEnabled) return null
+    const pos = getActiveLayerPosition()
+    return {
+      active: true,
+      x: pos.x,
+      y: pos.y,
+      onMove: setActiveLayerPosition,
+    }
+  }, [getActiveLayerPosition, moveToolEnabled, setActiveLayerPosition])
 
   useEffect(() => {
     if (isInlineEraserActive || isGenerating) return
@@ -4434,12 +4567,47 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     }
   }
 
+  function handleUpdateBackgroundOffset(
+    patch: Partial<{ x: number; y: number }>,
+    commit = false
+  ) {
+    if (!selectedImage?.backgroundLayerSrc || !result) return
+    const bgSrc = selectedImage.backgroundLayerSrc
+    const base =
+      liveBackgroundOffset && liveBackgroundOffset.backgroundSrc === bgSrc
+        ? { x: liveBackgroundOffset.x, y: liveBackgroundOffset.y }
+        : (selectedImage.backgroundOffset ?? { x: 0, y: 0 })
+    const nextOffset = {
+      x: patch.x ?? base.x,
+      y: patch.y ?? base.y,
+    }
+    if (!commit) {
+      setLiveBackgroundOffset({ backgroundSrc: bgSrc, ...nextOffset })
+      return
+    }
+    setLiveBackgroundOffset(null)
+    setHistoryByRefId((current) => {
+      const entry = current[activeHistoryKey]
+      if (!entry) return current
+      const items = [...entry.items]
+      const active = items[entry.index]
+      if (!active || !active.images[selectedImageIndex]) return current
+      const nextImages = [...active.images]
+      nextImages[selectedImageIndex] = {
+        ...nextImages[selectedImageIndex],
+        backgroundOffset: nextOffset,
+      }
+      items[entry.index] = { ...active, images: nextImages }
+      return { ...current, [activeHistoryKey]: { ...entry, items } }
+    })
+  }
+
   function handleUpdateSubjectOffset(
     patch: Partial<{ x: number; y: number }>,
     commit = false
   ) {
     if (
-      !selectedImage?.backgroundLayerSrc ||
+      !(selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout") ||
       !selectedImage?.subjectLayerSrc ||
       !result
     ) {
@@ -4476,15 +4644,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       items[entry.index] = { ...active, images: nextImages }
       return { ...current, [activeHistoryKey]: { ...entry, items } }
     })
-    scheduleQuietShadowBake(
-      activeHistoryKey,
-      selectedImageIndex,
-      bgSrc,
-      subjectSrc,
-      selectedImage.shadowLayerSrc,
-      activeShadowSettings,
-      nextOffset
-    )
+    if (bgSrc) {
+      scheduleQuietShadowBake(
+        activeHistoryKey,
+        selectedImageIndex,
+        bgSrc,
+        subjectSrc,
+        selectedImage.shadowLayerSrc,
+        activeShadowSettings,
+        nextOffset
+      )
+    }
   }
 
   async function handleExtractStyleToPrompt() {
@@ -5702,7 +5872,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           return {
                             id: "subject",
                             label: selectedImage?.layerNames?.subject || "Subject",
-                            hasEye: hasLayers,
+                            hasEye: hasLayers || Boolean(selectedImage?.subjectLayerSrc),
                             visible: showSubjectLayer,
                             onToggleEye: () => handleToggleLayerVisibility("subject"),
                             disabled: (!hasLayers && !canPrepareLayers) || isPreparingLayers,
@@ -5719,6 +5889,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           }
                         }
                         if (id === "background") {
+                          if (result?.model === "ben2-cutout" && !selectedImage?.backgroundLayerSrc) {
+                            return null
+                          }
                           return {
                             id: "background",
                             label: selectedImage?.layerNames?.background || "Background",
@@ -5764,6 +5937,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         ...orderedLayerIds
                           .map(rowById)
                           .filter((r): r is PsdRow => r !== null),
+                        ...(activePreviewUpload?.url
+                          ? [
+                              {
+                                id: "original",
+                                label: "Original",
+                                hasEye: true,
+                                visible: showOriginalUnderlay,
+                                onToggleEye: () => setShowOriginalUnderlay((v) => !v),
+                                disabled: false,
+                              },
+                            ]
+                          : []),
                       ]
                       const canDuplicate = Boolean(
                         selectedImage &&
@@ -5824,7 +6009,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           </div>
                           {psdLayers.map((layer) => {
                             const isActive = adjustLayer === layer.id
-                            const isReorderable = layer.id !== "all" && !layer.disabled
+                            const isReorderable =
+                              !isInlineEraserActive &&
+                              layer.id !== "all" &&
+                              layer.id !== "original" &&
+                              !layer.disabled
                             const isDragOver = dragOverLayerId === layer.id && draggingLayerId !== layer.id
                             return (
                               <div
@@ -6169,6 +6358,25 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 }}
                               />
                             </div>
+                            <div className="flex items-center justify-between pt-0.5">
+                              <span className="text-[11px] font-semibold text-muted-foreground">
+                                Position
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setIsMoveToolActive((v) => !v)}
+                                title="Geser pakai mouse di kanvas atau tombol panah (Shift+Panah lebih cepat)"
+                                className={cn(
+                                  "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition",
+                                  moveToolEnabled
+                                    ? "border-primary bg-primary/20 text-primary"
+                                    : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground"
+                                )}
+                              >
+                                <MoveIcon className="h-2.5 w-2.5" />
+                                {moveToolEnabled ? "Moving" : "Move"}
+                              </button>
+                            </div>
                             <div className="space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span
@@ -6183,8 +6391,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 <span className="font-mono">{activeShadowSettings.offsetX ?? 0}%</span>
                               </div>
                               <Slider
-                                min={-15}
-                                max={15}
+                                min={-150}
+                                max={150}
                                 step={0.1}
                                 value={[activeShadowSettings.offsetX ?? 0]}
                                 onValueChange={(vals) => {
@@ -6215,8 +6423,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 <span className="font-mono">{activeShadowSettings.offsetY ?? 0}%</span>
                               </div>
                               <Slider
-                                min={-15}
-                                max={15}
+                                min={-150}
+                                max={150}
                                 step={0.1}
                                 value={[activeShadowSettings.offsetY ?? 0]}
                                 onValueChange={(vals) => {
@@ -6468,8 +6676,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               <span className="font-mono">{shSettings.offsetX ?? 0}%</span>
                             </div>
                             <Slider
-                              min={-15}
-                              max={15}
+                              min={-150}
+                              max={150}
                               step={0.1}
                               value={[shSettings.offsetX ?? 0]}
                               onValueChange={(vals) => {
@@ -6492,8 +6700,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               <span className="font-mono">{shSettings.offsetY ?? 0}%</span>
                             </div>
                             <Slider
-                              min={-15}
-                              max={15}
+                              min={-150}
+                              max={150}
                               step={0.1}
                               value={[shSettings.offsetY ?? 0]}
                               onValueChange={(vals) => {
@@ -6663,43 +6871,24 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         })}
                         {(!activeExtra.kind || activeExtra.kind === "image") && (
                           <>
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <div className="space-y-1">
-                                <span className="text-[11px] text-muted-foreground">Blend</span>
-                                <select
-                                  value={activeExtra.blendMode}
-                                  onChange={(e) =>
-                                    handleUpdateExtraLayer(
-                                      activeExtra.id,
-                                      { blendMode: e.target.value as ExtraLayerBlendMode },
-                                      true
-                                    )
-                                  }
-                                  className="h-7 w-full rounded-md border bg-background px-1.5 text-[11px]"
-                                >
-                                  <option value="normal">Normal</option>
-                                  <option value="multiply">Multiply</option>
-                                  <option value="screen">Screen</option>
-                                  <option value="overlay">Overlay</option>
-                                </select>
-                              </div>
-                              <div className="space-y-1">
-                                <span className="text-[11px] text-muted-foreground">Position</span>
-                                <select
-                                  value={activeExtra.placement}
-                                  onChange={(e) =>
-                                    handleUpdateExtraLayer(
-                                      activeExtra.id,
-                                      { placement: e.target.value as "below-subject" | "above-subject" },
-                                      true
-                                    )
-                                  }
-                                  className="h-7 w-full rounded-md border bg-background px-1.5 text-[11px]"
-                                >
-                                  <option value="above-subject">Above Subject</option>
-                                  <option value="below-subject">Below Subject</option>
-                                </select>
-                              </div>
+                            <div className="space-y-1">
+                              <span className="text-[11px] text-muted-foreground">Blend</span>
+                              <select
+                                value={activeExtra.blendMode}
+                                onChange={(e) =>
+                                  handleUpdateExtraLayer(
+                                    activeExtra.id,
+                                    { blendMode: e.target.value as ExtraLayerBlendMode },
+                                    true
+                                  )
+                                }
+                                className="h-7 w-full rounded-md border bg-background px-1.5 text-[11px]"
+                              >
+                                <option value="normal">Normal</option>
+                                <option value="multiply">Multiply</option>
+                                <option value="screen">Screen</option>
+                                <option value="overlay">Overlay</option>
+                              </select>
                             </div>
                             <div className="space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
@@ -6727,14 +6916,33 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             </div>
                           </>
                         )}
+                        <div className="flex items-center justify-between pt-0.5">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            Position
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setIsMoveToolActive((v) => !v)}
+                            title="Geser pakai mouse di kanvas atau tombol panah (Shift+Panah lebih cepat)"
+                            className={cn(
+                              "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition",
+                              moveToolEnabled
+                                ? "border-primary bg-primary/20 text-primary"
+                                : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <MoveIcon className="h-2.5 w-2.5" />
+                            {moveToolEnabled ? "Moving" : "Move"}
+                          </button>
+                        </div>
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="text-muted-foreground">Move Left / Right</span>
                             <span className="font-mono">{activeExtra.offsetX}%</span>
                           </div>
                           <Slider
-                            min={-50}
-                            max={50}
+                            min={-150}
+                            max={150}
                             step={0.1}
                             value={[activeExtra.offsetX]}
                             onValueChange={(vals) => {
@@ -6763,8 +6971,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             <span className="font-mono">{activeExtra.offsetY}%</span>
                           </div>
                           <Slider
-                            min={-50}
-                            max={50}
+                            min={-150}
+                            max={150}
                             step={0.1}
                             value={[activeExtra.offsetY]}
                             onValueChange={(vals) => {
@@ -6884,7 +7092,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                         const cutoutDataUrl = await blobToDataUrl(cutoutBlob)
                                         let finalSubjectSrc = cutoutDataUrl
                                         let nextSubjectFit = selectedImage?.subjectFit
-                                        let nextSrc = selectedImage?.src
+                                        let nextSrc = selectedImage?.backgroundLayerSrc
+                                          ? selectedImage?.src
+                                          : cutoutDataUrl
                                         if (selectedImage?.backgroundLayerSrc) {
                                           const matched = await harmonizeSubjectWithBackground(
                                             cutoutDataUrl,
@@ -6932,7 +7142,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                     activeAdjustments.saturation === DEFAULT_ADJUSTMENTS.saturation &&
                                     activeAdjustments.warmth === DEFAULT_ADJUSTMENTS.warmth &&
                                     activeAdjustments.blur === DEFAULT_ADJUSTMENTS.blur &&
-                                    activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette
+                                    activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette &&
+                                    !(adjustLayer === "subject" && hasSubjectOffset) &&
+                                    !(adjustLayer === "background" && hasBackgroundOffset)
                                   }
                                   onClick={() => {
                                     const prev =
@@ -6953,6 +7165,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                     updateSelectedImageLayersState(() => ({
                                       layerAdjustments: nextAdj,
                                     }))
+                                    if (adjustLayer === "subject" && hasSubjectOffset) {
+                                      handleUpdateSubjectOffset({ x: 0, y: 0 }, true)
+                                    }
+                                    if (adjustLayer === "background" && hasBackgroundOffset) {
+                                      handleUpdateBackgroundOffset({ x: 0, y: 0 }, true)
+                                    }
                                   }}
                                 >
                                   Reset
@@ -6978,7 +7196,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                             activeAdjustments.saturation === DEFAULT_ADJUSTMENTS.saturation &&
                             activeAdjustments.warmth === DEFAULT_ADJUSTMENTS.warmth &&
                             activeAdjustments.blur === DEFAULT_ADJUSTMENTS.blur &&
-                            activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette
+                            activeAdjustments.vignette === DEFAULT_ADJUSTMENTS.vignette &&
+                            !(adjustLayer === "background" && hasBackgroundOffset)
                           }
                           onClick={() => {
                             const prev =
@@ -6997,6 +7216,9 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               [activeHistoryKey]: nextAdj,
                             }))
                             updateSelectedImageLayersState(() => ({ layerAdjustments: nextAdj }))
+                            if (adjustLayer === "background" && hasBackgroundOffset) {
+                              handleUpdateBackgroundOffset({ x: 0, y: 0 }, true)
+                            }
                           }}
                         >
                           Reset
@@ -7103,14 +7325,114 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         />
                       </Field>
                     ))}
+                    {selectedImage?.backgroundLayerSrc && adjustLayer === "background" && (
+                      <div className="rounded-lg border bg-muted/20 p-2 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            Background Position
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setIsMoveToolActive((v) => !v)}
+                            title="Geser pakai mouse di kanvas atau tombol panah (Shift+Panah lebih cepat)"
+                            className={cn(
+                              "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition",
+                              moveToolEnabled
+                                ? "border-primary bg-primary/20 text-primary"
+                                : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <MoveIcon className="h-2.5 w-2.5" />
+                            {moveToolEnabled ? "Moving" : "Move"}
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span
+                              title="Double-click to reset"
+                              onDoubleClick={() => handleUpdateBackgroundOffset({ x: 0 }, true)}
+                              className="cursor-pointer text-muted-foreground select-none hover:text-foreground"
+                            >
+                              Move Left / Right
+                            </span>
+                            <span className="font-mono">{activeBackgroundOffset.x}%</span>
+                          </div>
+                          <Slider
+                            min={-150}
+                            max={150}
+                            step={0.1}
+                            value={[activeBackgroundOffset.x]}
+                            onValueChange={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateBackgroundOffset({ x: Math.round(next * 10) / 10 })
+                              }
+                            }}
+                            onValueCommitted={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateBackgroundOffset({ x: Math.round(next * 10) / 10 }, true)
+                              }
+                            }}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span
+                              title="Double-click to reset"
+                              onDoubleClick={() => handleUpdateBackgroundOffset({ y: 0 }, true)}
+                              className="cursor-pointer text-muted-foreground select-none hover:text-foreground"
+                            >
+                              Move Up / Down
+                            </span>
+                            <span className="font-mono">{activeBackgroundOffset.y}%</span>
+                          </div>
+                          <Slider
+                            min={-150}
+                            max={150}
+                            step={0.1}
+                            value={[activeBackgroundOffset.y]}
+                            onValueChange={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateBackgroundOffset({ y: Math.round(next * 10) / 10 })
+                              }
+                            }}
+                            onValueCommitted={(vals) => {
+                              const next = Array.isArray(vals) ? vals[0] : vals
+                              if (typeof next === "number") {
+                                handleUpdateBackgroundOffset({ y: Math.round(next * 10) / 10 }, true)
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                     {selectedImage?.subjectLayerSrc &&
                       (result?.model === "ben2-cutout" ||
                         (adjustLayer === "subject" && selectedImage?.backgroundLayerSrc)) && (
                         <div className="flex flex-col gap-1.5">
-                          {selectedImage?.backgroundLayerSrc && adjustLayer === "subject" && (
+                          {(selectedImage?.backgroundLayerSrc || result?.model === "ben2-cutout") &&
+                            adjustLayer === "subject" && (
                             <div className="rounded-lg border bg-muted/20 p-2 space-y-1.5">
-                              <div className="text-[11px] font-semibold text-muted-foreground">
-                                Subject Position
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-semibold text-muted-foreground">
+                                  Subject Position
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsMoveToolActive((v) => !v)}
+                                  title="Geser pakai mouse di kanvas atau tombol panah (Shift+Panah lebih cepat)"
+                                  className={cn(
+                                    "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition",
+                                    moveToolEnabled
+                                      ? "border-primary bg-primary/20 text-primary"
+                                      : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground"
+                                  )}
+                                >
+                                  <MoveIcon className="h-2.5 w-2.5" />
+                                  {moveToolEnabled ? "Moving" : "Move"}
+                                </button>
                               </div>
                               <div className="space-y-1">
                                 <div className="flex items-center justify-between text-[11px]">
@@ -7124,8 +7446,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   <span className="font-mono">{activeSubjectOffset.x}%</span>
                                 </div>
                                 <Slider
-                                  min={-15}
-                                  max={15}
+                                  min={-150}
+                                  max={150}
                                   step={0.1}
                                   value={[activeSubjectOffset.x]}
                                   onValueChange={(vals) => {
@@ -7154,8 +7476,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   <span className="font-mono">{activeSubjectOffset.y}%</span>
                                 </div>
                                 <Slider
-                                  min={-15}
-                                  max={15}
+                                  min={-150}
+                                  max={150}
                                   step={0.1}
                                   value={[activeSubjectOffset.y]}
                                   onValueChange={(vals) => {
@@ -7834,6 +8156,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       backgroundVignette > 0 ||
  shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                       !showSubjectLayer ||
                                       !showShadowLayer ||
                                       !showBackgroundLayer)
@@ -7841,11 +8164,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       : allCssFilter
                                   }
                                   hideBase={Boolean(
-                                    afterImage.backgroundLayerSrc &&
+                                    (afterImage.backgroundLayerSrc &&
                                       afterImage.subjectLayerSrc &&
-                                      !showBackgroundLayer
+                                      !showBackgroundLayer) ||
+                                      (!afterImage.backgroundLayerSrc &&
+                                        afterImage.subjectLayerSrc &&
+                                        !showSubjectLayer)
                                   )}
                                   showCheckerboard={afterResponse.model === "ben2-cutout"}
+                                  originalUnderlaySrc={
+                                    showOriginalUnderlay ? activePreviewUpload?.url : undefined
+                                  }
                                   shadowSrc={
                                     afterImage.backgroundLayerSrc &&
                                     afterImage.subjectLayerSrc &&
@@ -7856,6 +8185,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       backgroundVignette > 0 ||
                                       shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                       !showSubjectLayer ||
                                       !showBackgroundLayer)
                                       ? (afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
@@ -7889,6 +8219,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       ? activeSubjectOffset.y
                                       : (afterImage.subjectOffset?.y ?? 0)
                                   }
+                                  backgroundOffsetX={
+                                    afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? activeBackgroundOffset.x
+                                      : (afterImage.backgroundOffset?.x ?? 0)
+                                  }
+                                  backgroundOffsetY={
+                                    afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? activeBackgroundOffset.y
+                                      : (afterImage.backgroundOffset?.y ?? 0)
+                                  }
                                   overlaySrc={
                                     afterImage.backgroundLayerSrc &&
                                     afterImage.subjectLayerSrc &&
@@ -7898,6 +8238,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       backgroundVignette > 0 ||
  shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                       !showShadowLayer ||
                                       !showBackgroundLayer)
                                       ? afterImage.subjectLayerSrc
@@ -7914,6 +8255,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       ? inlineEraser.binding
                                       : null
                                   }
+                                  moveLayer={
+                                    afterImage.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                      ? moveLayerBinding
+                                      : null
+                                  }
                                   pan={canvasPan}
                                   src={
                                     afterImage.backgroundLayerSrc &&
@@ -7923,6 +8269,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                       backgroundVignette > 0 ||
                                       shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                       Boolean(afterImage.extraLayers?.some((l) => l.visible)) ||
                                       Boolean(afterImage.layerOrder?.length) ||
                                       !showSubjectLayer ||
@@ -8032,6 +8379,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   backgroundVignette > 0 ||
  shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                   !showSubjectLayer ||
                                   !showShadowLayer ||
                                   !showBackgroundLayer)
@@ -8039,11 +8387,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   : allCssFilter
                               }
                               hideBase={Boolean(
-                                image.backgroundLayerSrc &&
+                                (image.backgroundLayerSrc &&
                                   image.subjectLayerSrc &&
-                                  !showBackgroundLayer
+                                  !showBackgroundLayer) ||
+                                  (!image.backgroundLayerSrc &&
+                                    image.subjectLayerSrc &&
+                                    !showSubjectLayer)
                               )}
                               showCheckerboard={result.model === "ben2-cutout"}
+                              originalUnderlaySrc={
+                                showOriginalUnderlay ? activePreviewUpload?.url : undefined
+                              }
                               shadowSrc={
                                 image.backgroundLayerSrc &&
                                 image.subjectLayerSrc &&
@@ -8054,6 +8408,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   backgroundVignette > 0 ||
                                   shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                   !showSubjectLayer ||
                                   !showBackgroundLayer)
                                   ? (image.subjectLayerSrc === selectedImage?.subjectLayerSrc
@@ -8087,6 +8442,16 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   ? activeSubjectOffset.y
                                   : (image.subjectOffset?.y ?? 0)
                               }
+                              backgroundOffsetX={
+                                image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? activeBackgroundOffset.x
+                                  : (image.backgroundOffset?.x ?? 0)
+                              }
+                              backgroundOffsetY={
+                                image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? activeBackgroundOffset.y
+                                  : (image.backgroundOffset?.y ?? 0)
+                              }
                               overlaySrc={
                                 image.backgroundLayerSrc &&
                                 image.subjectLayerSrc &&
@@ -8096,6 +8461,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                   backgroundVignette > 0 ||
  shadowLayered ||
                                       hasSubjectOffset ||
+                                      hasBackgroundOffset ||
                                   !showShadowLayer ||
                                   !showBackgroundLayer)
                                   ? image.subjectLayerSrc
@@ -8110,6 +8476,11 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                               eraser={
                                 image.subjectLayerSrc === selectedImage?.subjectLayerSrc
                                   ? inlineEraser.binding
+                                  : null
+                              }
+                              moveLayer={
+                                image.subjectLayerSrc === selectedImage?.subjectLayerSrc
+                                  ? moveLayerBinding
                                   : null
                               }
                               pan={canvasPan}
@@ -8706,6 +9077,7 @@ const ZoomableImage = memo(function ZoomableImage({
   filter,
   fitTransform,
   hideBase,
+  originalUnderlaySrc,
   showCheckerboard,
   shadowSrc,
   shadowOpacity = 0.58,
@@ -8715,12 +9087,15 @@ const ZoomableImage = memo(function ZoomableImage({
   overlayFilter,
   overlayOffsetX = 0,
   overlayOffsetY = 0,
+  backgroundOffsetX = 0,
+  backgroundOffsetY = 0,
   containerFilter,
   backgroundVignette,
   vignette,
   extraLayers,
   layerOrder,
   eraser,
+  moveLayer,
   onZoomChange,
   onPanChange,
   onReset,
@@ -8733,6 +9108,7 @@ const ZoomableImage = memo(function ZoomableImage({
   filter?: string
   fitTransform?: ForegroundFit | null
   hideBase?: boolean
+  originalUnderlaySrc?: string
   showCheckerboard?: boolean
   shadowSrc?: string
   shadowOpacity?: number
@@ -8742,12 +9118,20 @@ const ZoomableImage = memo(function ZoomableImage({
   overlayFilter?: string
   overlayOffsetX?: number
   overlayOffsetY?: number
+  backgroundOffsetX?: number
+  backgroundOffsetY?: number
   containerFilter?: string
   backgroundVignette?: number
   vignette?: number
   extraLayers?: ExtraImageLayer[]
   layerOrder?: string[]
   eraser?: InlineEraserBinding | null
+  moveLayer?: {
+    active: boolean
+    x: number
+    y: number
+    onMove: (x: number, y: number, commit?: boolean) => void
+  } | null
   onZoomChange: (nextZoom: number) => void
   onPanChange: (nextPan: { x: number; y: number }) => void
   onReset: () => void
@@ -8764,6 +9148,9 @@ const ZoomableImage = memo(function ZoomableImage({
     startY: number
     originX: number
     originY: number
+    kind: "pan" | "move"
+    lastX?: number
+    lastY?: number
   } | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
@@ -8840,7 +9227,27 @@ const ZoomableImage = memo(function ZoomableImage({
       }}
       onPointerDown={(event) => {
         if (eraser?.active) return
-        if (zoom <= 1 || event.button !== 0) {
+        if (event.button !== 0) return
+        if (moveLayer?.active) {
+          try {
+            event.currentTarget.setPointerCapture(event.pointerId)
+          } catch {
+            // ignore
+          }
+          dragStateRef.current = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            originX: moveLayer.x,
+            originY: moveLayer.y,
+            kind: "move",
+            lastX: moveLayer.x,
+            lastY: moveLayer.y,
+          }
+          setIsDragging(true)
+          return
+        }
+        if (zoom <= 1) {
           return
         }
         try {
@@ -8854,6 +9261,7 @@ const ZoomableImage = memo(function ZoomableImage({
           startY: event.clientY,
           originX: pan.x,
           originY: pan.y,
+          kind: "pan",
         }
         setIsDragging(true)
       }}
@@ -8862,19 +9270,37 @@ const ZoomableImage = memo(function ZoomableImage({
         if (!drag || drag.pointerId !== event.pointerId) {
           return
         }
+        if (drag.kind === "move" && moveLayer?.active) {
+          const rectW = (fittedSize?.width ?? viewportRef.current?.clientWidth ?? 600) * zoom
+          const rectH = (fittedSize?.height ?? viewportRef.current?.clientHeight ?? 800) * zoom
+          const nextX = drag.originX + ((event.clientX - drag.startX) / Math.max(1, rectW)) * 100
+          const nextY = drag.originY + ((event.clientY - drag.startY) / Math.max(1, rectH)) * 100
+          drag.lastX = nextX
+          drag.lastY = nextY
+          moveLayer.onMove(nextX, nextY, false)
+          return
+        }
         onPanChange({
           x: drag.originX + (event.clientX - drag.startX),
           y: drag.originY + (event.clientY - drag.startY),
         })
       }}
       onPointerUp={(event) => {
-        if (dragStateRef.current?.pointerId === event.pointerId) {
+        const drag = dragStateRef.current
+        if (drag?.pointerId === event.pointerId) {
+          if (drag.kind === "move" && moveLayer?.active) {
+            moveLayer.onMove(drag.lastX ?? drag.originX, drag.lastY ?? drag.originY, true)
+          }
           dragStateRef.current = null
           setIsDragging(false)
         }
       }}
       onPointerCancel={(event) => {
-        if (dragStateRef.current?.pointerId === event.pointerId) {
+        const drag = dragStateRef.current
+        if (drag?.pointerId === event.pointerId) {
+          if (drag.kind === "move" && moveLayer?.active) {
+            moveLayer.onMove(drag.lastX ?? drag.originX, drag.lastY ?? drag.originY, true)
+          }
           dragStateRef.current = null
           setIsDragging(false)
         }
@@ -8883,10 +9309,12 @@ const ZoomableImage = memo(function ZoomableImage({
         "flex h-full w-full flex-1 items-center justify-center overflow-hidden select-none",
         eraser?.active
           ? ""
-          : zoom > 1
-            ? isDragging
-              ? "cursor-grabbing"
-              : "cursor-grab"
+          : moveLayer?.active
+            ? "cursor-move"
+            : zoom > 1
+              ? isDragging
+                ? "cursor-grabbing"
+                : "cursor-grab"
             : "cursor-zoom-in"
       )}
     >
@@ -8921,6 +9349,17 @@ const ZoomableImage = memo(function ZoomableImage({
           }
           return (
             <>
+              {originalUnderlaySrc ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  alt={`${alt} original`}
+                  decoding="sync"
+                  draggable={false}
+                  src={originalUnderlaySrc}
+                  style={{ zIndex: 0 }}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                />
+              ) : null}
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 alt={alt}
@@ -8936,15 +9375,24 @@ const ZoomableImage = memo(function ZoomableImage({
                 }}
                 style={{
                   position: "relative",
-                  zIndex: zIndexFor("background"),
+                  zIndex: zIndexFor(!overlaySrc && showCheckerboard ? "subject" : "background"),
                   filter,
-                  opacity: hideBase ? 0 : 1,
+                  opacity: hideBase || (eraser?.active && showCheckerboard) ? 0 : 1,
                   ...(fitTransform
                     ? {
                         transformOrigin: `${fitTransform.anchorXRatio * 100}% ${fitTransform.anchorYRatio * 100}%`,
                         transform: `translate(${fitTransform.shiftXRatio * 100}%, ${fitTransform.shiftYRatio * 100}%) scale(${fitTransform.scale})`,
                       }
-                    : {}),
+                    : !overlaySrc && showCheckerboard && (overlayOffsetX || overlayOffsetY)
+                      ? {
+                          transform: `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`,
+                        }
+                      : (overlaySrc || (!showCheckerboard && (backgroundOffsetX || backgroundOffsetY))) &&
+                          (backgroundOffsetX || backgroundOffsetY)
+                        ? {
+                            transform: `translate(${backgroundOffsetX}%, ${backgroundOffsetY}%)`,
+                          }
+                        : {}),
                 }}
                 className={cn(
                   "object-contain",
@@ -9068,16 +9516,20 @@ const ZoomableImage = memo(function ZoomableImage({
                       <>
                         <polygon
                           points={eraser.lassoSelection.map((p) => `${p.x},${p.y}`).join(" ")}
-                          fill="rgba(56, 189, 248, 0.14)"
+                          fill="rgba(56, 189, 248, 0.1)"
                           stroke="#000000"
-                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                          strokeOpacity={0.55}
+                          strokeWidth={1}
+                          vectorEffect="non-scaling-stroke"
                         />
                         <polygon
                           points={eraser.lassoSelection.map((p) => `${p.x},${p.y}`).join(" ")}
                           fill="none"
                           stroke="#ffffff"
-                          strokeDasharray={`${Math.max(8, eraser.lassoWidth / 160)} ${Math.max(8, eraser.lassoWidth / 160)}`}
-                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                          strokeOpacity={0.78}
+                          strokeDasharray="5 5"
+                          strokeWidth={1}
+                          vectorEffect="non-scaling-stroke"
                           className="fci-marching-ants"
                         />
                       </>
@@ -9092,7 +9544,9 @@ const ZoomableImage = memo(function ZoomableImage({
                             .join(" ")}
                           fill="none"
                           stroke="#000000"
-                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                          strokeOpacity={0.55}
+                          strokeWidth={1}
+                          vectorEffect="non-scaling-stroke"
                         />
                         <polyline
                           points={[
@@ -9103,8 +9557,10 @@ const ZoomableImage = memo(function ZoomableImage({
                             .join(" ")}
                           fill="none"
                           stroke="#ffffff"
-                          strokeDasharray={`${Math.max(6, eraser.lassoWidth / 200)} ${Math.max(6, eraser.lassoWidth / 200)}`}
-                          strokeWidth={Math.max(2, eraser.lassoWidth / 480)}
+                          strokeOpacity={0.78}
+                          strokeDasharray="5 5"
+                          strokeWidth={1}
+                          vectorEffect="non-scaling-stroke"
                         />
                         {eraser.lassoSubMode === "polygonal" &&
                           eraser.lassoPoints.map((p, idx) => (
@@ -9114,16 +9570,19 @@ const ZoomableImage = memo(function ZoomableImage({
                               cy={p.y}
                               r={
                                 idx === 0 && eraser.lassoPoints.length >= 3
-                                  ? Math.max(6, eraser.lassoWidth / 180)
-                                  : Math.max(3, eraser.lassoWidth / 380)
+                                  ? Math.max(4, eraser.lassoWidth / 340)
+                                  : Math.max(2, eraser.lassoWidth / 650)
                               }
+                              opacity={0.78}
                               fill={
                                 idx === 0 && eraser.lassoPoints.length >= 3
                                   ? "#22c55e"
                                   : "#ffffff"
                               }
                               stroke="#000000"
-                              strokeWidth={Math.max(1.5, eraser.lassoWidth / 600)}
+                              strokeOpacity={0.6}
+                              strokeWidth={1}
+                              vectorEffect="non-scaling-stroke"
                             />
                           ))}
                       </>
@@ -9144,7 +9603,7 @@ const ZoomableImage = memo(function ZoomableImage({
                   style={{
                     zIndex: zIndexFor("subject"),
                     filter: overlayFilter,
-                    opacity: overlaySrc ? 1 : 0,
+                    opacity: overlaySrc || (eraser?.active && !hideBase) ? 1 : 0,
                     transform:
                       overlayOffsetX || overlayOffsetY
                         ? `translate(${overlayOffsetX}%, ${overlayOffsetY}%)`

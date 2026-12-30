@@ -228,15 +228,21 @@ fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>
     let res_dir = app.path().resource_dir().ok();
     let dev_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(PathBuf::from);
 
-    let model_path = res_dir
+    let model_dir = res_dir
         .as_ref()
-        .map(|d| d.join("models").join("ben2-fp16.onnx"))
-        .filter(|p| p.exists())
+        .map(|d| d.join("models"))
+        .filter(|p| {
+            p.join("withoutbg-open-weights-backbone.onnx").exists()
+                && p.join("withoutbg-open-weights.onnx").exists()
+        })
         .or_else(|| {
             dev_root
                 .as_ref()
-                .map(|d| d.join("tools").join("birefnet").join("ben2-fp16.onnx"))
-                .filter(|p| p.exists())
+                .map(|d| d.join("tools").join("withoutbg"))
+                .filter(|p| {
+                    p.join("withoutbg-open-weights-backbone.onnx").exists()
+                        && p.join("withoutbg-open-weights.onnx").exists()
+                })
         });
 
     let sam2_dir = res_dir
@@ -261,7 +267,7 @@ fn resolve_resource_paths(app: &tauri::App) -> (Option<PathBuf>, Option<PathBuf>
                 .filter(|p| p.exists())
         });
 
-    (model_path, sam2_dir, upscayl_dir)
+    (model_dir, sam2_dir, upscayl_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -287,10 +293,10 @@ pub fn run() {
             updater: UpdaterManager::new(),
         })
         .setup(move |app| {
-            let (model_path, sam2_dir, upscayl_dir) = resolve_resource_paths(app);
+            let (model_dir, sam2_dir, upscayl_dir) = resolve_resource_paths(app);
             let state = app.state::<AppState>();
-            if let Some(mp) = model_path {
-                state.cutout.set_model_path(mp);
+            if let Some(md) = model_dir {
+                state.cutout.set_model_dir(md);
             }
             if let Some(sd) = sam2_dir {
                 state.sam2.set_dir(sd);

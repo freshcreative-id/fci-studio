@@ -237,11 +237,17 @@ export async function removeBackgroundCutout(
     cutoutCtx.imageSmoothingEnabled = true
     cutoutCtx.imageSmoothingQuality = "high"
     cutoutCtx.drawImage(bitmap, 0, 0, origWidth, origHeight)
-    cutoutCtx.globalCompositeOperation = "destination-in"
-    cutoutCtx.drawImage(smallMaskCanvas, 0, 0, origWidth, origHeight)
-    cutoutCtx.globalCompositeOperation = "source-over"
-
     let cutoutImg = cutoutCtx.getImageData(0, 0, origWidth, origHeight)
+
+    // Upscale mask on the same canvas without zeroing original RGB outside the mask,
+    // so 4K Guided Filter sees the true background/subject boundary.
+    cutoutCtx.clearRect(0, 0, origWidth, origHeight)
+    cutoutCtx.drawImage(smallMaskCanvas, 0, 0, origWidth, origHeight)
+    const upscaledMask = cutoutCtx.getImageData(0, 0, origWidth, origHeight).data
+    const rgbaOut = cutoutImg.data
+    for (let i = 3; i < rgbaOut.length; i += 4) {
+      rgbaOut[i] = upscaledMask[i]
+    }
     const workerResult =
       (await tauriDecontaminateRgba(cutoutImg)) ?? (await runDecontaminateInWorker(cutoutImg))
     if (workerResult) {

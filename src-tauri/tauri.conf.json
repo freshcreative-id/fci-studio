@@ -32,7 +32,8 @@
       "../public/fci-logo.png"
     ],
     "resources": {
-      "../tools/birefnet/ben2-fp16.onnx": "models/ben2-fp16.onnx",
+      "../tools/withoutbg/withoutbg-open-weights-backbone.onnx": "models/withoutbg-open-weights-backbone.onnx",
+      "../tools/withoutbg/withoutbg-open-weights.onnx": "models/withoutbg-open-weights.onnx",
       "../tools/sam2/*": "sam2/",
       "../tools/upscayl-ncnn/models/*": "upscayl-ncnn/models/",
       "../tools/upscayl-ncnn/upscayl-bin-20251207-174704-windows/upscayl-bin.exe": "upscayl-ncnn/upscayl-bin.exe"

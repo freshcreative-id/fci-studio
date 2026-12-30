@@ -70,94 +70,254 @@ fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     dst
 }
 
-/// Fast Guided Filter (Kaiming He) using full-res RGB luma as guidance to sharpen
-/// upscaled 1024x1024 BEN2 alpha edges onto 4K hair/clothing boundaries (trimap-gated).
+/// True Kaiming He Fast Color (RGB) Guided Filter: computes linear coefficients on a 2x
+/// subsampled grid (4x less RAM & 4x faster) and applies them at full 4K resolution.
 fn guided_refine_alpha(data: &mut [u8], w: usize, h: usize) {
     let n = w * h;
     if n < 64 {
         return;
     }
-    let radius = (w.max(h) / 2048).clamp(1, 2);
-    let eps = 0.0008f32;
+    let sw = (w / 2).max(16);
+    let sh = (h / 2).max(16);
+    let sn = sw * sh;
+    let radius = (sw.max(sh) / 768).clamp(2, 4);
+    let eps = 0.0005f32;
 
-    let mut guide = vec![0.0f32; n];
-    let mut p = vec![0.0f32; n];
-    guide
-        .par_iter_mut()
-        .zip(p.par_iter_mut())
+    let mut r_sub = vec![0.0f32; sn];
+    let mut g_sub = vec![0.0f32; sn];
+    let mut b_sub = vec![0.0f32; sn];
+    let mut p_sub = vec![0.0f32; sn];
+    let inv255 = 1.0f32 / 255.0;
+
+    for sy in 0..sh {
+        let y = (sy * 2).min(h - 1);
+        let row_in = y * w;
+        let row_out = sy * sw;
+        for sx in 0..sw {
+            let x = (sx * 2).min(w - 1);
+            let off = (row_in + x) * 4;
+            let dst_i = row_out + sx;
+            r_sub[dst_i] = data[off] as f32 * inv255;
+            g_sub[dst_i] = data[off + 1] as f32 * inv255;
+            b_sub[dst_i] = data[off + 2] as f32 * inv255;
+            p_sub[dst_i] = data[off + 3] as f32 * inv255;
+        }
+    }
+
+    let mean_r = box_blur_f32(&r_sub, sw, sh, radius);
+    let mean_g = box_blur_f32(&g_sub, sw, sh, radius);
+    let mean_b = box_blur_f32(&b_sub, sw, sh, radius);
+    let mean_p = box_blur_f32(&p_sub, sw, sh, radius);
+
+    let mut tmp = vec![0.0f32; sn];
+    let mut mul_blur = |a: &[f32], b: &[f32]| -> Vec<f32> {
+        tmp.par_iter_mut()
+            .zip(a.par_iter().zip(b.par_iter()))
+            .for_each(|(o, (&x, &y))| *o = x * y);
+        box_blur_f32(&tmp, sw, sh, radius)
+    };
+
+    let mean_rr = mul_blur(&r_sub, &r_sub);
+    let mean_rg = mul_blur(&r_sub, &g_sub);
+    let mean_rb = mul_blur(&r_sub, &b_sub);
+    let mean_gg = mul_blur(&g_sub, &g_sub);
+    let mean_gb = mul_blur(&g_sub, &b_sub);
+    let mean_bb = mul_blur(&b_sub, &b_sub);
+    let mean_rp = mul_blur(&r_sub, &p_sub);
+    let mean_gp = mul_blur(&g_sub, &p_sub);
+    let mean_bp = mul_blur(&b_sub, &p_sub);
+    drop(tmp);
+    drop(r_sub);
+    drop(g_sub);
+    drop(b_sub);
+    drop(p_sub);
+
+    let mut ar_buf = vec![0.0f32; sn];
+    let mut ag_buf = vec![0.0f32; sn];
+    let mut ab_buf = vec![0.0f32; sn];
+    let mut bb_buf = vec![0.0f32; sn];
+
+    for i in 0..sn {
+        let mr = mean_r[i];
+        let mg = mean_g[i];
+        let mb = mean_b[i];
+        let mp = mean_p[i];
+
+        let s_rr = (mean_rr[i] - mr * mr).max(0.0) + eps;
+        let s_rg = mean_rg[i] - mr * mg;
+        let s_rb = mean_rb[i] - mr * mb;
+        let s_gg = (mean_gg[i] - mg * mg).max(0.0) + eps;
+        let s_gb = mean_gb[i] - mg * mb;
+        let s_bb = (mean_bb[i] - mb * mb).max(0.0) + eps;
+
+        let c_rp = mean_rp[i] - mr * mp;
+        let c_gp = mean_gp[i] - mg * mp;
+        let c_bp = mean_bp[i] - mb * mp;
+
+        let cof_rr = s_gg * s_bb - s_gb * s_gb;
+        let cof_rg = s_gb * s_rb - s_rg * s_bb;
+        let cof_rb = s_rg * s_gb - s_gg * s_rb;
+        let cof_gg = s_rr * s_bb - s_rb * s_rb;
+        let cof_gb = s_rb * s_rg - s_rr * s_gb;
+        let cof_bb = s_rr * s_gg - s_rg * s_rg;
+
+        let det = s_rr * cof_rr + s_rg * cof_rg + s_rb * cof_rb;
+        if det > 1e-12 {
+            let inv_det = 1.0 / det;
+            let ar = (cof_rr * c_rp + cof_rg * c_gp + cof_rb * c_bp) * inv_det;
+            let ag = (cof_rg * c_rp + cof_gg * c_gp + cof_gb * c_bp) * inv_det;
+            let ab = (cof_rb * c_rp + cof_gb * c_gp + cof_bb * c_bp) * inv_det;
+            ar_buf[i] = ar;
+            ag_buf[i] = ag;
+            ab_buf[i] = ab;
+            bb_buf[i] = mp - (ar * mr + ag * mg + ab * mb);
+        } else {
+            bb_buf[i] = mp;
+        }
+    }
+
+    drop(mean_rr);
+    drop(mean_rg);
+    drop(mean_rb);
+    drop(mean_gg);
+    drop(mean_gb);
+    drop(mean_bb);
+    drop(mean_rp);
+    drop(mean_gp);
+    drop(mean_bp);
+    drop(mean_r);
+    drop(mean_g);
+    drop(mean_b);
+
+    let mean_ar = box_blur_f32(&ar_buf, sw, sh, radius);
+    let mean_ag = box_blur_f32(&ag_buf, sw, sh, radius);
+    let mean_ab = box_blur_f32(&ab_buf, sw, sh, radius);
+    let mean_b_coef = box_blur_f32(&bb_buf, sw, sh, radius);
+    drop(ar_buf);
+    drop(ag_buf);
+    drop(ab_buf);
+    drop(bb_buf);
+
+    data.par_chunks_exact_mut(w * 4)
         .enumerate()
-        .for_each(|(i, (g_out, p_out))| {
-            let off = i * 4;
-            let luma = (0.299 * data[off] as f32
-                + 0.587 * data[off + 1] as f32
-                + 0.114 * data[off + 2] as f32)
-                / 255.0;
-            *g_out = luma;
-            *p_out = data[off + 3] as f32 / 255.0;
+        .for_each(|(y, row_out)| {
+            let sy_f = (y as f32 * 0.5).clamp(0.0, (sh - 1) as f32);
+            let sy0 = sy_f as usize;
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let wy = sy_f - sy0 as f32;
+            let wy0 = 1.0 - wy;
+            let r0 = sy0 * sw;
+            let r1 = sy1 * sw;
+
+            for x in 0..w {
+                let off = x * 4;
+                let orig_a = row_out[off + 3] as f32 * inv255;
+                let sx_f = (x as f32 * 0.5).clamp(0.0, (sw - 1) as f32);
+                let sx0 = sx_f as usize;
+                let sx1 = (sx0 + 1).min(sw - 1);
+                let wx = sx_f - sx0 as f32;
+                let wx0 = 1.0 - wx;
+
+                let i00 = r0 + sx0;
+                let i01 = r0 + sx1;
+                let i10 = r1 + sx0;
+                let i11 = r1 + sx1;
+
+                let bilerp = |buf: &[f32]| -> f32 {
+                    (buf[i00] * wx0 + buf[i01] * wx) * wy0 + (buf[i10] * wx0 + buf[i11] * wx) * wy
+                };
+
+                let mp = bilerp(&mean_p);
+                let mut a_f = orig_a;
+                if (orig_a > 0.01 && orig_a < 0.99) || (mp > 0.02 && mp < 0.98) {
+                    let rc = row_out[off] as f32 * inv255;
+                    let gc = row_out[off + 1] as f32 * inv255;
+                    let bc = row_out[off + 2] as f32 * inv255;
+                    a_f = (bilerp(&mean_ar) * rc
+                        + bilerp(&mean_ag) * gc
+                        + bilerp(&mean_ab) * bc
+                        + bilerp(&mean_b_coef))
+                    .clamp(0.0, 1.0);
+                }
+                let a_u8 = (a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row_out[off + 3] = if a_u8 <= 110 {
+                    0
+                } else if a_u8 >= 180 {
+                    255
+                } else {
+                    (((a_u8 as f32 - 110.0) / (180.0 - 110.0)) * 255.0 + 0.5).clamp(0.0, 255.0)
+                        as u8
+                };
+                if row_out[off + 3] == 0 {
+                    row_out[off] = 0;
+                    row_out[off + 1] = 0;
+                    row_out[off + 2] = 0;
+                }
+            }
+        });
+}
+
+/// Separable O(N) morphological alpha erosion ("Shift Edge inward") to strip 4K outer wall halos.
+fn choke_alpha_inward(data: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let n = w * h;
+    let mut horiz = vec![0u8; n];
+    horiz
+        .par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let row_base = y * w * 4;
+            for x in 0..w {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius).min(w - 1);
+                let mut m = 255u8;
+                for nx in x0..=x1 {
+                    let a = data[row_base + nx * 4 + 3];
+                    if a < m {
+                        m = a;
+                        if m == 0 {
+                            break;
+                        }
+                    }
+                }
+                out_row[x] = m;
+            }
         });
 
-    let mean_i = box_blur_f32(&guide, w, h, radius);
-    let mean_p = box_blur_f32(&p, w, h, radius);
-
-    let mut prod = vec![0.0f32; n];
-    prod.par_iter_mut()
-        .zip(guide.par_iter())
-        .for_each(|(o, &g)| *o = g * g);
-    let mean_ii = box_blur_f32(&prod, w, h, radius);
-
-    prod.par_iter_mut()
-        .zip(guide.par_iter().zip(p.par_iter()))
-        .for_each(|(o, (&g, &pv))| *o = g * pv);
-    let mean_ip = box_blur_f32(&prod, w, h, radius);
-    drop(prod);
-
-    let mut a_buf = vec![0.0f32; n];
-    let mut b_buf = vec![0.0f32; n];
-    for i in 0..n {
-        let var_i = (mean_ii[i] - mean_i[i] * mean_i[i]).max(0.0);
-        let cov_ip = mean_ip[i] - mean_i[i] * mean_p[i];
-        let a = cov_ip / (var_i + eps);
-        let b = mean_p[i] - a * mean_i[i];
-        a_buf[i] = a;
-        b_buf[i] = b;
-    }
-    drop(mean_ii);
-    drop(mean_ip);
-    drop(mean_i);
-
-    let mean_a = box_blur_f32(&a_buf, w, h, radius);
-    let mean_b = box_blur_f32(&b_buf, w, h, radius);
-    drop(a_buf);
-    drop(b_buf);
-
-    // Trimap-gated update: sharpen transition band & strip outer feather halo (< 45 -> 0)
-    data.par_chunks_exact_mut(4)
+    data.par_chunks_exact_mut(w * 4)
         .enumerate()
-        .for_each(|(i, px)| {
-            let mp = mean_p[i];
-            let orig_a = p[i];
-            let mut a_f = orig_a;
-            if (orig_a > 0.01 && orig_a < 0.99) || (mp > 0.02 && mp < 0.98) {
-                a_f = (mean_a[i] * guide[i] + mean_b[i]).clamp(0.0, 1.0);
+        .for_each(|(y, row_out)| {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius).min(h - 1);
+            for x in 0..w {
+                let mut m = 255u8;
+                for ny in y0..=y1 {
+                    let a = horiz[ny * w + x];
+                    if a < m {
+                        m = a;
+                        if m == 0 {
+                            break;
+                        }
+                    }
+                }
+                let off = x * 4;
+                row_out[off + 3] = m;
             }
-            let a_u8 = (a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            px[3] = if a_u8 <= 28 {
-                0
-            } else if a_u8 >= 238 {
-                255
-            } else {
-                (((a_u8 as f32 - 28.0) / (238.0 - 28.0)) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-            };
         });
 }
 
 /// Multi-core parallel Photoshop-style edge refinement:
-/// 1) Fast Guided Filter (full-res RGB guidance on transition band)
-/// 2) Edge color decontamination (removes old background spill on fringes)
+/// 1) Inward alpha choke (strips outer wall halo while keeping original RGB intact for Guided Filter)
+/// 2) Fast Color (RGB) Guided Filter (smooths choke/448px notches & snaps to 4K color edge)
+/// 3) Edge color decontamination (removes old background spill on fringes)
 pub fn decontaminate_edges_rgba(data: &mut [u8], w: usize, h: usize) {
     if w == 0 || h == 0 || data.len() < w * h * 4 {
         return;
     }
+    let choke_r = (w.max(h) / 2500).clamp(1, 2);
+    choke_alpha_inward(data, w, h, choke_r);
     guided_refine_alpha(data, w, h);
 
     let src = data.to_vec();

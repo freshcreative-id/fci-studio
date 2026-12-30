@@ -1130,7 +1130,11 @@ export async function generateSubjectShadowLayer(
 
     if (maxX <= minX || maxY <= minY) {
       const emptyCanvas = new OffscreenCanvas(64, 64)
+      const emptyCtx = emptyCanvas.getContext("2d")
+      emptyCtx?.clearRect(0, 0, 64, 64)
       const emptyBlob = await emptyCanvas.convertToBlob({ type: "image/png" })
+      emptyCanvas.width = 0
+      emptyCanvas.height = 0
       return {
         shadowLayerSrc: await blobToDataUrl(emptyBlob),
         shadowSettings: { ...DEFAULT_SHADOW_SETTINGS, ...overrideSettings },

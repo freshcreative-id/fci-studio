@@ -45,7 +45,7 @@ type LassoMaskRegion = {
 }
 
 type BrushStroke = {
-  mode: "erase" | "blend" | "restore" | "clone" | "lasso-erase" | "lasso-restore"
+  mode: "erase" | "blend" | "restore" | "clone" | "lasso-erase" | "lasso-erase-outside" | "lasso-restore"
   size: number
   strength?: number
   cloneOffset?: { dx: number; dy: number }
@@ -106,7 +106,8 @@ export type UseInlineEdgeEraserOptions = {
 
 function estimateOriginalToSubjectFit(
   fgBitmap: ImageBitmap,
-  fullOrigBitmap: ImageBitmap
+  fullOrigBitmap: ImageBitmap,
+  hintFit?: ForegroundFit | null
 ): ForegroundFit | null {
   const maxSize = 220
   const scale = Math.min(1, maxSize / Math.max(fgBitmap.width, fgBitmap.height))
@@ -143,10 +144,10 @@ function estimateOriginalToSubjectFit(
   const cx = sumX / count
   const cy = sumY / count
 
-  const scoreCandidate = (s: number, dx: number, dy: number): number => {
+  const scoreCandidate = (s: number, dx: number, dy: number, stride = 2): number => {
     let err = 0
     let used = 0
-    for (let i = 0; i < samples.length; i += 2) {
+    for (let i = 0; i < samples.length; i += stride) {
       const px = samples[i]
       const py = samples[i + 1]
       const ox = Math.round(cx + (px - cx - dx) / s)
@@ -160,21 +161,61 @@ function estimateOriginalToSubjectFit(
         Math.abs(fgData[fIdx + 2] - origData[oIdx + 2])
       used += 1
     }
-    return used >= count * 0.5 ? err / used : Number.POSITIVE_INFINITY
+    const minUsed = Math.max(12, (samples.length / stride) * 0.45)
+    return used >= minUsed ? err / used : Number.POSITIVE_INFINITY
   }
 
-  const zeroErr = scoreCandidate(1, 0, 0)
+  const zeroErr = scoreCandidate(1, 0, 0, 2)
   let bestErr = zeroErr
   let bestS = 1
   let bestDx = 0
   let bestDy = 0
 
-  for (let s = 1.0; s <= 1.24; s += 0.03) {
-    const maxShift = Math.round((s - 1) * Math.max(sw, sh) * 0.55) + 4
-    const step = Math.max(1, Math.round(maxShift / 5))
-    for (let dy = -maxShift; dy <= maxShift; dy += step) {
-      for (let dx = -maxShift; dx <= maxShift; dx += step) {
-        const err = scoreCandidate(s, dx, dy)
+  if (hintFit) {
+    const hS = hintFit.scale
+    const hDx =
+      (hintFit.shiftXRatio + (1 - hS) * (cx / sw - hintFit.anchorXRatio)) * sw
+    const hDy =
+      (hintFit.shiftYRatio + (1 - hS) * (cy / sh - hintFit.anchorYRatio)) * sh
+    const hintErr = scoreCandidate(hS, hDx, hDy, 2)
+    if (hintErr < bestErr) {
+      bestErr = hintErr
+      bestS = hS
+      bestDx = hDx
+      bestDy = hDy
+    }
+  }
+
+  // Coarse search across both shrunk (0.55x) and enlarged (1.30x) + ±25% shift
+  const coarseStride = Math.max(2, Math.floor(samples.length / 160) * 2)
+  const maxShiftX = Math.round(sw * 0.25)
+  const maxShiftY = Math.round(sh * 0.25)
+  const stepX = Math.max(2, Math.round(sw * 0.035))
+  const stepY = Math.max(2, Math.round(sh * 0.035))
+  let coarseBestErr = scoreCandidate(1, 0, 0, coarseStride)
+  let coarseS = 1
+  let coarseDx = 0
+  let coarseDy = 0
+
+  for (let s = 0.55; s <= 1.31; s += 0.05) {
+    for (let dy = -maxShiftY; dy <= maxShiftY; dy += stepY) {
+      for (let dx = -maxShiftX; dx <= maxShiftX; dx += stepX) {
+        const err = scoreCandidate(s, dx, dy, coarseStride)
+        if (err < coarseBestErr) {
+          coarseBestErr = err
+          coarseS = s
+          coarseDx = dx
+          coarseDy = dy
+        }
+      }
+    }
+  }
+
+  // Fine refinement around the coarse winner using all sampled pixels
+  for (let s = Math.max(0.5, coarseS - 0.04); s <= Math.min(1.36, coarseS + 0.04); s += 0.01) {
+    for (let dy = coarseDy - stepY; dy <= coarseDy + stepY; dy += 1) {
+      for (let dx = coarseDx - stepX; dx <= coarseDx + stepX; dx += 1) {
+        const err = scoreCandidate(s, dx, dy, 2)
         if (err < bestErr) {
           bestErr = err
           bestS = s
@@ -592,14 +633,19 @@ function paintStroke(
 ) {
   if (stroke.points.length === 0) return
 
-  if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-restore") {
+  if (
+    stroke.mode === "lasso-erase" ||
+    stroke.mode === "lasso-erase-outside" ||
+    stroke.mode === "lasso-restore"
+  ) {
     const feather = Math.max(0, Math.min(24, stroke.size || 0))
     if (stroke.maskRegion) {
       const { rx, ry, rw, rh, maskCanvas } = stroke.maskRegion
-      if (stroke.mode === "lasso-erase") {
+      if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-erase-outside") {
         ctx.save()
         if (feather > 0) ctx.filter = `blur(${feather}px)`
-        ctx.globalCompositeOperation = "destination-out"
+        ctx.globalCompositeOperation =
+          stroke.mode === "lasso-erase-outside" ? "destination-in" : "destination-out"
         ctx.imageSmoothingEnabled = true
         ctx.imageSmoothingQuality = "high"
         ctx.drawImage(maskCanvas, rx, ry, rw, rh)
@@ -636,8 +682,9 @@ function paintStroke(
         ctx.lineTo(stroke.points[i].x, stroke.points[i].y)
       }
       ctx.closePath()
-      if (stroke.mode === "lasso-erase") {
-        ctx.globalCompositeOperation = "destination-out"
+      if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-erase-outside") {
+        ctx.globalCompositeOperation =
+          stroke.mode === "lasso-erase-outside" ? "destination-in" : "destination-out"
         ctx.fillStyle = "#000000"
         ctx.fill()
       } else {
@@ -665,9 +712,10 @@ function paintStroke(
     mCtx.closePath()
     mCtx.fill()
 
-    if (stroke.mode === "lasso-erase") {
+    if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-erase-outside") {
       ctx.save()
-      ctx.globalCompositeOperation = "destination-out"
+      ctx.globalCompositeOperation =
+        stroke.mode === "lasso-erase-outside" ? "destination-in" : "destination-out"
       ctx.drawImage(maskCanvas, 0, 0)
       ctx.restore()
     } else {
@@ -1040,7 +1088,9 @@ export function useInlineEdgeEraser({
       ctx.drawImage(orig, 0, 0)
       const strokes = layer === "shadow" ? shadowStrokesRef.current : strokesRef.current
       const restoreSrc =
-        layer === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+        layer === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       for (const stroke of strokes) {
         paintStroke(ctx, stroke.mode === "clone" ? orig : restoreSrc, stroke)
       }
@@ -1096,7 +1146,9 @@ export function useInlineEdgeEraser({
     Promise.all([
       loadBitmap(backgroundSrc),
       loadBitmap(subjectSrc),
-      curShadowSrc && !cutoutOnly ? loadBitmap(curShadowSrc).catch(() => null) : Promise.resolve(null),
+      curShadowSrc && (!cutoutOnly || Boolean(editingExtraId))
+        ? loadBitmap(curShadowSrc).catch(() => null)
+        : Promise.resolve(null),
     ])
       .then(([bgBitmap, fgBitmap, shBitmap]) => {
         if (cancelled) {
@@ -1139,6 +1191,7 @@ export function useInlineEdgeEraser({
           }
           shBitmap.close()
           origShadowRef.current = shOrigCanvas
+          loadedShadowSrcRef.current = curShadowSrc
 
           const workShad = document.createElement("canvas")
           workShad.width = w
@@ -1168,12 +1221,9 @@ export function useInlineEdgeEraser({
               const srCanvas = document.createElement("canvas")
               srCanvas.width = w
               srCanvas.height = h
-              const srCtx = srCanvas.getContext("2d")
+              const srCtx = srCanvas.getContext("2d", { willReadFrequently: true })
               if (srCtx) {
-                srCtx.drawImage(shOrigCanvas, 0, 0)
-                srCtx.globalCompositeOperation = "destination-over"
                 srCtx.drawImage(shRestoreBitmap, 0, 0, w, h)
-                srCtx.globalCompositeOperation = "source-over"
               }
               shRestoreBitmap.close()
               shadowRestoreSourceRef.current = srCanvas
@@ -1194,7 +1244,7 @@ export function useInlineEdgeEraser({
                 fgBitmap.close()
                 return
               }
-              const resolvedFit = curSubjectFit ?? estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap)
+              const resolvedFit = estimateOriginalToSubjectFit(fgBitmap, fullOrigBitmap, curSubjectFit)
               const restoreCanvas = document.createElement("canvas")
               restoreCanvas.width = w
               restoreCanvas.height = h
@@ -1242,6 +1292,7 @@ export function useInlineEdgeEraser({
 
     return () => {
       cancelled = true
+      loadedShadowSrcRef.current = undefined
       bgBitmapRef.current?.close()
       bgBitmapRef.current = null
       for (const ref of [
@@ -1269,7 +1320,7 @@ export function useInlineEdgeEraser({
   const loadedShadowSrcRef = useRef<string | undefined>(undefined)
 
   useEffect(() => {
-    if (!open || cutoutOnly || isLoading || !shadowSrc || !dimensions) return
+    if (!open || (cutoutOnly && !editingExtraId) || isLoading || !shadowSrc || !dimensions) return
     if (loadedShadowSrcRef.current === shadowSrc) return
     let cancelled = false
     const rafId = window.requestAnimationFrame(() => {
@@ -1291,11 +1342,6 @@ export function useInlineEdgeEraser({
           }
           shBitmap.close()
           origShadowRef.current = shOrig
-          if (shadowRestoreSourceRef.current) {
-            shadowRestoreSourceRef.current.width = 0
-            shadowRestoreSourceRef.current.height = 0
-            shadowRestoreSourceRef.current = null
-          }
 
           if (!workShadowRef.current) {
             const workShad = document.createElement("canvas")
@@ -1311,7 +1357,7 @@ export function useInlineEdgeEraser({
       cancelled = true
       window.cancelAnimationFrame(rafId)
     }
-  }, [open, cutoutOnly, isLoading, shadowSrc, dimensions, redrawLayer])
+  }, [open, cutoutOnly, editingExtraId, isLoading, shadowSrc, dimensions, redrawLayer])
 
   useEffect(() => {
     if (!dimensions || !origSubjectRef.current) return
@@ -1396,27 +1442,31 @@ export function useInlineEdgeEraser({
   const isPanTool = mode === "pan" || isSpaceDown
 
   const applyLassoSelection = useCallback(
-    (action: "erase" | "restore") => {
+    (action: "erase" | "erase-outside" | "restore") => {
       const pts = lassoSelection ?? (lassoPoints.length >= 3 ? lassoPoints : null)
       if (!pts || pts.length < 3) return
       const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
-      const displayCanvas =
-        editTarget === "shadow" ? displayShadowRef.current : displaySubjectRef.current
       const orig = editTarget === "shadow" ? origShadowRef.current : origSubjectRef.current
       if (!workCanvas || !orig) return
 
       const stroke: BrushStroke = {
-        mode: action === "restore" ? "lasso-restore" : "lasso-erase",
+        mode:
+          action === "restore"
+            ? "lasso-restore"
+            : action === "erase-outside"
+              ? "lasso-erase-outside"
+              : "lasso-erase",
         size: lassoFeather,
         points: pts,
         maskRegion: lassoMaskRegionRef.current ?? undefined,
       }
       const restoreSrc =
-        editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       const workCtx = workCanvas.getContext("2d")
       if (workCtx) paintStroke(workCtx, restoreSrc, stroke)
-      const displayCtx = displayCanvas?.getContext("2d")
-      if (displayCtx) paintStroke(displayCtx, restoreSrc, stroke)
+      syncDisplayCanvas(editTarget)
 
       if (editTarget === "shadow") {
         shadowStrokesRef.current.push(stroke)
@@ -1431,7 +1481,7 @@ export function useInlineEdgeEraser({
       setLassoHoverPt(null)
       syncCounts(editTarget)
     },
-    [editTarget, lassoFeather, lassoPoints, lassoSelection, syncCounts]
+    [editTarget, lassoFeather, lassoPoints, lassoSelection, syncCounts, syncDisplayCanvas]
   )
 
   useEffect(() => {
@@ -1570,7 +1620,9 @@ export function useInlineEdgeEraser({
       }
       activeStrokeRef.current = stroke
       const restoreSrc =
-        editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       const strokeSrc = stroke.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
       const displayCtx = displayCanvas?.getContext("2d")
@@ -1640,7 +1692,9 @@ export function useInlineEdgeEraser({
       const prev = active.points[active.points.length - 1]
       active.points.push(pt)
       const restoreSrc =
-        editTarget === "shadow" ? orig : (restoreSourceRef.current ?? orig)
+        editTarget === "shadow"
+          ? (shadowRestoreSourceRef.current ?? orig)
+          : (restoreSourceRef.current ?? orig)
       const strokeSrc = active.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
       const displayCtx = displayCanvas?.getContext("2d")
@@ -1659,7 +1713,7 @@ export function useInlineEdgeEraser({
             }
             const wCtx = workShadowRef.current?.getContext("2d")
             const dCtx = displayShadowRef.current?.getContext("2d")
-            const sOrig = origShadowRef.current
+            const sOrig = shadowRestoreSourceRef.current ?? origShadowRef.current
             if (wCtx && sOrig) {
               paintStroke(wCtx, sOrig, batch, dCtx)
               shadowRestoreFlushedLenRef.current = cur.points.length
@@ -1854,7 +1908,7 @@ export function useInlineEdgeEraser({
       })
 
       const subjectLayerSrc = await blobToDataUrl(subjectBlob)
-      if (cutoutOnly) {
+      if (cutoutOnly && !editingExtraId) {
         await onApply({ subjectLayerSrc, compositedSrc: subjectLayerSrc })
         return
       }
@@ -1869,6 +1923,16 @@ export function useInlineEdgeEraser({
           )
         })
         nextShadowLayerSrc = await blobToDataUrl(shadowBlob)
+      }
+
+      if (cutoutOnly) {
+        await onApply({
+          subjectLayerSrc,
+          shadowLayerSrc: nextShadowLayerSrc,
+          shadowEdited: shadowStrokesRef.current.length > 0,
+          compositedSrc: subjectLayerSrc,
+        })
+        return
       }
 
       const compCanvas = document.createElement("canvas")
@@ -1909,7 +1973,7 @@ export function useInlineEdgeEraser({
     }
   }
 
-  const hasShadow = Boolean(shadowSrc && !cutoutOnly)
+  const hasShadow = Boolean(shadowSrc && (!cutoutOnly || editingExtraId))
   const isReady = Boolean(open && dimensions && !isLoading)
   const binding: InlineEraserBinding | null = useMemo(
     () =>
@@ -1966,7 +2030,7 @@ export function useInlineEdgeEraser({
 
   return {
     binding,
-    hasShadow: Boolean(shadowSrc && !cutoutOnly),
+    hasShadow: Boolean(shadowSrc && (!cutoutOnly || editingExtraId)),
     editTarget,
     setEditTarget: handleSelectEditTarget,
     mode,
@@ -2012,6 +2076,10 @@ export function useInlineEdgeEraser({
       setHasCloneSource(false)
     },
     strokeCount,
+    hasUnsavedChanges: () =>
+      strokesRef.current.length > 0 ||
+      shadowStrokesRef.current.length > 0 ||
+      Boolean(lassoSelection),
     redoCount,
     isLoading,
     loadError,
@@ -2347,7 +2415,16 @@ export function EdgeEraserToolbar({
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-destructive/50 bg-destructive/15 px-2.5 text-[11px] font-medium text-red-300 hover:bg-destructive/25"
                 >
                   <Trash2Icon className="size-3" />
-                  Erase
+                  Erase In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => eraser.applyLassoSelection("erase-outside")}
+                  title="Hapus area di luar seleksi (sisakan objek di dalam)"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
+                >
+                  <Trash2Icon className="size-3" />
+                  Erase Out
                 </button>
                 <button
                   type="button"
