@@ -50,13 +50,6 @@ impl Sam2Engine {
         }
     }
 
-    pub fn unload_sync(&self) {
-        if let Ok(mut guard) = self.inner.try_lock() {
-            guard.decoder = None;
-            guard.cached = None;
-        }
-    }
-
     pub async fn unload(&self) {
         let mut guard = self.inner.lock().await;
         guard.decoder = None;
