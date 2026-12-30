@@ -6,6 +6,24 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.13",
+    title: "Per-Layer Region Edit (Target Layer Selector)",
+    items: [
+      "Menambahkan pemilih Target Layer di panel Region Edit agar Remove Object, Repair Area, dan Generative Fill bisa menargetkan Background, Subject, Shadow, maupun Extra Layer tertentu.",
+      "Otomatis memilih layer yang sedang aktif di panel Layers dan menyusun ulang komposit tanpa merusak layer lain.",
+    ],
+  },
+  {
+    version: "1.1.12",
+    title: "withoutBG Cutout + 4K Color Guided Filter, Move Tool & Lasso Erase In/Out",
+    items: [
+      "Mengganti mesin cutout ke withoutbg-open-weights (Depth Anything V2 + DINOv3) yang lebih pintar di area gelap, dipadukan dengan 2x Subsampled 4K Color (RGB) Guided Filter dan 2px inward choke di Rust.",
+      "Menambahkan tombol Move ala Photoshop (drag mouse di kanvas atau tombol panah keyboard hingga ±150%) dan tombol Reset untuk Subject, Shadow, Background, serta Extra Layer.",
+      "Menambahkan opsi Lasso Erase In / Erase Out, garis Lasso 1px semi-transparan, dukungan Clean Layer Edge di mode Cropping only, serta layer Original di paling bawah daftar Layers.",
+      "Memperbaiki sinkronisasi Subject Restore (0.55x-1.35x), persistensi Shadow Restore (IndexedDB) setelah Apply/tutup app, dan proteksi coretan belum di-Apply saat klik layer lain.",
+    ],
+  },
+  {
     version: "1.1.11",
     title: "Crisper Cutout Edges (Zero Feather Halo) & Re-crop Button",
     items: [

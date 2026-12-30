@@ -4731,11 +4731,13 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     mask,
     prompt: editPrompt,
     referenceFiles,
+    targetLayer,
   }: {
     action: RegionEditAction
     mask: Blob
     prompt: string
     referenceFiles?: File[]
+    targetLayer?: string
   }) {
     const target = regionEditorTarget
 
@@ -4749,12 +4751,37 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     const hasExistingLayers = Boolean(
       prevLayeredImg.backgroundLayerSrc && prevLayeredImg.subjectLayerSrc
     )
+    const resolvedTarget =
+      targetLayer ??
+      (hasExistingLayers
+        ? "background"
+        : prevLayeredImg.subjectLayerSrc
+          ? "subject"
+          : "all")
+
+    const resolveTargetBaseSrc = (): string => {
+      if (resolvedTarget === "background" && prevLayeredImg.backgroundLayerSrc) {
+        return prevLayeredImg.backgroundLayerSrc
+      }
+      if (resolvedTarget === "subject" && prevLayeredImg.subjectLayerSrc) {
+        return prevLayeredImg.subjectLayerSrc
+      }
+      if (resolvedTarget === "shadow" && prevLayeredImg.shadowLayerSrc) {
+        return prevLayeredImg.shadowLayerSrc
+      }
+      if (resolvedTarget.startsWith("extra:")) {
+        const extraId = resolvedTarget.slice("extra:".length)
+        const found = prevLayeredImg.extraLayers?.find((l) => l.id === extraId)
+        if (found?.src) return found.src
+      }
+      return target.image.src
+    }
 
     // Only a crop around the lasso goes to the model (plus the whole photo, reduced, as a scene
     // reference); the result is tone matched and placed through the feathered selection.
     const session = await createFillSession({
       action,
-      baseSrc: hasExistingLayers ? prevLayeredImg.backgroundLayerSrc! : target.image.src,
+      baseSrc: resolveTargetBaseSrc(),
       maskBlob: mask,
       prompt: expandedEditPrompt,
       referenceFiles,
@@ -4844,20 +4871,37 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     let draftReason: string | undefined
     let shadowLayerSrc = prevLayeredImg.shadowLayerSrc
     let shadowSettings = prevLayeredImg.shadowSettings
+    let shadowEditedManually = prevLayeredImg.shadowEditedManually
     const subjectFit = prevLayeredImg.subjectFit
     const subjectOffset = prevLayeredImg.subjectOffset
-    const extraLayers = prevLayeredImg.extraLayers
+    let extraLayers = prevLayeredImg.extraLayers
     const layerOrder = prevLayeredImg.layerOrder
     const subjectEnabled = prevLayeredImg.subjectEnabled
     const backgroundEnabled = prevLayeredImg.backgroundEnabled
 
     if (hasExistingLayers) {
-      // Preserve existing Subject, manual Shadow, Extra layers, and visibility; only BG was edited.
-      backgroundLayerSrc = regionSrc
-      subjectLayerSrc = prevLayeredImg.subjectLayerSrc
+      backgroundLayerSrc =
+        resolvedTarget === "background" ? regionSrc : prevLayeredImg.backgroundLayerSrc
+      subjectLayerSrc =
+        resolvedTarget === "subject" ? regionSrc : prevLayeredImg.subjectLayerSrc
+      if (resolvedTarget === "shadow") {
+        shadowLayerSrc = regionSrc
+        shadowEditedManually = true
+      } else if (resolvedTarget.startsWith("extra:") && prevLayeredImg.extraLayers) {
+        const extraId = resolvedTarget.slice("extra:".length)
+        extraLayers = prevLayeredImg.extraLayers.map((l) =>
+          l.id === extraId
+            ? {
+                ...l,
+                src: regionSrc,
+                shadowUnblurredSrc: l.kind === "shadow" ? regionSrc : l.shadowUnblurredSrc,
+              }
+            : l
+        )
+      }
       try {
         finalSrc = await compositeLayeredResult({
-          backgroundSrc: backgroundLayerSrc,
+          backgroundSrc: backgroundLayerSrc!,
           subjectSrc: subjectLayerSrc!,
           shadowSrc: shadowLayerSrc,
           shadowOpacity: shadowSettings?.opacity ?? DEFAULT_SHADOW_SETTINGS.opacity,
@@ -4873,6 +4917,18 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         })
       } catch {
         finalSrc = regionSrc
+      }
+    } else if (prevLayeredImg.subjectLayerSrc) {
+      if (resolvedTarget === "subject") {
+        subjectLayerSrc = regionSrc
+        finalSrc = regionSrc
+      } else if (resolvedTarget.startsWith("extra:") && prevLayeredImg.extraLayers) {
+        const extraId = resolvedTarget.slice("extra:".length)
+        extraLayers = prevLayeredImg.extraLayers.map((l) =>
+          l.id === extraId ? { ...l, src: regionSrc } : l
+        )
+        subjectLayerSrc = prevLayeredImg.subjectLayerSrc
+        finalSrc = prevLayeredImg.src
       }
     } else if (preserveOriginalSubject && subjectFile) {
       try {
@@ -4908,6 +4964,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
             rawSubjectLayerSrc,
             shadowLayerSrc,
             shadowSettings,
+            shadowEditedManually,
             subjectFit,
             subjectOffset,
             isDraft,
@@ -8656,19 +8713,49 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
 
             {regionEditorTarget &&
               (effectiveCanvasViewMode === "result" ||
-                effectiveCanvasViewMode === "original") && (
-              <Suspense fallback={null}>
-                <RegionEditor
-                  imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
-                  imageSelector={'img[data-region-id="region-target"]'}
-                  locale={locale}
-                  zoom={canvasZoom}
-                  onZoomChange={updateCanvasZoom}
-                  onApply={handleRegionEdit}
-                  onClose={() => setRegionEditorTarget(null)}
-                />
-              </Suspense>
-            )}
+                effectiveCanvasViewMode === "original") && (() => {
+                const rImg = regionEditorTarget.image as StudioResponse["images"][number]
+                const hasLayered = Boolean(rImg.backgroundLayerSrc && rImg.subjectLayerSrc)
+                const targetLayers: Array<{ id: string; label: string }> = hasLayered
+                  ? [
+                      { id: "background", label: rImg.layerNames?.background || "Background" },
+                      { id: "subject", label: rImg.layerNames?.subject || "Subject" },
+                      ...(rImg.shadowLayerSrc
+                        ? [{ id: "shadow", label: rImg.layerNames?.shadow || "Shadow" }]
+                        : []),
+                      ...(rImg.extraLayers ?? []).map((l) => ({
+                        id: `extra:${l.id}`,
+                        label: l.name,
+                      })),
+                    ]
+                  : rImg.subjectLayerSrc
+                    ? [
+                        { id: "subject", label: rImg.layerNames?.subject || "Subject" },
+                        ...(rImg.extraLayers ?? []).map((l) => ({
+                          id: `extra:${l.id}`,
+                          label: l.name,
+                        })),
+                      ]
+                    : [{ id: "all", label: "Result" }]
+                const initialTargetLayer = targetLayers.some((t) => t.id === adjustLayer)
+                  ? adjustLayer
+                  : targetLayers[0]?.id
+                return (
+                  <Suspense fallback={null}>
+                    <RegionEditor
+                      imageLabel={`${text.generateImages} ${regionEditorTarget.index + 1}`}
+                      imageSelector={'img[data-region-id="region-target"]'}
+                      locale={locale}
+                      zoom={canvasZoom}
+                      targetLayers={targetLayers}
+                      initialTargetLayer={initialTargetLayer}
+                      onZoomChange={updateCanvasZoom}
+                      onApply={handleRegionEdit}
+                      onClose={() => setRegionEditorTarget(null)}
+                    />
+                  </Suspense>
+                )
+              })()}
           </div>
 
           {(result ||

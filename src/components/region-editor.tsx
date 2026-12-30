@@ -42,12 +42,15 @@ type RegionEditorProps = {
   imageLabel: string
   locale: Locale
   zoom: number
+  targetLayers?: Array<{ id: string; label: string }>
+  initialTargetLayer?: string
   onZoomChange: (nextZoom: number) => void
   onApply: (input: {
     action: RegionEditAction
     mask: Blob
     prompt: string
     referenceFiles?: File[]
+    targetLayer?: string
   }) => Promise<void>
   onClose: () => void
 }
@@ -206,12 +209,17 @@ export function RegionEditor({
   imageLabel,
   locale,
   zoom,
+  targetLayers,
+  initialTargetLayer,
   onZoomChange,
   onApply,
   onClose,
 }: RegionEditorProps) {
   const copy = useMemo(() => getRegionEditCopy(locale), [locale])
   const isCjk = isCjkLocale(locale)
+  const [targetLayer, setTargetLayer] = useState<string>(
+    () => initialTargetLayer || targetLayers?.[0]?.id || "background"
+  )
   const { rootRef, rect, imageRectRef, failed: imageError } = useTargetRect(imageSelector)
   const lassoLayerRef = useRef<HTMLDivElement | null>(null)
   const draftRef = useRef<MaskPoint[] | null>(null)
@@ -509,6 +517,7 @@ export function RegionEditor({
         mask,
         prompt: prompts[action].trim(),
         referenceFiles: action === "fill" ? referenceItems.map((item) => item.file) : undefined,
+        targetLayer,
       })
       setIsSubmitting(false)
       onClose()
@@ -730,6 +739,25 @@ export function RegionEditor({
         </header>
 
         <div className="studio-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+          {targetLayers && targetLayers.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+                Target Layer
+              </span>
+              <select
+                value={targetLayer}
+                disabled={isSubmitting}
+                onChange={(e) => setTargetLayer(e.target.value)}
+                className="h-8 w-full rounded-md border border-border bg-muted/20 px-2.5 text-xs font-medium text-foreground outline-none focus:border-primary"
+              >
+                {targetLayers.map((layer) => (
+                  <option key={layer.id} value={layer.id}>
+                    {layer.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="flex flex-col gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
