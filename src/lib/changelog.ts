@@ -7,20 +7,27 @@ export interface ChangelogEntry {
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
     version: "1.1.13",
-    title: "Per-Layer Region Edit (Target Layer Selector)",
+    title: "Per-Layer Region Edit & Tauri Remote Changelog",
     items: [
-      "Menambahkan pemilih Target Layer di panel Region Edit agar Remove Object, Repair Area, dan Generative Fill bisa menargetkan Background, Subject, Shadow, maupun Extra Layer tertentu.",
-      "Otomatis memilih layer yang sedang aktif di panel Layers dan menyusun ulang komposit tanpa merusak layer lain.",
+      "Menambahkan pemilih Target Layer di panel Region Edit agar Remove Object, Repair Area, dan Generative Fill bisa menargetkan Background, Subject, Shadow, maupun Extra Layer secara spesifik.",
+      "Otomatis memilih Target Layer sesuai layer yang sedang aktif di panel Layers dan menyusun ulang komposit tanpa merusak layer lain.",
+      "Menghubungkan tombol Changelog (?) ke updater_get_state Tauri agar catatan rilis versi baru dari GitHub tampil otomatis sebelum menekan tombol Update (aktif mulai build berikutnya).",
     ],
   },
   {
     version: "1.1.12",
-    title: "withoutBG Cutout + 4K Color Guided Filter, Move Tool & Lasso Erase In/Out",
+    title: "withoutBG Cutout, 4K Color Guided Filter, Move Tool & Lasso Upgrades",
     items: [
-      "Mengganti mesin cutout ke withoutbg-open-weights (Depth Anything V2 + DINOv3) yang lebih pintar di area gelap, dipadukan dengan 2x Subsampled 4K Color (RGB) Guided Filter dan 2px inward choke di Rust.",
-      "Menambahkan tombol Move ala Photoshop (drag mouse di kanvas atau tombol panah keyboard hingga ±150%) dan tombol Reset untuk Subject, Shadow, Background, serta Extra Layer.",
-      "Menambahkan opsi Lasso Erase In / Erase Out, garis Lasso 1px semi-transparan, dukungan Clean Layer Edge di mode Cropping only, serta layer Original di paling bawah daftar Layers.",
-      "Memperbaiki sinkronisasi Subject Restore (0.55x-1.35x), persistensi Shadow Restore (IndexedDB) setelah Apply/tutup app, dan proteksi coretan belum di-Apply saat klik layer lain.",
+      "Mengganti mesin cutout ke withoutbg-open-weights (Depth Anything V2 + DINOv3) agar pemisahan subjek di area gelap/low-contrast lebih akurat, dipadukan dengan 2x Subsampled 4K Color (RGB) Guided Filter dan 2px inward choke di Rust.",
+      "Menambahkan tombol Move ala Photoshop (drag langsung dengan mouse di kanvas atau geser presisi dengan tombol panah keyboard, Shift+Panah untuk geser cepat) dengan jangkauan bebas hingga ±150% sampai keluar kanvas.",
+      "Menambahkan panel Position (Move + slider ±150%) pada Background layer serta mengaktifkan tombol Reset saat posisi Subject atau Background digeser.",
+      "Menghapus dropdown Position pada Extra Layer agar urutan tumpukan layer cukup diatur lewat drag-and-drop di panel Layers.",
+      "Menambahkan opsi Lasso Erase In (hapus dalam seleksi) dan Erase Out (hapus luar seleksi, sisakan objek di dalam), serta menipiskan garis Lasso menjadi 1px semi-transparan di semua level zoom.",
+      "Memperbaiki mode Cropping only: mengaktifkan ikon mata (toggle tampil/sembunyi) pada Subject, memperbaiki urutan zIndex Subject terhadap Extra Layer, menyembunyikan baris Background yang tidak dipakai, serta mendukung Clean Layer Edge & Apply untuk Extra Layer.",
+      "Menampilkan layer Original di paling bawah panel Layers (sesuai urutan export PSD) dengan tombol mata untuk mengintip foto asli.",
+      "Memperbaiki Subject Restore agar mencocokkan skala 0.55x-1.35x dan geser ±25% tanpa bayangan ganda, serta menyimpan backup Shadow Restore secara permanen ke IndexedDB agar tetap bisa di-Restore setelah Apply maupun tutup aplikasi.",
+      "Menambahkan proteksi coretan Edge Eraser: jika masih ada coretan Subject/Shadow/Lasso yang belum di-Apply, klik ke Background/Original/All/Extra lain akan ditahan dengan toast konfirmasi dan drag-drop layer dikunci sementara.",
+      "Memperbaiki error OffscreenCanvas (no rendering context) saat subjek terhapus habis pada proses Lasso/Poly, serta memperbarui installer GitHub Actions untuk mengunduh model withoutBG dan membersihkan warning compiler Rust.",
     ],
   },
   {
