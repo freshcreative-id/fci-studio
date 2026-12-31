@@ -137,7 +137,7 @@ import { createFillSession } from "@/lib/generative-fill"
 import { cn, blobToDataUrl, compressStyleReferenceFile, loadImageBitmap } from "@/lib/utils"
 import packageJson from "../../package.json"
 
-const MAX_UPLOADS = 20
+const MAX_UPLOADS = 40
 const MAX_FILE_SIZE = 20 * 1024 * 1024
 const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"])
 const DEFAULT_ENDPOINT = "https://api.openai.com/v1"
@@ -9943,8 +9943,8 @@ const ZoomableImage = memo(function ZoomableImage({
           return
         }
         if (drag.kind === "move" && moveLayer?.active) {
-          const rectW = (fittedSize?.width ?? viewportRef.current?.clientWidth ?? 600) * zoom
-          const rectH = (fittedSize?.height ?? viewportRef.current?.clientHeight ?? 800) * zoom
+          const rectW = fittedSize?.width ?? (viewportRef.current?.clientWidth ?? 600) * zoom
+          const rectH = fittedSize?.height ?? (viewportRef.current?.clientHeight ?? 800) * zoom
           const nextX = drag.originX + ((event.clientX - drag.startX) / Math.max(1, rectW)) * 100
           const nextY = drag.originY + ((event.clientY - drag.startY) / Math.max(1, rectH)) * 100
           drag.lastX = nextX

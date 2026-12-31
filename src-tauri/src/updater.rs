@@ -122,6 +122,7 @@ impl UpdaterManager {
 
         if let Some(url) = asset_url {
             *self.download_url.lock().await = Some(url);
+            *self.downloaded_path.lock().await = None;
             let mut st = self.state.lock().await;
             st.status = "available".to_string();
             st.version = Some(latest_ver);
@@ -190,20 +191,46 @@ impl UpdaterManager {
         };
 
         let mut downloaded: u64 = 0;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if let Err(e) = file.write_all(&chunk).await {
-                let mut st = self.state.lock().await;
-                st.status = "error".to_string();
-                st.message = Some(e.to_string());
-                return st.clone();
-            }
-            downloaded += chunk.len() as u64;
-            if total_len > 0 {
-                let pct = (downloaded as f64 / total_len as f64) * 100.0;
-                self.state.lock().await.percent = pct.clamp(0.0, 100.0);
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        let mut st = self.state.lock().await;
+                        st.status = "error".to_string();
+                        st.message = Some(e.to_string());
+                        return st.clone();
+                    }
+                    downloaded += chunk.len() as u64;
+                    if total_len > 0 {
+                        let pct = (downloaded as f64 / total_len as f64) * 100.0;
+                        self.state.lock().await.percent = pct.clamp(0.0, 100.0);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    let mut st = self.state.lock().await;
+                    st.status = "error".to_string();
+                    st.message = Some(format!("Download interrupted: {}", e));
+                    return st.clone();
+                }
             }
         }
-        let _ = file.flush().await;
+        if total_len > 0 && downloaded < total_len {
+            let _ = tokio::fs::remove_file(&dest).await;
+            let mut st = self.state.lock().await;
+            st.status = "error".to_string();
+            st.message = Some("Incomplete installer download.".to_string());
+            return st.clone();
+        }
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&dest).await;
+            let mut st = self.state.lock().await;
+            st.status = "error".to_string();
+            st.message = Some(e.to_string());
+            return st.clone();
+        }
 
         *self.downloaded_path.lock().await = Some(dest);
         let mut st = self.state.lock().await;

@@ -699,21 +699,26 @@ function paintStroke(
         ctx.drawImage(maskCanvas, rx, ry, rw, rh)
         ctx.restore()
       } else {
+        const pad = feather > 0 ? Math.ceil(feather * 2) : 0
+        const px = Math.max(0, rx - pad)
+        const py = Math.max(0, ry - pad)
+        const pw = Math.min(ctx.canvas.width - px, rw + (rx - px) + pad)
+        const ph = Math.min(ctx.canvas.height - py, rh + (ry - py) + pad)
         const tmp = document.createElement("canvas")
-        tmp.width = rw
-        tmp.height = rh
+        tmp.width = pw
+        tmp.height = ph
         const tCtx = tmp.getContext("2d")
         if (tCtx) {
           if (feather > 0) tCtx.filter = `blur(${feather}px)`
-          tCtx.drawImage(maskCanvas, 0, 0, rw, rh)
+          tCtx.drawImage(maskCanvas, rx - px, ry - py, rw, rh)
           tCtx.filter = "none"
           ctx.save()
           ctx.globalCompositeOperation = "destination-out"
-          ctx.drawImage(tmp, rx, ry)
+          ctx.drawImage(tmp, px, py)
           tCtx.globalCompositeOperation = "source-in"
-          tCtx.drawImage(origSubject, rx, ry, rw, rh, 0, 0, rw, rh)
+          tCtx.drawImage(origSubject, px, py, pw, ph, 0, 0, pw, ph)
           ctx.globalCompositeOperation = "lighter"
-          ctx.drawImage(tmp, rx, ry)
+          ctx.drawImage(tmp, px, py)
           ctx.restore()
         }
         tmp.width = 0

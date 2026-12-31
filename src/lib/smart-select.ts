@@ -48,7 +48,8 @@ export async function runSmartSelectPoint({
   } finally {
     bmp.close()
   }
-  const imageKey = `region:${imageSrc.slice(0, 64)}:${imageSrc.length}`
+  const mid = Math.floor(imageSrc.length / 2)
+  const imageKey = `region:${imageSrc.slice(0, 32)}:${imageSrc.slice(mid, mid + 32)}:${imageSrc.slice(-48)}:${imageSrc.length}`
   const maskBytes = await tauriRunSam2Prompt(imageKey, rgb1024, { point, box })
   if (!maskBytes || maskBytes.length < 256 * 256) {
     throw new Error("SAM 2.1 failed to segment the selected region.")

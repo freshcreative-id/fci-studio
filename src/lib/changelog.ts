@@ -6,6 +6,17 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.17",
+    title: "40-Photo Queue, Updater Safety, SAM2 Cache Fix & Move/PSD Polish",
+    items: [
+      "Menaikkan batas daftar foto (Photos) dari 20 menjadi 40 foto.",
+      "Memperbaiki updater Rust (updater.rs) agar download installer yang terputus/parsial langsung dibatalkan dan dihapus (tidak dianggap 100% selesai), serta membersihkan path unduhan lama saat cek versi baru.",
+      "Memperbaiki collision imageKey pada SAM 2.1 Smart Select untuk gambar base64 dengan panjang yang sama agar embedding tidak tertukar antar foto.",
+      "Memperbaiki kecepatan drag Move tool saat zoom > 100% agar tetap 1:1 mengikuti kursor, serta memperbaiki padding feather MaskRegion pada Lasso Auto Restore In agar tidak terpotong kotak.",
+      "Memperbaiki ekspor PSD pada mode Cropping only agar layer Original otomatis tersembunyi (menjaga latar transparan) dan menyamakan formula warna Warmth pada Extra Layer dengan preview kanvas.",
+    ],
+  },
+  {
     version: "1.1.16",
     title: "Remote GitHub Release Notes in Pre-Update Changelog",
     items: [

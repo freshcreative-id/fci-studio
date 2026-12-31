@@ -48,8 +48,8 @@ async function extraLayerToCanvas(
     if ((layer.contrast ?? 100) !== 100) filterParts.push(`contrast(${layer.contrast}%)`)
     if ((layer.saturation ?? 100) !== 100) filterParts.push(`saturate(${layer.saturation}%)`)
     const warmth = layer.warmth ?? 0
-    if (warmth > 0) filterParts.push(`sepia(${Math.min(100, warmth * 0.6)}%) saturate(${100 + warmth * 0.4}%)`)
-    if (warmth < 0) filterParts.push(`hue-rotate(${warmth * 0.25}deg)`)
+    if (warmth > 0) filterParts.push(`sepia(${(warmth * 0.35).toFixed(1)}%)`)
+    if (warmth < 0) filterParts.push(`hue-rotate(${(warmth * 0.25).toFixed(1)}deg)`)
     if (filterParts.length > 0) {
       ctx.filter = filterParts.join(" ")
     }
@@ -128,9 +128,10 @@ export async function exportResultAsPsd({
 
     const originalLayer = originalLayerSrc
       ? (() => {
+          const hideOriginalInCutout = !hasBackgroundLayer && Boolean(subjectLayerSrc)
           return loadImageToCanvas(originalLayerSrc, width, height).then((c) => {
             createdCanvases.push(c)
-            return [{ name: "Original", canvas: c }]
+            return [{ name: "Original", canvas: c, hidden: hideOriginalInCutout }]
           })
         })()
       : Promise.resolve([])
