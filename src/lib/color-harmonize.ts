@@ -643,15 +643,31 @@ export async function harmonizeSubjectWithBackground(
         }
       }
     }
+    const bgNativeW = bgBitmap.width
     bgBitmap.close()
     bgClosed = true
 
     const subjectBlob = await finalSubjectCanvas.convertToBlob({ type: "image/webp", quality: 0.94 })
 
-    const bgBlob =
-      backgroundSrc.startsWith("data:image/png") || bgFit !== null
-        ? await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
-        : null
+    let bgBlob: Blob | null = null
+    if (backgroundSrc.startsWith("data:image/png") || bgFit !== null) {
+      const bgOutW = Math.min(w, Math.max(bgNativeW, 1536))
+      if (bgOutW < w) {
+        const bgOutH = Math.max(1, Math.round((h / w) * bgOutW))
+        const bgOutCanvas = new OffscreenCanvas(bgOutW, bgOutH)
+        const bgOutCtx = bgOutCanvas.getContext("2d")
+        if (bgOutCtx) {
+          bgOutCtx.imageSmoothingEnabled = true
+          bgOutCtx.imageSmoothingQuality = "high"
+          bgOutCtx.drawImage(compCanvas, 0, 0, bgOutW, bgOutH)
+          bgBlob = await bgOutCanvas.convertToBlob({ type: "image/jpeg", quality: 0.92 })
+        }
+        bgOutCanvas.width = 0
+        bgOutCanvas.height = 0
+      } else {
+        bgBlob = await compCanvas.convertToBlob({ type: "image/jpeg", quality: 0.93 })
+      }
+    }
 
     compCtx.drawImage(finalSubjectCanvas, 0, 0, w, h)
     fgCanvas.width = 0

@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.15",
+    title: "Lightweight Native-Resolution Background Layer (12GB RAM Safe)",
+    items: [
+      "Mengoptimalkan penyimpanan backgroundLayerSrc di color-harmonize agar tetap berada di resolusi native AI (maks. 1536px saat AI Enhance OFF, tetap 4K saat AI Enhance ON) dan tidak lagi di-upscale kosong ke 25MP.",
+      "Mengurangi penggunaan RAM/VRAM GPU hingga 7x-16x pada laptop RAM 12GB / GPU terintegrasi agar background di mode Result dan Compare selalu ter-render penuh tanpa terpotong hitam.",
+    ],
+  },
+  {
     version: "1.1.14",
     title: "Asset Layer Cutout, Linked Shadow, Restore In/Out & 12-Step Undo",
     items: [
