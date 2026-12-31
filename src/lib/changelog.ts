@@ -6,6 +6,20 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.14",
+    title: "Asset Layer Cutout, Linked Shadow, Restore In/Out & 12-Step Undo",
+    items: [
+      "Menambahkan opsi Make as asset layer (cutout) di dalam kartu Generative Fill untuk mengekstrak objek baru menjadi Extra Layer terpisah agar bebas digeser & di-scale.",
+      "Menambahkan tombol Add Shadow / Update Shadow pada Extra Layer dan pada panel Subject (khusus mode Cropping only) dengan tampilan percabangan (↳) di panel Layers serta sinkronisasi geser/scale otomatis tanpa rounding drift.",
+      "Memperbaiki gradien cast shadow (menghilangkan garis potong kotak di bawah objek) dan memperluas contact shadow untuk aset kecil, serta mencegah background berubah hitam (JPEG bake) saat Auto Match Shadow di mode Cropping only.",
+      "Menambahkan tombol Revert di sebelah Moving untuk membatalkan geseran ke posisi persis sebelum Move aktif, memperluas Undo/Redo menjadi 12 langkah (termasuk geser Move, slider, Reset, dan tambah/hapus layer), serta menjaga editan manual shadow saat klik Reset.",
+      "Menambahkan tombol Restore In dan Restore Out pada Lasso (Auto/Free/Poly) di Edge Eraser serta memperbaiki rumus alpha feather (lighter) agar tidak meninggalkan garis tipis 1px di sepanjang seleksi poligon.",
+      "Merapikan panel Layers saat generate tanpa Preserve Original Subject dengan menyembunyikan baris Subject/Background pasif dan menambahkan tombol Split Subject & Background beserta konfirmasi sebelum memotong.",
+      "Memperbaiki ekspor PSD agar tetap menyertakan Original, Subject, Shadow, Result, dan seluruh Extra Layers pada mode Cropping only maupun generate tanpa Preserve Original Subject.",
+      "Membersihkan arsitektur ke native Tauri murni dengan menghapus fallback browser WASM (sam.worker.ts & 26.8 MB ort-wasm), serta mempercepat decode bitmap shadow (resizeWidth 640px/320px).",
+    ],
+  },
+  {
     version: "1.1.13",
     title: "Per-Layer Region Edit & Tauri Remote Changelog",
     items: [
