@@ -12,6 +12,7 @@ pub struct UpdaterState {
     pub version: Option<String>,
     pub percent: f64,
     pub message: Option<String>,
+    pub release_notes: Option<String>,
 }
 
 pub struct UpdaterManager {
@@ -38,6 +39,7 @@ impl UpdaterManager {
                 version: None,
                 percent: 0.0,
                 message: None,
+                release_notes: None,
             }),
             download_url: Mutex::new(None),
             downloaded_path: Mutex::new(None),
@@ -53,6 +55,7 @@ impl UpdaterManager {
             let mut st = self.state.lock().await;
             st.status = "checking".to_string();
             st.message = None;
+            st.release_notes = None;
         }
 
         let client = reqwest::Client::new();
@@ -88,11 +91,17 @@ impl UpdaterManager {
 
         let tag = json.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
         let latest_ver = tag.trim_start_matches('v').to_string();
+        let release_notes = json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         if parse_semver(&latest_ver) <= parse_semver(current_version) {
             let mut st = self.state.lock().await;
             st.status = "up-to-date".to_string();
             st.version = Some(current_version.to_string());
+            st.release_notes = None;
             st.percent = 0.0;
             return st.clone();
         }
@@ -117,6 +126,7 @@ impl UpdaterManager {
             st.status = "available".to_string();
             st.version = Some(latest_ver);
             st.percent = 0.0;
+            st.release_notes = release_notes;
             st.clone()
         } else {
             let mut st = self.state.lock().await;

@@ -23,9 +23,13 @@ export function ChangelogButton() {
     if (!bridge && !isTauriRuntime()) return
 
     let active = true
-    const syncRemote = (state: { version: string | null; releaseNotes?: string | null }) => {
+    const syncRemote = (state: {
+      status?: string
+      version: string | null
+      releaseNotes?: string | null
+    }) => {
       if (!active) return
-      if (!state?.version || !state.releaseNotes) {
+      if (!state?.version || state.status === "up-to-date" || state.status === "idle") {
         setRemoteRelease(null)
         return
       }
@@ -34,12 +38,16 @@ export function ChangelogButton() {
         setRemoteRelease(null)
         return
       }
-      const plainNotes = state.releaseNotes
+      const rawNotes = state.releaseNotes || ""
+      const plainNotes = rawNotes
         .replace(/<\/?(?:br|p|div|li|ul|ol|h[1-6])[^>]*>/gi, "\n")
         .replace(/<[^>]+>/g, "")
         .replace(/\n{3,}/g, "\n\n")
         .trim()
-      setRemoteRelease(plainNotes ? { version: state.version, notes: plainNotes } : null)
+      setRemoteRelease({
+        version: state.version,
+        notes: plainNotes || `Update v${state.version} tersedia di GitHub.`,
+      })
     }
 
     if (bridge) {

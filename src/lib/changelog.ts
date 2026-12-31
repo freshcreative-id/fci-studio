@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.16",
+    title: "Remote GitHub Release Notes in Pre-Update Changelog",
+    items: [
+      "Menambahkan field releaseNotes pada UpdaterState di Rust (updater.rs) yang membaca body catatan rilis langsung dari GitHub Releases API.",
+      "Memperbarui ChangelogButton agar selalu menampilkan versi terbaru beserta catatan rilisnya sebelum menekan tombol Update (aktif untuk update berikutnya mulai v1.1.16+).",
+    ],
+  },
+  {
     version: "1.1.15",
     title: "Lightweight Native-Resolution Background Layer (12GB RAM Safe)",
     items: [
