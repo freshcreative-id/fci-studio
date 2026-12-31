@@ -196,7 +196,10 @@ export type FillSession = {
   /** Output size to request, e.g. "1280x1536". */
   size: string
   /** Tone matches the model's result and places it through the auto-feathered selection. Returns a JPEG data URL. */
-  place: (resultSrc: string) => Promise<string>
+  place: (
+    resultSrc: string,
+    options?: { cutoutFn?: (file: File) => Promise<Blob> }
+  ) => Promise<string>
   close: () => void
 }
 
@@ -348,7 +351,7 @@ export async function createFillSession({
       prompt: alphaMaskPrompt(task, Boolean(sceneFile), normalizedRefs.length),
       size: `${target.width}x${target.height}`,
       close: closeBitmaps,
-      place: async (resultSrc) => {
+      place: async (resultSrc, options) => {
         const resultBitmap = await loadBitmap(resultSrc)
         let measCanvas: OffscreenCanvas | null = null
         let tileCanvas: OffscreenCanvas | null = null
@@ -427,12 +430,28 @@ export async function createFillSession({
           disposeCanvas(selBufCanvas)
           selBufCanvas = null
 
-          // Result scaled to the crop, clipped by the soft selection, over the untouched original.
+          // Result scaled to the crop, clipped by the soft selection, over the untouched original (or transparent cutout layer).
           const layer = createCanvas(cropW, cropH)
           layerCanvas = layer.canvas
-          layer.ctx.drawImage(tile.canvas, 0, 0, cropW, cropH)
-          disposeCanvas(tileCanvas)
-          tileCanvas = null
+          if (options?.cutoutFn) {
+            const tileBlob = await tile.canvas.convertToBlob({ type: "image/png" })
+            disposeCanvas(tileCanvas)
+            tileCanvas = null
+            const tileFile = new File([tileBlob], "fill-cutout.png", { type: "image/png" })
+            const cutoutBlob = await options.cutoutFn(tileFile)
+            const cutoutBitmap = await createImageBitmap(cutoutBlob, {
+              imageOrientation: "from-image",
+            })
+            try {
+              layer.ctx.drawImage(cutoutBitmap, 0, 0, cropW, cropH)
+            } finally {
+              cutoutBitmap.close()
+            }
+          } else {
+            layer.ctx.drawImage(tile.canvas, 0, 0, cropW, cropH)
+            disposeCanvas(tileCanvas)
+            tileCanvas = null
+          }
           layer.ctx.globalCompositeOperation = "destination-in"
           layer.ctx.drawImage(soft.canvas, pad, pad, cropW, cropH, 0, 0, cropW, cropH)
           layer.ctx.globalCompositeOperation = "source-over"
@@ -441,10 +460,17 @@ export async function createFillSession({
 
           const out = createCanvas(docW, docH)
           outCanvas = out.canvas
-          out.ctx.drawImage(baseBitmap, 0, 0)
+          if (!options?.cutoutFn) {
+            out.ctx.drawImage(baseBitmap, 0, 0)
+          }
           out.ctx.drawImage(layer.canvas, crop.left, crop.top)
           disposeCanvas(layerCanvas)
           layerCanvas = null
+          if (options?.cutoutFn) {
+            return blobToDataUrl(
+              await out.canvas.convertToBlob({ type: "image/webp", quality: 0.94 })
+            )
+          }
           return blobToDataUrl(await out.canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 }))
         } finally {
           resultBitmap.close()

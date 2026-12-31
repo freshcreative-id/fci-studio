@@ -23,6 +23,8 @@ export type ShadowSettings = {
   autoFit?: boolean // auto-fit direction / wall reach / depth to the real shadow in the original photo
   offsetX?: number // -15..15 (% of canvas width)
   offsetY?: number // -15..15 (% of canvas height)
+  anchorOffsetX?: number // baseline offsetX restored by Reset
+  anchorOffsetY?: number // baseline offsetY restored by Reset
   widthPct?: number // 60..140 (% horizontal width around subject center)
 }
 
@@ -790,7 +792,8 @@ function buildContactShadowMask(
   const data = sCtx.getImageData(0, 0, g.sw, g.sh).data
   const img = new Uint8ClampedArray(g.sw * g.sh * 4)
   const [sr, sg, sb] = shadowRgb
-  const groundBandTop = Math.max(g.minY, g.maxY - Math.max(4, Math.round(g.subjH * 0.035)))
+  const groundBandRatio = g.subjH < g.sh * 0.45 ? 0.08 : 0.035
+  const groundBandTop = Math.max(g.minY, g.maxY - Math.max(4, Math.round(g.subjH * groundBandRatio)))
   const coreThick = Math.max(1, Math.round(g.sh * 0.0025))
   const softThick = Math.max(3, Math.round(g.sh * 0.008))
   const maxAlpha = 185
@@ -928,20 +931,21 @@ function buildCastShadowCanvas(
   if (!ctx) return out
   drawCastProjection(ctx, sil, g, directionDeg, wallReach, depth, blurPx, 0.92)
   ctx.globalCompositeOperation = "destination-in"
+  const bottomPad = Math.max(6, Math.ceil(blurPx * 1.5))
   const topY = Math.max(
     0,
     g.footY - g.subjH * Math.max(depth * 1.15, wallReach > 0 ? 1.35 : 0.78)
   )
-  const fadeGrad = ctx.createLinearGradient(0, g.footY + 4, 0, topY)
+  const fadeGrad = ctx.createLinearGradient(0, g.footY + bottomPad, 0, topY)
   fadeGrad.addColorStop(0, "rgba(0,0,0,0.0)")
-  fadeGrad.addColorStop(0.02, "rgba(0,0,0,0.96)")
+  fadeGrad.addColorStop(0.08, "rgba(0,0,0,0.96)")
   if (wallReach > 0) {
     // Keep wall-climbing shadow clearly visible all the way up to shoulders/head.
     fadeGrad.addColorStop(0.5, "rgba(0,0,0,0.88)")
     fadeGrad.addColorStop(1, "rgba(0,0,0,0.74)")
   } else {
-    fadeGrad.addColorStop(0.55, "rgba(0,0,0,0.72)")
-    fadeGrad.addColorStop(1, "rgba(0,0,0,0.25)")
+    fadeGrad.addColorStop(0.55, "rgba(0,0,0,0.68)")
+    fadeGrad.addColorStop(1, "rgba(0,0,0,0.0)")
   }
   ctx.fillStyle = fadeGrad
   ctx.fillRect(0, 0, g.sw, g.sh)
@@ -1088,9 +1092,9 @@ export async function generateSubjectShadowLayer(
   shadowSettings: ShadowSettings
 }> {
   const [fgBitmap, bgBitmap, origBitmap] = await Promise.all([
-    loadImageBitmap(subjectSrc),
-    loadImageBitmap(backgroundSrc),
-    originalSrc ? loadImageBitmap(originalSrc).catch(() => null) : Promise.resolve(null),
+    loadImageBitmap(subjectSrc, 640),
+    loadImageBitmap(backgroundSrc, 320),
+    originalSrc ? loadImageBitmap(originalSrc, 640).catch(() => null) : Promise.resolve(null),
   ])
 
   let silCanvas: OffscreenCanvas | null = null
@@ -1314,6 +1318,8 @@ export type ExtraImageLayer = {
   shadowEditedManually?: boolean
   shadowUnblurredSrc?: string
   shadowOriginalSrc?: string
+  shadowSourceSrc?: string
+  linkedToLayerId?: string
 }
 
 export function computeHighlightTransfer(t: number, highlights: number): number {

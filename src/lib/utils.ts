@@ -14,13 +14,16 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
   })
 }
 
-export async function loadImageBitmap(src: string): Promise<ImageBitmap> {
+export async function loadImageBitmap(src: string, resizeWidth?: number): Promise<ImageBitmap> {
   const res = await fetch(src)
   if (!res.ok) {
     throw new Error(`Failed to load image (${res.status}).`)
   }
   const blob = await res.blob()
-  return createImageBitmap(blob, { imageOrientation: "from-image" })
+  return createImageBitmap(blob, {
+    imageOrientation: "from-image",
+    ...(resizeWidth ? { resizeWidth, resizeQuality: "medium" as const } : {}),
+  })
 }
 
 /**

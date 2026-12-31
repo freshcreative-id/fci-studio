@@ -45,7 +45,15 @@ type LassoMaskRegion = {
 }
 
 type BrushStroke = {
-  mode: "erase" | "blend" | "restore" | "clone" | "lasso-erase" | "lasso-erase-outside" | "lasso-restore"
+  mode:
+    | "erase"
+    | "blend"
+    | "restore"
+    | "clone"
+    | "lasso-erase"
+    | "lasso-erase-outside"
+    | "lasso-restore"
+    | "lasso-restore-outside"
   size: number
   strength?: number
   cloneOffset?: { dx: number; dy: number }
@@ -636,9 +644,49 @@ function paintStroke(
   if (
     stroke.mode === "lasso-erase" ||
     stroke.mode === "lasso-erase-outside" ||
-    stroke.mode === "lasso-restore"
+    stroke.mode === "lasso-restore" ||
+    stroke.mode === "lasso-restore-outside"
   ) {
     const feather = Math.max(0, Math.min(24, stroke.size || 0))
+    if (stroke.mode === "lasso-restore-outside") {
+      if (!stroke.maskRegion && stroke.points.length < 3) return
+      const invCanvas = document.createElement("canvas")
+      invCanvas.width = ctx.canvas.width
+      invCanvas.height = ctx.canvas.height
+      const mCtx = invCanvas.getContext("2d")
+      if (mCtx) {
+        mCtx.fillStyle = "#000000"
+        mCtx.fillRect(0, 0, invCanvas.width, invCanvas.height)
+        mCtx.globalCompositeOperation = "destination-out"
+        if (feather > 0) mCtx.filter = `blur(${feather}px)`
+        if (stroke.maskRegion) {
+          const { rx, ry, rw, rh, maskCanvas } = stroke.maskRegion
+          mCtx.imageSmoothingEnabled = true
+          mCtx.imageSmoothingQuality = "high"
+          mCtx.drawImage(maskCanvas, rx, ry, rw, rh)
+        } else {
+          mCtx.beginPath()
+          mCtx.moveTo(stroke.points[0].x, stroke.points[0].y)
+          for (let i = 1; i < stroke.points.length; i += 1) {
+            mCtx.lineTo(stroke.points[i].x, stroke.points[i].y)
+          }
+          mCtx.closePath()
+          mCtx.fill()
+        }
+        mCtx.filter = "none"
+        ctx.save()
+        ctx.globalCompositeOperation = "destination-out"
+        ctx.drawImage(invCanvas, 0, 0)
+        mCtx.globalCompositeOperation = "source-in"
+        mCtx.drawImage(origSubject, 0, 0)
+        ctx.globalCompositeOperation = "lighter"
+        ctx.drawImage(invCanvas, 0, 0)
+        ctx.restore()
+      }
+      invCanvas.width = 0
+      invCanvas.height = 0
+      return
+    }
     if (stroke.maskRegion) {
       const { rx, ry, rw, rh, maskCanvas } = stroke.maskRegion
       if (stroke.mode === "lasso-erase" || stroke.mode === "lasso-erase-outside") {
@@ -664,7 +712,7 @@ function paintStroke(
           ctx.drawImage(tmp, rx, ry)
           tCtx.globalCompositeOperation = "source-in"
           tCtx.drawImage(origSubject, rx, ry, rw, rh, 0, 0, rw, rh)
-          ctx.globalCompositeOperation = "source-over"
+          ctx.globalCompositeOperation = "lighter"
           ctx.drawImage(tmp, rx, ry)
           ctx.restore()
         }
@@ -725,7 +773,7 @@ function paintStroke(
       mCtx.filter = "none"
       mCtx.globalCompositeOperation = "source-in"
       mCtx.drawImage(origSubject, 0, 0)
-      ctx.globalCompositeOperation = "source-over"
+      ctx.globalCompositeOperation = "lighter"
       ctx.drawImage(maskCanvas, 0, 0)
       ctx.restore()
     }
@@ -1442,7 +1490,7 @@ export function useInlineEdgeEraser({
   const isPanTool = mode === "pan" || isSpaceDown
 
   const applyLassoSelection = useCallback(
-    (action: "erase" | "erase-outside" | "restore") => {
+    (action: "erase" | "erase-outside" | "restore" | "restore-outside") => {
       const pts = lassoSelection ?? (lassoPoints.length >= 3 ? lassoPoints : null)
       if (!pts || pts.length < 3) return
       const workCanvas = editTarget === "shadow" ? workShadowRef.current : workSubjectRef.current
@@ -1453,9 +1501,11 @@ export function useInlineEdgeEraser({
         mode:
           action === "restore"
             ? "lasso-restore"
-            : action === "erase-outside"
-              ? "lasso-erase-outside"
-              : "lasso-erase",
+            : action === "restore-outside"
+              ? "lasso-restore-outside"
+              : action === "erase-outside"
+                ? "lasso-erase-outside"
+                : "lasso-erase",
         size: lassoFeather,
         points: pts,
         maskRegion: lassoMaskRegionRef.current ?? undefined,
@@ -2433,7 +2483,16 @@ export function EdgeEraserToolbar({
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25"
                 >
                   <PaintbrushIcon className="size-3" />
-                  Restore
+                  Restore In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => eraser.applyLassoSelection("restore-outside")}
+                  title="Pulihkan area asli di luar seleksi"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-teal-500/40 bg-teal-500/15 px-2.5 text-[11px] font-medium text-teal-300 hover:bg-teal-500/25"
+                >
+                  <PaintbrushIcon className="size-3" />
+                  Restore Out
                 </button>
               </>
             ) : (

@@ -51,6 +51,7 @@ type RegionEditorProps = {
     prompt: string
     referenceFiles?: File[]
     targetLayer?: string
+    saveAsNewLayer?: boolean
   }) => Promise<void>
   onClose: () => void
 }
@@ -230,6 +231,7 @@ export function RegionEditor({
   const [isSmartSelecting, setIsSmartSelecting] = useState(false)
   const [draft, setDraft] = useState<MaskPoint[] | null>(null)
   const [action, setAction] = useState<RegionEditAction>("remove")
+  const [saveAsNewLayer, setSaveAsNewLayer] = useState(false)
   const [prompts, setPrompts] = useState<Record<RegionEditAction, string>>(() => ({
     remove: copy.actions.remove.defaultPrompt,
     repair: copy.actions.repair.defaultPrompt,
@@ -518,6 +520,7 @@ export function RegionEditor({
         prompt: prompts[action].trim(),
         referenceFiles: action === "fill" ? referenceItems.map((item) => item.file) : undefined,
         targetLayer,
+        saveAsNewLayer: action === "fill" ? saveAsNewLayer : false,
       })
       setIsSubmitting(false)
       onClose()
@@ -770,42 +773,65 @@ export function RegionEditor({
                 const isActive = action === item
 
                 return (
-                  <button
+                  <div
                     key={item}
-                    type="button"
-                    aria-pressed={isActive}
-                    disabled={isSubmitting}
-                    onClick={() => {
-                      setAction(item)
-                      setTool(item === "fill" ? "lasso" : "smart")
-                      clearDraft()
-                      setError(null)
-                    }}
                     className={cn(
-                      "flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                      "rounded-lg border transition-colors",
                       isActive
                         ? "border-primary bg-primary/5 ring-1 ring-primary/30"
                         : "border-border bg-muted/20 hover:border-foreground/25 hover:bg-muted/40"
                     )}
                   >
-                    <Icon
-                      className={cn(
-                        "mt-0.5 size-4 shrink-0",
-                        isActive ? "text-primary" : "text-muted-foreground"
-                      )}
-                    />
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="text-xs font-semibold text-foreground">{itemCopy.title}</span>
-                      <span
+                    <button
+                      type="button"
+                      aria-pressed={isActive}
+                      disabled={isSubmitting}
+                      onClick={() => {
+                        setAction(item)
+                        setTool(item === "fill" ? "lasso" : "smart")
+                        clearDraft()
+                        setError(null)
+                      }}
+                      className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <Icon
                         className={cn(
-                          "text-[11px] leading-snug text-muted-foreground",
-                          isCjk && "leading-5"
+                          "mt-0.5 size-4 shrink-0",
+                          isActive ? "text-primary" : "text-muted-foreground"
                         )}
-                      >
-                        {itemCopy.description}
+                      />
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="text-xs font-semibold text-foreground">{itemCopy.title}</span>
+                        <span
+                          className={cn(
+                            "text-[11px] leading-snug text-muted-foreground",
+                            isCjk && "leading-5"
+                          )}
+                        >
+                          {itemCopy.description}
+                        </span>
                       </span>
-                    </span>
-                  </button>
+                    </button>
+                    {item === "fill" && isActive && (
+                      <label className="mx-3 mb-2.5 flex cursor-pointer items-start gap-2 border-t border-border/60 pt-2 text-xs text-foreground select-none">
+                        <input
+                          type="checkbox"
+                          checked={saveAsNewLayer}
+                          disabled={isSubmitting}
+                          onChange={(e) => setSaveAsNewLayer(e.target.checked)}
+                          className="mt-0.5 size-3.5 shrink-0 accent-primary"
+                        />
+                        <span className="flex min-w-0 flex-col gap-0.5">
+                          <span className="font-medium leading-tight">
+                            Make as asset layer (cutout)
+                          </span>
+                          <span className="text-[10.5px] leading-snug text-muted-foreground">
+                            Extract the new object as a separate Extra Layer to move & scale freely.
+                          </span>
+                        </span>
+                      </label>
+                    )}
+                  </div>
                 )
               })}
             </div>

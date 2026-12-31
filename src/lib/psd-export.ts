@@ -103,7 +103,8 @@ export async function exportResultAsPsd({
   fileName: string
   onSaveBlob?: (blob: Blob, finalFileName: string) => Promise<void>
 }): Promise<void> {
-  const hasLayers = Boolean(backgroundLayerSrc && subjectLayerSrc)
+  const hasBackgroundLayer = Boolean(backgroundLayerSrc && subjectLayerSrc)
+  const hasLayers = Boolean(hasBackgroundLayer || subjectLayerSrc || extraLayers.length > 0)
   let subjectCanvas: HTMLCanvasElement | null = null
   let bgCanvas: HTMLCanvasElement | null = null
   let usedSubjectCanvas = false
@@ -111,12 +112,15 @@ export async function exportResultAsPsd({
   let buffer: ArrayBuffer
 
   try {
-    subjectCanvas = hasLayers ? await loadImageToCanvas(subjectLayerSrc!) : null
-    bgCanvas = hasLayers
+    subjectCanvas = subjectLayerSrc ? await loadImageToCanvas(subjectLayerSrc) : null
+    bgCanvas = hasBackgroundLayer
       ? await loadImageToCanvas(backgroundLayerSrc!, subjectCanvas!.width, subjectCanvas!.height)
-      : await loadImageToCanvas(src)
-    createdCanvases.push(bgCanvas)
-    const { width, height } = bgCanvas
+      : subjectCanvas
+        ? null
+        : await loadImageToCanvas(src)
+    if (bgCanvas) createdCanvases.push(bgCanvas)
+    const width = bgCanvas ? bgCanvas.width : subjectCanvas!.width
+    const height = bgCanvas ? bgCanvas.height : subjectCanvas!.height
     const shDx = Math.round((shadowOffsetX / 100) * width)
     const shDy = Math.round((shadowOffsetY / 100) * height)
     const fgDx = Math.round((subjectOffsetX / 100) * width)
@@ -144,11 +148,11 @@ export async function exportResultAsPsd({
 
     if (hasLayers) {
       for (const id of bottomToTop) {
-        if (id === "background") {
+        if (id === "background" && bgCanvas && (hasBackgroundLayer || !subjectLayerSrc)) {
           orderedLayers.push({
-            name: layerNames?.background || "Background",
+            name: hasBackgroundLayer ? (layerNames?.background || "Background") : "Result",
             canvas: bgCanvas,
-            hidden: !backgroundEnabled,
+            hidden: hasBackgroundLayer ? !backgroundEnabled : false,
           })
         } else if (id === "shadow" && shadowLayerSrc) {
           const c = await loadImageToCanvas(shadowLayerSrc, width, height, shDx, shDy)
@@ -160,7 +164,7 @@ export async function exportResultAsPsd({
             opacity: Math.max(0, Math.min(1, shadowOpacity / 100)),
             hidden: !shadowEnabled,
           })
-        } else if (id === "subject") {
+        } else if (id === "subject" && subjectLayerSrc) {
           if (fgDx === 0 && fgDy === 0 && subjectCanvas) {
             usedSubjectCanvas = true
             createdCanvases.push(subjectCanvas)
@@ -197,7 +201,7 @@ export async function exportResultAsPsd({
 
     const children = hasLayers
       ? [...resolvedOriginalLayer, ...orderedLayers]
-      : [...resolvedOriginalLayer, { name: "Result", canvas: bgCanvas }]
+      : [...resolvedOriginalLayer, { name: "Result", canvas: bgCanvas! }]
 
     buffer = writePsd({
       width,
