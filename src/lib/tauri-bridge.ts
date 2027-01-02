@@ -32,7 +32,7 @@ export async function tauriGetSystemStats(): Promise<{
 
 export async function tauriRunCutout(rgbBytes: Uint8Array): Promise<Uint8Array | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("run_cutout", rgbBytes)
+  const buf = await invokeWorkerOrLocal("cutout", "run_cutout", rgbBytes)
   return new Uint8Array(buf)
 }
 
@@ -56,7 +56,7 @@ export async function tauriRunSam2Prompt(
     headers["x-point-x"] = String(prompt.point.x)
     headers["x-point-y"] = String(prompt.point.y)
   }
-  const buf = await invokeTauri<ArrayBuffer>("run_sam2_box", rgb1024Bytes, { headers })
+  const buf = await invokeWorkerOrLocal("sam2", "run_sam2_box", rgb1024Bytes, headers)
   return new Uint8Array(buf)
 }
 
@@ -123,11 +123,9 @@ export async function tauriRunUpscale(
   tile: number
 ): Promise<Uint8Array | null> {
   if (!isTauriRuntime()) return null
-  const buf = await invokeTauri<ArrayBuffer>("run_upscale", imageBytes, {
-    headers: {
-      "x-scale": String(scale),
-      "x-tile": String(tile),
-    },
+  const buf = await invokeWorkerOrLocal("upscale", "run_upscale", imageBytes, {
+    "x-scale": String(scale),
+    "x-tile": String(tile),
   })
   return new Uint8Array(buf)
 }
@@ -249,4 +247,105 @@ export async function tauriSaveConnectionSettings(payload: {
   } catch {
     // Non-fatal fallback to localStorage
   }
+}
+
+export interface RemoteWorkerClientConfig {
+  mode: "local" | "remote"
+  url: string
+  pin: string
+}
+
+export interface WorkerStatus {
+  enabled: boolean
+  running: boolean
+  paused: boolean
+  port: number
+  pin: string
+  lanIp: string
+  lanUrl: string
+  protocol: number
+  activeJobs: number
+  completedJobs: number
+  lastError: string | null
+}
+
+export interface RemoteHealthInfo {
+  ok: boolean
+  paused: boolean
+  protocol: number
+  activeJobs: number
+  completedJobs: number
+  hostName: string
+}
+
+const REMOTE_WORKER_STORAGE_KEY = "fci_remote_worker_v1"
+
+export function getRemoteWorkerConfig(): RemoteWorkerClientConfig {
+  if (typeof window === "undefined") {
+    return { mode: "local", url: "", pin: "1234" }
+  }
+  try {
+    const raw = window.localStorage.getItem(REMOTE_WORKER_STORAGE_KEY)
+    if (!raw) return { mode: "local", url: "", pin: "1234" }
+    const parsed = JSON.parse(raw) as Partial<RemoteWorkerClientConfig>
+    return {
+      mode: parsed.mode === "remote" ? "remote" : "local",
+      url: typeof parsed.url === "string" ? parsed.url : "",
+      pin: typeof parsed.pin === "string" ? parsed.pin : "1234",
+    }
+  } catch {
+    return { mode: "local", url: "", pin: "1234" }
+  }
+}
+
+export function setRemoteWorkerConfig(cfg: RemoteWorkerClientConfig): void {
+  if (typeof window === "undefined") return
+  try {
+    window.localStorage.setItem(REMOTE_WORKER_STORAGE_KEY, JSON.stringify(cfg))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function invokeWorkerOrLocal(
+  route: "cutout" | "sam2" | "upscale",
+  localCmd: string,
+  body: Uint8Array,
+  headers?: Record<string, string>
+): Promise<ArrayBuffer> {
+  const remote = getRemoteWorkerConfig()
+  if (remote.mode === "remote" && remote.url.trim()) {
+    return invokeTauri<ArrayBuffer>("worker_remote_call", body, {
+      headers: {
+        ...(headers ?? {}),
+        "x-worker-url": remote.url.trim(),
+        "x-worker-pin": remote.pin.trim(),
+        "x-worker-route": route,
+      },
+    })
+  }
+  return invokeTauri<ArrayBuffer>(localCmd, body, headers ? { headers } : undefined)
+}
+
+export async function tauriWorkerGetStatus(): Promise<WorkerStatus | null> {
+  if (!isTauriRuntime()) return null
+  return invokeTauri<WorkerStatus>("worker_get_status")
+}
+
+export async function tauriWorkerSetConfig(config: {
+  enabled: boolean
+  paused: boolean
+  port: number
+  pin: string
+}): Promise<WorkerStatus | null> {
+  if (!isTauriRuntime()) return null
+  return invokeTauri<WorkerStatus>("worker_set_config", { config })
+}
+
+export async function tauriWorkerTestRemote(
+  url: string,
+  pin: string
+): Promise<RemoteHealthInfo | null> {
+  if (!isTauriRuntime()) return null
+  return invokeTauri<RemoteHealthInfo>("worker_test_remote", { url, pin })
 }

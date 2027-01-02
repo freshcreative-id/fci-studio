@@ -2,6 +2,7 @@ mod ai;
 mod imaging;
 mod system;
 mod updater;
+mod worker;
 
 use ai::cutout::CutoutEngine;
 use ai::openai::{
@@ -10,6 +11,7 @@ use ai::openai::{
 };
 use ai::sam2::Sam2Engine;
 use ai::upscale::UpscaleEngine;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use system::{SystemMonitorState, SystemStats};
@@ -18,6 +20,7 @@ use tauri::{
     AppHandle, Manager, State,
 };
 use updater::{UpdaterManager, UpdaterState};
+use worker::{RemoteHealthInfo, WorkerConfig, WorkerManager, WorkerStatus};
 
 fn header_str<'a>(req: &'a Request<'_>, key: &str) -> Result<&'a str, String> {
     req.headers()
@@ -39,6 +42,7 @@ struct AppState {
     sam2: Arc<Sam2Engine>,
     upscale: Arc<UpscaleEngine>,
     updater: UpdaterManager,
+    worker: WorkerManager,
 }
 
 #[tauri::command]
@@ -130,6 +134,7 @@ async fn harmonize_rgba(request: Request<'_>) -> Result<Response, String> {
 #[tauri::command]
 async fn run_cutout(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, String> {
     let rgb = raw_body_bytes(&request)?;
+    let _job = state.worker.acquire_job().await;
     let mask = state.cutout.infer_mask(&rgb).await?;
     Ok(Response::new(mask))
 }
@@ -154,6 +159,7 @@ async fn run_sam2_box(state: State<'_, AppState>, request: Request<'_>) -> Resul
         _ => None,
     };
     let rgb = raw_body_bytes(&request)?;
+    let _job = state.worker.acquire_job().await;
     let mask = state
         .sam2
         .predict_prompt(&image_key, &rgb, point, bbox)
@@ -172,7 +178,52 @@ async fn run_upscale(state: State<'_, AppState>, request: Request<'_>) -> Result
     let scale: u8 = header_str(&request, "x-scale")?.parse().map_err(|_| "Invalid x-scale".to_string())?;
     let tile: u16 = header_str(&request, "x-tile")?.parse().map_err(|_| "Invalid x-tile".to_string())?;
     let image = raw_body_bytes(&request)?;
+    let _job = state.worker.acquire_job().await;
     let out = state.upscale.run_upscale(&image, scale, tile).await?;
+    Ok(Response::new(out))
+}
+
+#[tauri::command]
+async fn worker_get_status(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
+    Ok(state.worker.get_status().await)
+}
+
+#[tauri::command]
+async fn worker_set_config(
+    state: State<'_, AppState>,
+    config: WorkerConfig,
+) -> Result<WorkerStatus, String> {
+    state.worker.set_config(config).await
+}
+
+#[tauri::command]
+async fn worker_test_remote(url: String, pin: String) -> Result<RemoteHealthInfo, String> {
+    worker::test_remote_worker(url, pin).await
+}
+
+#[tauri::command]
+async fn worker_remote_call(request: Request<'_>) -> Result<Response, String> {
+    let url = header_str(&request, "x-worker-url")?.to_string();
+    let pin = header_str(&request, "x-worker-pin")?.to_string();
+    let route = header_str(&request, "x-worker-route")?.to_string();
+    let mut forward_headers = HashMap::new();
+    for key in [
+        "x-image-key",
+        "x-min-x",
+        "x-min-y",
+        "x-max-x",
+        "x-max-y",
+        "x-point-x",
+        "x-point-y",
+        "x-scale",
+        "x-tile",
+    ] {
+        if let Ok(val) = header_str(&request, key) {
+            forward_headers.insert(key.to_string(), val.to_string());
+        }
+    }
+    let body = raw_body_bytes(&request)?;
+    let out = worker::remote_worker_call(url, pin, route, forward_headers, body).await?;
     Ok(Response::new(out))
 }
 
@@ -280,6 +331,11 @@ pub fn run() {
 
     let cutout_bg = Arc::clone(&cutout);
     let sam2_bg = Arc::clone(&sam2);
+    let worker = WorkerManager::new(
+        Arc::clone(&cutout),
+        Arc::clone(&sam2),
+        Arc::clone(&upscale),
+    );
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -291,6 +347,7 @@ pub fn run() {
             sam2,
             upscale,
             updater: UpdaterManager::new(),
+            worker,
         })
         .setup(move |app| {
             let (model_dir, sam2_dir, upscayl_dir) = resolve_resource_paths(app);
@@ -337,6 +394,10 @@ pub fn run() {
             updater_check,
             updater_download,
             updater_install,
+            worker_get_status,
+            worker_set_config,
+            worker_test_remote,
+            worker_remote_call,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FCI Studio");

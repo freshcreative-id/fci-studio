@@ -66,6 +66,7 @@ import {
 } from "@/components/subject-eraser-dialog"
 import { UpdateButton } from "@/components/update-button"
 import { ChangelogButton } from "@/components/changelog-button"
+import { LanWorkerPanel } from "@/components/lan-worker-panel"
 import {
   isTauriRuntime,
   tauriLoadConnectionSettings,
@@ -5543,7 +5544,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                   <div
                     role="dialog"
                     aria-label={text.sectionConnectionTitle}
-                    className="studio-panel absolute top-full right-0 z-40 mt-2 w-[min(92vw,380px)] rounded-xl border bg-background/95 p-4 shadow-2xl backdrop-blur-xl"
+                    className="studio-panel absolute top-full right-0 z-40 mt-2 max-h-[82vh] w-[min(92vw,380px)] overflow-y-auto rounded-xl border bg-background p-4 shadow-2xl"
                   >
                     <div className="mb-3 flex items-center justify-between gap-3 border-b pb-2.5">
                       <div className="flex items-center gap-2">
@@ -5658,6 +5659,8 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                         </FieldContent>
                       </Field>
                     </FieldGroup>
+
+                    <LanWorkerPanel />
                   </div>
                 </>
               ) : null}
