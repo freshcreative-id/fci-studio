@@ -6,6 +6,16 @@ export interface ChangelogEntry {
 
 export const FULL_CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.1.18",
+    title: "Lightweight 1800px Canvas Proxy, 2-Row Edge Toolbar & Poly Undo/Redo",
+    items: [
+      "Menambahkan proxy preview kanvas ringan maks. 1800px WebP (usePreviewImageSrc) dengan deduplikasi in-flight serta menurunkan batas cache decode gambar ke 2-3 slot agar RAM/VRAM GPU di PC low-end (8-12GB) tidak penuh dan background tidak terpotong 1/4 saat Result/Compare (Save & PSD tetap resolusi penuh).",
+      "Merapikan toolbar Edge Eraser menjadi 2 baris yang konsisten di semua mode (Erase, Blend, Restore, Clone, Lasso, Pan) serta menambahkan slider Flow (default 0%) dan Feather (0-100%) pada Erase, Restore, dan Blend.",
+      "Memperbaiki Undo/Redo pada Lasso & Poly: Undo setelah Erase In/Out atau Restore In/Out mengembalikan garis seleksi aktif tanpa menggambar ulang, serta Poly mendukung Undo/Redo titik demi titik baik saat menggambar maupun setelah seleksi tertutup.",
+      "Menghighlight kartu Target Layer (Select first) di Region Edit, melabeli target Original dengan benar saat di tab Original, menyembunyikan tombol Region di tab Original setelah hasil generate tersedia, serta menutup Region Edit otomatis saat berpindah tab.",
+    ],
+  },
+  {
     version: "1.1.17",
     title: "40-Photo Queue, Updater Safety, SAM2 Cache Fix & Move/PSD Polish",
     items: [

@@ -8,6 +8,7 @@ import {
   HandIcon,
   ImagePlusIcon,
   LassoSelectIcon,
+  LayersIcon,
   LoaderCircleIcon,
   PaintbrushIcon,
   Trash2Icon,
@@ -743,15 +744,21 @@ export function RegionEditor({
 
         <div className="studio-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
           {targetLayers && targetLayers.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-                Target Layer
-              </span>
+            <div className="flex flex-col gap-1.5 rounded-lg border border-primary/35 bg-primary/5 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">
+                  <LayersIcon className="size-3.5" />
+                  Target Layer
+                </span>
+                <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[9.5px] font-medium text-primary">
+                  Select first
+                </span>
+              </div>
               <select
                 value={targetLayer}
                 disabled={isSubmitting}
                 onChange={(e) => setTargetLayer(e.target.value)}
-                className="h-8 w-full rounded-md border border-border bg-muted/20 px-2.5 text-xs font-medium text-foreground outline-none focus:border-primary"
+                className="h-8 w-full rounded-md border border-primary/40 bg-background/80 px-2.5 text-xs font-semibold text-foreground outline-none focus:border-primary focus:ring-1 focus:ring-primary/30"
               >
                 {targetLayers.map((layer) => (
                   <option key={layer.id} value={layer.id}>

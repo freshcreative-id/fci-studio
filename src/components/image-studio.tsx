@@ -8635,7 +8635,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           disabled={tab.disabled}
                           onClick={() => {
                             setCanvasViewMode(tab.id)
-                            if (tab.id === "compare") {
+                            if (tab.id !== effectiveCanvasViewMode) {
                               setRegionEditorTarget(null)
                             }
                           }}
@@ -9321,7 +9321,10 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                           label: l.name,
                         })),
                       ]
-                    : [{ id: "all", label: "Result" }]
+                    : [{
+                        id: "all",
+                        label: effectiveCanvasViewMode === "original" ? "Original" : "Result",
+                      }]
                 const initialTargetLayer = targetLayers.some((t) => t.id === adjustLayer)
                   ? adjustLayer
                   : targetLayers[0]?.id
@@ -9398,6 +9401,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                     )}
                   {(effectiveCanvasViewMode === "result" ||
                     (effectiveCanvasViewMode === "original" &&
+                      !result &&
                       displayReferencePreviews.length === 1)) && (
                     <Button
                       type="button"
@@ -9689,10 +9693,91 @@ const MAX_PREDECODED_IMAGES =
   typeof navigator !== "undefined" &&
   "deviceMemory" in navigator &&
   typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
-  ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4
+  ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 8
     ? 2
-    : 6
+    : 3
 const predecodedImageCache = new Map<string, HTMLImageElement>()
+const MAX_PREVIEW_PROXIES = 8
+const previewProxyCache = new Map<string, string>()
+const previewProxyInflight = new Map<string, Promise<string>>()
+
+function buildLightweightPreviewUrl(src: string): Promise<string> {
+  const cached = previewProxyCache.get(src)
+  if (cached) {
+    previewProxyCache.delete(src)
+    previewProxyCache.set(src, cached)
+    return Promise.resolve(cached)
+  }
+  const existing = previewProxyInflight.get(src)
+  if (existing) return existing
+  const promise = (async () => {
+    try {
+      const res = await fetch(src)
+      if (!res.ok) return src
+      const blob = await res.blob()
+      const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" })
+      const maxDim = Math.max(bmp.width, bmp.height)
+      if (maxDim <= 1800) {
+        bmp.close()
+        previewProxyCache.set(src, src)
+        return src
+      }
+      const scale = 1800 / maxDim
+      const pw = Math.max(1, Math.round(bmp.width * scale))
+      const ph = Math.max(1, Math.round(bmp.height * scale))
+      const canvas = new OffscreenCanvas(pw, ph)
+      try {
+        const ctx = canvas.getContext("2d")
+        if (!ctx) return src
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = "high"
+        ctx.drawImage(bmp, 0, 0, pw, ph)
+        const outBlob = await canvas.convertToBlob({ type: "image/webp", quality: 0.9 })
+        const proxyUrl = URL.createObjectURL(outBlob)
+        if (previewProxyCache.size >= MAX_PREVIEW_PROXIES) {
+          const oldestKey = previewProxyCache.keys().next().value
+          if (oldestKey) {
+            const oldestVal = previewProxyCache.get(oldestKey)
+            previewProxyCache.delete(oldestKey)
+            if (oldestVal && oldestVal !== oldestKey && oldestVal.startsWith("blob:")) {
+              URL.revokeObjectURL(oldestVal)
+            }
+          }
+        }
+        previewProxyCache.set(src, proxyUrl)
+        return proxyUrl
+      } finally {
+        bmp.close()
+        canvas.width = 0
+        canvas.height = 0
+      }
+    } catch {
+      return src
+    } finally {
+      previewProxyInflight.delete(src)
+    }
+  })()
+  previewProxyInflight.set(src, promise)
+  return promise
+}
+
+function usePreviewImageSrc(src: string | undefined): string | undefined {
+  const [proxySrc, setProxySrc] = useState<string | undefined>(() =>
+    src ? (previewProxyCache.get(src) ?? src) : undefined
+  )
+  useEffect(() => {
+    if (!src || previewProxyCache.has(src)) return
+    let cancelled = false
+    void buildLightweightPreviewUrl(src).then((resolved) => {
+      if (!cancelled) setProxySrc(resolved)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [src])
+  if (!src) return undefined
+  return previewProxyCache.get(src) ?? proxySrc ?? src
+}
 
 function predecodeImageUrl(src: string | undefined, onDone?: () => void) {
   if (!src) return
@@ -9708,7 +9793,11 @@ function predecodeImageUrl(src: string | undefined, onDone?: () => void) {
   const commit = () => {
     if (predecodedImageCache.size >= MAX_PREDECODED_IMAGES) {
       const oldest = predecodedImageCache.keys().next().value
-      if (oldest) predecodedImageCache.delete(oldest)
+      if (oldest) {
+        const oldImg = predecodedImageCache.get(oldest)
+        predecodedImageCache.delete(oldest)
+        if (oldImg) oldImg.src = ""
+      }
     }
     predecodedImageCache.set(src, img)
     onDone?.()
@@ -9811,9 +9900,12 @@ const ZoomableImage = memo(function ZoomableImage({
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const eraserSubjectCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const eraserShadowCanvasRef = useRef<HTMLCanvasElement | null>(null)
-  const stableSrc = useDecodedImageSrc(src) ?? src
+  const previewSrc = usePreviewImageSrc(src)
+  const previewOverlaySrc = usePreviewImageSrc(overlaySrc)
+  const previewOriginalUnderlaySrc = usePreviewImageSrc(originalUnderlaySrc)
+  const stableSrc = useDecodedImageSrc(previewSrc) ?? previewSrc ?? src
   const stableShadowSrc = useDecodedImageSrc(shadowSrc)
-  const stableOverlaySrc = useDecodedImageSrc(overlaySrc)
+  const stableOverlaySrc = useDecodedImageSrc(previewOverlaySrc) ?? previewOverlaySrc
   const dragStateRef = useRef<{
     pointerId: number
     startX: number
@@ -10027,7 +10119,7 @@ const ZoomableImage = memo(function ZoomableImage({
                   alt={`${alt} original`}
                   decoding="sync"
                   draggable={false}
-                  src={originalUnderlaySrc}
+                  src={previewOriginalUnderlaySrc}
                   style={{ zIndex: 0 }}
                   className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                 />

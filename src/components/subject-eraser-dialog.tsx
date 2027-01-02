@@ -56,6 +56,8 @@ type BrushStroke = {
     | "lasso-restore-outside"
   size: number
   strength?: number
+  feather?: number
+  isShadowRestore?: boolean
   cloneOffset?: { dx: number; dy: number }
   points: StrokePoint[]
   maskRegion?: LassoMaskRegion
@@ -835,9 +837,13 @@ function paintStroke(
     const isBlend = stroke.mode === "blend"
     const baseRadius = stroke.size / 2
     const strength = Math.max(10, Math.min(100, stroke.strength ?? 50)) / 100
-    const radius = isBlend ? baseRadius * 1.35 : baseRadius
-    const innerRadius = isBlend ? 0 : radius * 0.28
-    const centerAlpha = isBlend ? 0.015 + strength * 0.075 : 1
+    const flowT = isBlend ? 0 : Math.max(0, Math.min(0.95, (stroke.strength ?? 0) / 100))
+    const featherT = Math.max(0, Math.min(1, (stroke.feather ?? (isBlend ? 65 : 0)) / 100))
+    const radius = isBlend ? baseRadius * (1 + 0.55 * featherT) : baseRadius * (1 + 0.25 * featherT)
+    const innerRadius = isBlend ? 0 : radius * 0.28 * (1 - Math.max(flowT, featherT))
+    const centerAlpha = isBlend
+      ? 0.015 + strength * 0.075
+      : Math.max(0.03, 1 - flowT)
 
     ctx.save()
     ctx.globalCompositeOperation = "destination-out"
@@ -845,7 +851,11 @@ function paintStroke(
       const a = stroke.points[i]
       const prev = i > 0 ? stroke.points[i - 1] : a
       const dist = Math.hypot(a.x - prev.x, a.y - prev.y)
-      const stepSpacing = isBlend ? Math.max(1.5, radius * 0.14) : Math.max(2, radius * 0.25)
+      const stepSpacing = isBlend
+        ? Math.max(1.5, radius * 0.14)
+        : flowT > 0 || featherT > 0
+          ? Math.max(1.5, radius * 0.16)
+          : Math.max(2, radius * 0.25)
       const steps = Math.max(1, Math.ceil(dist / stepSpacing))
       for (let s = 0; s <= steps; s += 1) {
         const t = s / steps
@@ -857,6 +867,10 @@ function paintStroke(
           grad.addColorStop(0.25, `rgba(0,0,0,${(centerAlpha * 0.72).toFixed(3)})`)
           grad.addColorStop(0.5, `rgba(0,0,0,${(centerAlpha * 0.36).toFixed(3)})`)
           grad.addColorStop(0.75, `rgba(0,0,0,${(centerAlpha * 0.11).toFixed(3)})`)
+          grad.addColorStop(1, "rgba(0,0,0,0)")
+        } else if (featherT > 0) {
+          grad.addColorStop(0, `rgba(0,0,0,${centerAlpha.toFixed(3)})`)
+          grad.addColorStop(Math.max(0.15, 0.55 - featherT * 0.3), `rgba(0,0,0,${(centerAlpha * (1 - featherT * 0.55)).toFixed(3)})`)
           grad.addColorStop(1, "rgba(0,0,0,0)")
         } else {
           grad.addColorStop(0, `rgba(0,0,0,${centerAlpha})`)
@@ -872,7 +886,11 @@ function paintStroke(
     return
   }
 
-  if (stroke.strength === 1) {
+  if (
+    stroke.isShadowRestore &&
+    !(stroke.strength && stroke.strength > 0) &&
+    !(stroke.feather && stroke.feather > 0)
+  ) {
     // Shadow Restore: single-pass Uint32Array pixel copy with mirrorCtx blit (0 GPU stall, 0 donut rings)
     const origCtx = origSubject.getContext("2d", { willReadFrequently: true })
     if (!origCtx) return
@@ -932,13 +950,17 @@ function paintStroke(
     return
   }
 
-  // Subject Restore mode: fast GPU radial stamp (zero getImageData stall).
+  // Subject (or feathered Shadow) Restore mode: fast GPU radial stamp (zero getImageData stall).
+  const flowT = Math.max(0, Math.min(0.95, (stroke.strength ?? 0) / 100))
+  const featherT = Math.max(0, Math.min(1, (stroke.feather ?? 0) / 100))
+  const flowAlpha = Math.max(0.03, 1 - flowT)
   const radius = stroke.size / 2
   const diam = Math.max(4, Math.ceil(stroke.size))
   const stamp = getCloneStampCanvas(diam)
   const sCtx = stamp?.getContext("2d")
   if (!stamp || !sCtx) return
-  const stepSpacing = Math.max(2, radius * 0.25)
+  const stepSpacing =
+    flowT > 0 || featherT > 0 ? Math.max(1.5, radius * 0.16) : Math.max(2, radius * 0.25)
 
   ctx.save()
   ctx.globalCompositeOperation = "source-over"
@@ -960,8 +982,21 @@ function paintStroke(
 
       sCtx.globalCompositeOperation = "destination-in"
       const r = diam / 2
-      const grad = sCtx.createRadialGradient(r, r, r * 0.72, r, r, r)
-      grad.addColorStop(0, "rgba(0,0,0,1)")
+      const grad = sCtx.createRadialGradient(
+        r,
+        r,
+        r * 0.72 * (1 - Math.max(flowT, featherT)),
+        r,
+        r,
+        r
+      )
+      grad.addColorStop(0, `rgba(0,0,0,${flowAlpha.toFixed(3)})`)
+      if (featherT > 0) {
+        grad.addColorStop(
+          Math.max(0.15, 0.55 - featherT * 0.3),
+          `rgba(0,0,0,${(flowAlpha * (1 - featherT * 0.55)).toFixed(3)})`
+        )
+      }
       grad.addColorStop(1, "rgba(0,0,0,0)")
       sCtx.fillStyle = grad
       sCtx.fillRect(0, 0, diam, diam)
@@ -1030,6 +1065,8 @@ export function useInlineEdgeEraser({
   const [isPanning, setIsPanning] = useState(false)
   const [brushSize, setBrushSize] = useState(28)
   const [blendStrength, setBlendStrength] = useState(60)
+  const [brushFlow, setBrushFlow] = useState(0)
+  const [brushFeather, setBrushFeather] = useState(0)
   const [lassoSubMode, setLassoSubMode] = useState<LassoSubMode>("object")
   const [lassoFeather, setLassoFeather] = useState(1)
   const [lassoPoints, setLassoPoints] = useState<StrokePoint[]>([])
@@ -1037,6 +1074,8 @@ export function useInlineEdgeEraser({
   const [isAutoSelecting, setIsAutoSelecting] = useState(false)
   const lassoMaskRegionRef = useRef<LassoMaskRegion | null>(null)
   const [lassoHoverPt, setLassoHoverPt] = useState<StrokePoint | null>(null)
+  const lassoRedoPointsRef = useRef<StrokePoint[]>([])
+  const [lassoRedoCount, setLassoRedoCount] = useState(0)
   const lassoFreehandRef = useRef<{ active: boolean; pts: StrokePoint[] }>({
     active: false,
     pts: [],
@@ -1570,6 +1609,9 @@ export function useInlineEdgeEraser({
           applyLassoSelection("erase")
         } else if (lassoPoints.length > 0) {
           e.preventDefault()
+          const last = lassoPoints[lassoPoints.length - 1]
+          lassoRedoPointsRef.current.push(last)
+          setLassoRedoCount(lassoRedoPointsRef.current.length)
           setLassoPoints((prev) => prev.slice(0, -1))
         }
       }
@@ -1630,6 +1672,8 @@ export function useInlineEdgeEraser({
           setLassoHoverPt(null)
           return
         }
+        lassoRedoPointsRef.current = []
+        setLassoRedoCount(0)
         setLassoPoints((prev) => [...prev, pt])
         setLassoHoverPt(pt)
         return
@@ -1667,9 +1711,12 @@ export function useInlineEdgeEraser({
         strength:
           mode === "blend" || mode === "clone"
             ? blendStrength
-            : mode === "restore" && editTarget === "shadow"
-              ? 1
-              : undefined,
+            : brushFlow,
+        feather:
+          mode === "erase" || mode === "restore" || mode === "blend"
+            ? brushFeather
+            : undefined,
+        isShadowRestore: mode === "restore" && editTarget === "shadow",
         cloneOffset,
         points: [pt],
       }
@@ -1681,7 +1728,11 @@ export function useInlineEdgeEraser({
       const strokeSrc = stroke.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
       const displayCtx = displayCanvas?.getContext("2d")
-      if (stroke.mode === "restore" && stroke.strength === 1) {
+      if (
+        stroke.isShadowRestore &&
+        !(stroke.strength && stroke.strength > 0) &&
+        !(stroke.feather && stroke.feather > 0)
+      ) {
         shadowRestoreFlushedLenRef.current = 0
         if (workCtx) {
           paintStroke(workCtx, strokeSrc, stroke, displayCtx)
@@ -1694,6 +1745,8 @@ export function useInlineEdgeEraser({
     },
     [
       blendStrength,
+      brushFeather,
+      brushFlow,
       editTarget,
       getImageBrushSize,
       getScaledPoint,
@@ -1753,13 +1806,23 @@ export function useInlineEdgeEraser({
       const strokeSrc = active.mode === "clone" ? orig : restoreSrc
       const workCtx = workCanvas.getContext("2d")
       const displayCtx = displayCanvas?.getContext("2d")
-      if (active.mode === "restore" && active.strength === 1) {
+      if (
+        active.isShadowRestore &&
+        !(active.strength && active.strength > 0) &&
+        !(active.feather && active.feather > 0)
+      ) {
         // Coalesce high-frequency pointermove events to 1 realtime Uint32Array pass per vsync frame
         if (shadowRestoreRafRef.current === null) {
           shadowRestoreRafRef.current = window.requestAnimationFrame(() => {
             shadowRestoreRafRef.current = null
             const cur = activeStrokeRef.current
-            if (!cur || cur.mode !== "restore" || cur.strength !== 1) return
+            if (
+              !cur ||
+              !cur.isShadowRestore ||
+              (cur.strength && cur.strength > 0) ||
+              (cur.feather && cur.feather > 0)
+            )
+              return
             const startIdx = Math.max(0, shadowRestoreFlushedLenRef.current - 1)
             if (cur.points.length <= startIdx + 1) return
             const batch: BrushStroke = {
@@ -1874,7 +1937,11 @@ export function useInlineEdgeEraser({
       }
       shadowStrokesRef.current.push(active)
       shadowRedoStackRef.current = []
-      if (active.mode === "restore" && active.strength === 1) {
+      if (
+        active.isShadowRestore &&
+        !(active.strength && active.strength > 0) &&
+        !(active.feather && active.feather > 0)
+      ) {
         const startIdx = Math.max(0, shadowRestoreFlushedLenRef.current - 1)
         const workCtx = workShadowRef.current?.getContext("2d")
         const displayCtx = displayShadowRef.current?.getContext("2d")
@@ -1908,6 +1975,32 @@ export function useInlineEdgeEraser({
   }, [finishStroke, updateCursorOverlay])
 
   const handleUndo = useCallback(() => {
+    if (
+      mode === "lasso" &&
+      lassoSubMode === "polygonal" &&
+      lassoSelection &&
+      lassoSelection.length > 0 &&
+      !lassoMaskRegionRef.current
+    ) {
+      lassoRedoPointsRef.current = []
+      setLassoRedoCount(0)
+      setLassoPoints(lassoSelection)
+      setLassoHoverPt(lassoSelection[lassoSelection.length - 1])
+      setLassoSelection(null)
+      return
+    }
+    if (
+      mode === "lasso" &&
+      lassoSubMode === "polygonal" &&
+      !lassoSelection &&
+      lassoPoints.length > 0
+    ) {
+      const last = lassoPoints[lassoPoints.length - 1]
+      lassoRedoPointsRef.current.push(last)
+      setLassoRedoCount(lassoRedoPointsRef.current.length)
+      setLassoPoints((prev) => prev.slice(0, -1))
+      return
+    }
     const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
     const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
     const popped = strokes.pop()
@@ -1915,9 +2008,45 @@ export function useInlineEdgeEraser({
     redos.push(popped)
     syncCounts(editTarget)
     redrawLayer(editTarget)
-  }, [editTarget, redrawLayer, syncCounts])
+    if (
+      popped.mode === "lasso-erase" ||
+      popped.mode === "lasso-erase-outside" ||
+      popped.mode === "lasso-restore" ||
+      popped.mode === "lasso-restore-outside"
+    ) {
+      lassoFreehandRef.current = { active: false, pts: [] }
+      lassoMaskRegionRef.current = popped.maskRegion ?? null
+      setLassoPoints([])
+      setLassoSelection(popped.points)
+      setLassoHoverPt(null)
+      setMode("lasso")
+    }
+  }, [editTarget, lassoPoints, lassoSelection, lassoSubMode, mode, redrawLayer, syncCounts])
 
   const handleRedo = useCallback(() => {
+    if (
+      mode === "lasso" &&
+      lassoSubMode === "polygonal" &&
+      !lassoSelection &&
+      lassoRedoPointsRef.current.length > 0
+    ) {
+      const nextPt = lassoRedoPointsRef.current.pop()!
+      setLassoRedoCount(lassoRedoPointsRef.current.length)
+      setLassoPoints((prev) => [...prev, nextPt])
+      return
+    }
+    if (
+      mode === "lasso" &&
+      lassoSubMode === "polygonal" &&
+      !lassoSelection &&
+      lassoPoints.length >= 3 &&
+      lassoRedoPointsRef.current.length === 0
+    ) {
+      setLassoSelection(lassoPoints)
+      setLassoPoints([])
+      setLassoHoverPt(null)
+      return
+    }
     const strokes = editTarget === "shadow" ? shadowStrokesRef.current : strokesRef.current
     const redos = editTarget === "shadow" ? shadowRedoStackRef.current : redoStackRef.current
     const restored = redos.pop()
@@ -1925,7 +2054,19 @@ export function useInlineEdgeEraser({
     strokes.push(restored)
     syncCounts(editTarget)
     redrawLayer(editTarget)
-  }, [editTarget, redrawLayer, syncCounts])
+    if (
+      restored.mode === "lasso-erase" ||
+      restored.mode === "lasso-erase-outside" ||
+      restored.mode === "lasso-restore" ||
+      restored.mode === "lasso-restore-outside"
+    ) {
+      lassoFreehandRef.current = { active: false, pts: [] }
+      lassoMaskRegionRef.current = null
+      setLassoPoints([])
+      setLassoSelection(null)
+      setLassoHoverPt(null)
+    }
+  }, [editTarget, lassoSelection, lassoSubMode, mode, redrawLayer, syncCounts])
 
   useEffect(() => {
     undoRedoRef.current = { undo: handleUndo, redo: handleRedo }
@@ -2125,6 +2266,10 @@ export function useInlineEdgeEraser({
     setBrushSize,
     blendStrength,
     setBlendStrength,
+    brushFlow,
+    setBrushFlow,
+    brushFeather,
+    setBrushFeather,
     hasCloneSource,
     clearCloneSource: () => {
       cloneSourceRef.current = null
@@ -2136,6 +2281,7 @@ export function useInlineEdgeEraser({
       shadowStrokesRef.current.length > 0 ||
       Boolean(lassoSelection),
     redoCount,
+    lassoRedoCount,
     isLoading,
     loadError,
     isApplying,
@@ -2245,77 +2391,6 @@ export function EdgeEraserToolbar({
             </button>
           </div>
 
-          {eraser.mode !== "lasso" && (
-          <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
-            <span className="text-[11px] text-muted-foreground">Size</span>
-            <button
-              type="button"
-              onClick={() => eraser.setBrushSize((s) => Math.max(6, s - 6))}
-              className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-              title="Decrease brush size"
-            >
-              −
-            </button>
-            <div className="w-16 shrink-0">
-              <Slider
-                min={6}
-                max={240}
-                step={2}
-                value={[eraser.brushSize]}
-                onValueChange={(vals) => {
-                  const next = Array.isArray(vals) ? vals[0] : vals
-                  if (typeof next === "number") eraser.setBrushSize(next)
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => eraser.setBrushSize((s) => Math.min(240, s + 6))}
-              className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-              title="Increase brush size"
-            >
-              +
-            </button>
-            <span className="w-8 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
-          </div>
-          )}
-
-          {(eraser.mode === "blend" || eraser.mode === "clone") && (
-            <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-1.5">
-              <span className="text-[11px] text-muted-foreground">Flow</span>
-              <div className="w-14 shrink-0">
-                <Slider
-                  min={10}
-                  max={100}
-                  step={5}
-                  value={[eraser.blendStrength]}
-                  onValueChange={(vals) => {
-                    const next = Array.isArray(vals) ? vals[0] : vals
-                    if (typeof next === "number") eraser.setBlendStrength(next)
-                  }}
-                />
-              </div>
-              <span className="w-8 text-right font-mono text-[11px]">{eraser.blendStrength}%</span>
-            </div>
-          )}
-
-          {eraser.mode === "clone" && (
-            <button
-              type="button"
-              onClick={eraser.clearCloneSource}
-              title="Klik untuk ambil sampel area bersih baru (atau tahan Alt+Klik)"
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition",
-                eraser.hasCloneSource
-                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
-                  : "border-amber-500/40 bg-amber-500/10 text-amber-300"
-              )}
-            >
-              <PipetteIcon className="size-3" />
-              {eraser.hasCloneSource ? "Re-pick" : "Pick Source"}
-            </button>
-          )}
-
           {eraser.isLoading && (
             <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
               <LoaderCircleIcon className="size-3 animate-spin" />
@@ -2334,7 +2409,11 @@ export function EdgeEraserToolbar({
             size="sm"
             title="Undo (Ctrl+Z)"
             className="h-7 px-2 text-xs"
-            disabled={eraser.strokeCount === 0}
+            disabled={
+              eraser.strokeCount === 0 &&
+              eraser.lassoPointsCount === 0 &&
+              !eraser.hasLassoSelection
+            }
             onClick={eraser.handleUndo}
           >
             <Undo2Icon className="size-3" />
@@ -2346,7 +2425,16 @@ export function EdgeEraserToolbar({
             size="sm"
             title="Redo (Ctrl+Y)"
             className="h-7 px-2 text-xs"
-            disabled={eraser.redoCount === 0}
+            disabled={
+              eraser.redoCount === 0 &&
+              eraser.lassoRedoCount === 0 &&
+              !(
+                eraser.mode === "lasso" &&
+                eraser.lassoSubMode === "polygonal" &&
+                !eraser.hasLassoSelection &&
+                eraser.lassoPointsCount >= 3
+              )
+            }
             onClick={eraser.handleRedo}
           >
             <Redo2Icon className="size-3" />
@@ -2390,6 +2478,127 @@ export function EdgeEraserToolbar({
           </Button>
         </div>
       </div>
+      {eraser.mode !== "lasso" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {eraser.mode !== "pan" && (
+              <div className="flex h-6 shrink-0 items-center gap-1.5 rounded-md border bg-background/60 px-2">
+                <span className="text-[11px] text-muted-foreground">Size</span>
+                <button
+                  type="button"
+                  onClick={() => eraser.setBrushSize((s) => Math.max(6, s - 6))}
+                  className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  title="Decrease brush size"
+                >
+                  −
+                </button>
+                <div className="w-16 shrink-0">
+                  <Slider
+                    min={6}
+                    max={240}
+                    step={2}
+                    value={[eraser.brushSize]}
+                    onValueChange={(vals) => {
+                      const next = Array.isArray(vals) ? vals[0] : vals
+                      if (typeof next === "number") eraser.setBrushSize(next)
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => eraser.setBrushSize((s) => Math.min(240, s + 6))}
+                  className="flex size-4 shrink-0 items-center justify-center rounded text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  title="Increase brush size"
+                >
+                  +
+                </button>
+                <span className="w-8 text-right font-mono text-[11px]">{eraser.brushSize}px</span>
+              </div>
+            )}
+
+            {(eraser.mode === "erase" || eraser.mode === "restore") && (
+              <div className="flex h-6 shrink-0 items-center gap-1.5 rounded-md border bg-background/60 px-2">
+                <span className="text-[11px] text-muted-foreground">Flow</span>
+                <div className="w-14 shrink-0">
+                  <Slider
+                    min={0}
+                    max={95}
+                    step={5}
+                    value={[eraser.brushFlow]}
+                    onValueChange={(vals) => {
+                      const next = Array.isArray(vals) ? vals[0] : vals
+                      if (typeof next === "number") eraser.setBrushFlow(next)
+                    }}
+                  />
+                </div>
+                <span className="w-7 text-right font-mono text-[11px]">{eraser.brushFlow}%</span>
+              </div>
+            )}
+
+            {(eraser.mode === "blend" || eraser.mode === "clone") && (
+              <div className="flex h-6 shrink-0 items-center gap-1.5 rounded-md border bg-background/60 px-2">
+                <span className="text-[11px] text-muted-foreground">Flow</span>
+                <div className="w-14 shrink-0">
+                  <Slider
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={[eraser.blendStrength]}
+                    onValueChange={(vals) => {
+                      const next = Array.isArray(vals) ? vals[0] : vals
+                      if (typeof next === "number") eraser.setBlendStrength(next)
+                    }}
+                  />
+                </div>
+                <span className="w-8 text-right font-mono text-[11px]">{eraser.blendStrength}%</span>
+              </div>
+            )}
+
+            {(eraser.mode === "erase" || eraser.mode === "restore" || eraser.mode === "blend") && (
+              <div className="flex h-6 shrink-0 items-center gap-1.5 rounded-md border bg-background/60 px-2">
+                <span className="text-[11px] text-muted-foreground">Feather</span>
+                <div className="w-14 shrink-0">
+                  <Slider
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={[eraser.brushFeather]}
+                    onValueChange={(vals) => {
+                      const next = Array.isArray(vals) ? vals[0] : vals
+                      if (typeof next === "number") eraser.setBrushFeather(next)
+                    }}
+                  />
+                </div>
+                <span className="w-8 text-right font-mono text-[11px]">{eraser.brushFeather}%</span>
+              </div>
+            )}
+
+            {eraser.mode === "clone" && (
+              <button
+                type="button"
+                onClick={eraser.clearCloneSource}
+                title="Klik untuk ambil sampel area bersih baru (atau tahan Alt+Klik)"
+                className={cn(
+                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition",
+                  eraser.hasCloneSource
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                )}
+              >
+                <PipetteIcon className="size-3" />
+                {eraser.hasCloneSource ? "Re-pick" : "Pick Source"}
+              </button>
+            )}
+          </div>
+          <span className="text-[11px] text-muted-foreground">
+            {eraser.mode === "pan"
+              ? "Seret kanvas untuk geser posisi, atau tahan Space di tool lain"
+              : eraser.mode === "clone"
+                ? "Alt+Klik untuk pilih titik sampel lalu sapukan"
+                : "Sapukan kuas pada tepi • [ / ] ubah ukuran • Tahan Space untuk geser"}
+          </span>
+        </div>
+      )}
       {eraser.mode === "lasso" && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1">
           <div className="flex items-center gap-2">
